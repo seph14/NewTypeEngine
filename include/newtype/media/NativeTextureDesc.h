@@ -34,4 +34,4 @@ static_assert(sizeof(NativeTextureDesc) == 12,
 static_assert(alignof(NativeTextureDesc) == 4,
     "NativeTextureDesc alignment drift — re-diff against upstream");
 
-} // namespace newtype::media
+}

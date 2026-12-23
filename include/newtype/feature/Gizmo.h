@@ -107,7 +107,7 @@ private:
     bool _compiled = false;
 };
 
-} // namespace newtype::feature
+}
 
 #else // !NT_ENABLE_EDITOR
 
@@ -136,6 +136,6 @@ public:
     [[nodiscard]] bool enabled() const noexcept { return false; }
 };
 
-} // namespace newtype::feature
+}
 
-#endif // NT_ENABLE_EDITOR
+#endif

@@ -1,11 +1,9 @@
-//
-// Created by Claude on 2026/03/24.
-//
-
 #pragma once
 
 #include <luisa/luisa-compute.h>
 #include <luisa/runtime/rtx/accel.h>
+#include <string_view>
+#include "newtype/core/Config.h"
 #include "newtype/scene/Shape.h"
 #include "newtype/scene/Transform.h"
 #include "newtype/scene/Interaction.h"
@@ -14,7 +12,6 @@
 
 namespace newtype::scene {
 
-// Forward declarations
 class LightShape;
 class ProceduralGeometry;
 
@@ -22,12 +19,12 @@ class ProceduralGeometry;
 using ShapeId = uint;
 static constexpr ShapeId kInvalidShapeId = ~0u;
 
-// Sentinel for add_instance material_layers: inherit the prototype's layers
-// (the pre-B1 behavior). Any other value is the instance's own 4 × 8-bit
-// layer pack, independent of the prototype and of sibling instances.
+// Sentinel for add_instance material_layers: inherit the prototype's layers.
+// Any other value is the instance's own 4 × 8-bit layer pack, independent
+// of the prototype and of sibling instances.
 static constexpr uint32_t kInheritMaterialLayers = 0xFFFFFFFFu;
 
-} // namespace newtype::scene
+}
 
 namespace newtype::render {
 class MaterialPool;
@@ -47,7 +44,6 @@ using compute::Ray;
 using compute::Stream;
 using compute::Var;
 
-// Forward declarations
 using TriangleHit = luisa::compute::TriangleHit;
 
 /**
@@ -55,22 +51,10 @@ using TriangleHit = luisa::compute::TriangleHit;
  */
 struct ShapeSlot {
     uint tlas_index;   // Dense TLAS instance index (changes on swap-and-pop)
-    bool alive;        // false = slot was freed
+    bool alive;
     bool prototype;    // true = the id names a prototype; tlas_index stores
                        // the prototype index, NOT a TLAS row
 };
-
-/**
- * @brief Mesh geometry with buffer IDs
- *
- * Stores the LuisaCompute Mesh resource and the bindless
- * array base index for GPU access.
- */
-/*
-struct MeshGeometry {
-    Mesh *resource;           // LuisaCompute Mesh (BLAS)
-    uint buffer_id_base;      // Bindless array base index
-};*/
 
 /**
  * @brief Prototype mesh data (shared BLAS for instancing)
@@ -93,8 +77,8 @@ struct PrototypeData {
  * Prototype instances reference a prototype's shape via non-owning pointer.
  */
 struct InstanceData {
-    luisa::unique_ptr<MeshShape> shape;  // Owning pointer (regular shapes)
-    MeshShape *shape_ref = nullptr;      // Non-owning reference (prototype instances)
+    luisa::unique_ptr<MeshShape> shape;
+    MeshShape *shape_ref = nullptr;
 
     // Transform owned by the pipeline (owning add_shape / add_instance
     // overloads). Registered in _instanced_transforms unconditionally and
@@ -107,8 +91,8 @@ struct InstanceData {
     const Transform *_borrowed_transform = nullptr;
 
     uint instance_id;                   // ShapeId (stable, NOT tlas index)
-    uint properties;                    // Property flags
-    float shadow_terminator;            // Shadow terminator factor
+    uint properties;
+    float shadow_terminator;
     float intersection_offset;
     bool visible = true;                // Visibility state (TLAS visibility_mask)
 
@@ -118,18 +102,16 @@ struct InstanceData {
     uint            _bindless_tri     = ~0u;
     uint32_t        _material_layers  = 0u;
 
-    // Per-instance custom data (track B2): 4 float4 (64 B) readable by custom
+    // Per-instance custom data: 4 float4 (64 B) readable by custom
     // material callables via instance_params(tex, instance_index, i). Rows
     // default to zero and live on the instance (so swap-and-pop row moves
     // carry them, like _material_layers); the GPU buffer materializes at the
     // pool only after the first set_instance_user_param (host-authored).
     luisa::float4   _user_params[4]   = {};
 
-    /// Get shape pointer (owned or referenced)
     [[nodiscard]] MeshShape *get_shape() const noexcept {
         return shape ? shape.get() : shape_ref;
     }
-    /// True if this instance owns its shape (not a prototype instance)
     [[nodiscard]] bool owns_shape() const noexcept { return shape != nullptr; }
 };
 
@@ -154,14 +136,13 @@ private:
     Device          &_device;
     Accel           _tlas;
 
-    // Instance tracking
     luisa::vector<InstanceData> _instances;
-    luisa::vector<luisa::uint4> _instance_buffer_cpu;  // Packed instance data for GPU
-    Buffer<luisa::uint4>        _instance_buffer;      // GPU buffer
+    luisa::vector<luisa::uint4> _instance_buffer_cpu;
+    Buffer<luisa::uint4>        _instance_buffer;
 
     // Instance transform buffer (for normal transformation in shaders)
-    luisa::vector<luisa::float4x4> _instance_transform_cpu;  // 4×4 transforms for GPU
-    Buffer<luisa::float4x4>      _instance_transform_buffer; // GPU buffer
+    luisa::vector<luisa::float4x4> _instance_transform_cpu;
+    Buffer<luisa::float4x4>      _instance_transform_buffer;
     // Previous-frame transforms for object motion vectors: snapshotted from
     // the GPU current buffer before dirty transforms upload, so the G-buffer
     // can reproject through the prior instance transform (moving geometry
@@ -170,6 +151,12 @@ private:
 
     // Instanced transforms for updates (pairs instance_id with transform node)
     luisa::vector<InstancedTransform> _instanced_transforms;
+
+    // Registration count per transform node. Diagnostic-only (feeds the
+    // sharing warning at registration; the flush logic never reads it) —
+    // replaces a full _instanced_transforms scan per add (O(N²) across a
+    // scene load). Maintained in lockstep on register/erase.
+    luisa::unordered_map<const Transform*, uint> _transformShareCount;
 
     // TLAS indices polled for shape-internal transform changes (owning
     // instances only — prototype instances share the prototype's transform,
@@ -187,10 +174,17 @@ private:
     luisa::vector<uint> _deformable_instances;
 
     // Slot map: stable ShapeId ↔ dense TLAS index mapping
-    luisa::vector<ShapeSlot> _slots;          // ShapeId → TLAS index
-    luisa::vector<uint>      _tlas_to_shape;  // TLAS index → ShapeId (reverse)
-    luisa::vector<uint>      _free_slots;     // Reusable ShapeIds from removals
-    bool _built = false;                      // True after build() called
+    luisa::vector<ShapeSlot> _slots;
+    luisa::vector<uint>      _tlas_to_shape;
+    luisa::vector<uint>      _free_slots;
+    bool _built = false;
+
+    // Shape naming (timeline targeting / tooling lookup). Opt-in: only
+    // explicitly named shapes are enumerable, so heavily-instanced scenes
+    // (tetcage: ~1.6M anonymous instances) pay nothing until a name is set.
+    // Keyed by stable ShapeId — swap-and-pop TLAS reshuffles never remap.
+    luisa::vector<luisa::string> _shape_names;  // parallel to _slots; empty = unnamed
+    luisa::vector<ShapeId>       _named_shapes;
 
     // Dirty tracking for per-frame update coalescing
     bool _visibility_dirty = false;
@@ -200,12 +194,11 @@ private:
     // reshuffle AFTER the pool-side buffer materialized — before that, rows
     // ride lazily in InstanceData at zero GPU cost).
     bool _instance_params_dirty = false;
-    bool _instance_transforms_dirty = false;  // any transform changed
-    luisa::vector<uint> _dirty_transform_indices; // which instance indices changed since last upload
+    bool _instance_transforms_dirty = false;
+    luisa::vector<uint> _dirty_transform_indices;
     // Indices dirty at the PREVIOUS upload: an instance that stops moving
     // needs one final prev ← curr refresh on the next frame (its prev still
-    // lags curr by one step); the full-buffer copy used to fix this as a side
-    // effect every moving frame. See upload_dirty_transforms.
+    // lags curr by one step). See upload_dirty_transforms.
     luisa::vector<uint> _last_dirty_transform_indices;
     // True after a dirty upload left prev != curr: motion has stopped, so the
     // next clean frame must re-snapshot prev ← curr once, or the G-buffer
@@ -213,21 +206,25 @@ private:
     bool _transform_prev_stale = false;
     bool _lights_dirty = false;                // topology changed (add/remove light) → full rebuild
     bool _lights_visibility_dirty = false;     // light visibility toggled → update_weights only
-    bool _tlas_needs_rebuild = false;   // True when topology changes (add/remove)
-    bool _bindless_update_needed = false; // True when bindless array was recreated
-    bool _pending_blas_build = false;    // True when new shapes need BLAS build
+    bool _tlas_needs_rebuild = false;
+    bool _bindless_update_needed = false;
+    bool _pending_blas_build = false;
+    // P17a: consecutive PREFER_UPDATE refits since the last full TLAS build.
+    // Refit quality degrades as edits accumulate; every
+    // kTlasRebuildInterval consecutive updates is promoted to FORCE_BUILD.
+    // LC itself forces a full rebuild whenever the instance count changes.
+    static constexpr uint kTlasRebuildInterval = 256u;
+    uint _tlas_updates_since_rebuild = 0u;
 
-    // GPU-owned transform rows (device-side TLAS transform source, see
-    // docs/TLAS-instance-transform-updates.md Part 2). A registered row's
-    // current AND previous matrices are written exclusively by a device
-    // kernel (e.g. the TetCage solve); CPU uploads skip those rows and
-    // set_transform on them is dropped. v1: one contiguous range (the LC
-    // API carries a single {first, count} source per build).
-    luisa::vector<std::pair<uint, uint>> _gpuTransformRanges; // [first, count)
+    // GPU-owned transform rows (device-side TLAS transform source). A
+    // registered row's current AND previous matrices are written exclusively
+    // by a device kernel (e.g. the TetCage solve); CPU uploads skip those
+    // rows and set_transform on them is dropped. One contiguous range (the
+    // LC API carries a single {first, count} source per build).
+    luisa::vector<std::pair<uint, uint>> _gpuTransformRanges;
     uint _topologyGeneration = 0u;  // bumped by post-build add/remove (row reshuffle)
     bool _gpuTransformsDirty = false; // device writer ran; next build carries the source
 
-    // Light transform dirty tracking (set when light shape transforms change)
     bool _lightTransformDirty = false;   // Light vertex positions need re-upload
     bool _lightScaleDirty = false;       // Light areas/powers need recompute
 
@@ -248,7 +245,6 @@ private:
     // the full closest-hit transparent shadow loop.
     bool _has_transparent_shadow_casters = false;
 
-    // Scene bounds
     luisa::float3 _world_min;
     luisa::float3 _world_max;
     uint _triangle_count{0};
@@ -256,23 +252,28 @@ private:
     // Light shape indices into _instances (for emissive triangle enumeration)
     luisa::vector<uint> _light_instance_indices;
 
-    // O(1) lookup: is tlas_index a light instance?
     luisa::vector<bool> _is_light_instance;
 
-    // Prototype meshes (shared BLAS for instancing)
     luisa::vector<PrototypeData> _prototypes;
 
     // Vertex bindless array for per-instance vertex access in shaders
     compute::BindlessArray _vertex_bindless;
 
-    // Procedural primitive geometry (non-owning, set by Pipeline)
+    // VAT sequence position buffers (NRD 2.5D prev-pose sampling) —
+    // non-owning handles: the buffers are owned by their VATSequence (LC
+    // Buffers are move-only, so the registry keeps pointers). Lifetime
+    // contract matches _vertex_bindless (shape-owned buffers): the owner
+    // outlives the scene; a VATMesh re-build re-registers fresh slots.
+    compute::BindlessArray _vat_positions_bindless;
+    compute::Buffer<luisa::float3> _vat_placeholder; // keeps slot 0 dispatchable
+    luisa::vector<const compute::Buffer<luisa::float3> *> _vat_position_buffers;
+
     ProceduralGeometry* _procGeom = nullptr;
 
 private:
     void _update_instance_props_buffer() noexcept;
     void _recompute_has_visible_glass() noexcept;
 
-    /// True when tlas_idx belongs to a registered GPU-owned transform range.
     [[nodiscard]] bool _row_is_gpu_owned(uint tlas_idx) const noexcept;
 
     /// Bump _topologyGeneration and drop registrations (post-build add/remove
@@ -307,8 +308,8 @@ private:
                                luisa::unique_ptr<Transform> owned,
                                uint32_t material_layers = kInheritMaterialLayers) noexcept;
 
-    /// Warn when any active layer index is out of material-pool range (the
-    /// B9 check shared by set_material_layers and the add_instance path).
+    /// Warn when any active layer index is out of material-pool range (shared
+    /// by set_material_layers and the add_instance path).
     void _validate_material_layers(uint32_t layers, const char *ctx) const noexcept;
 
     /// Recreate _vertex_bindless from scratch and re-assign every prototype's
@@ -349,6 +350,48 @@ public:
 
     // --- Runtime manipulation (O(1), call before update()) ---
 
+    /// Name a shape (timeline targeting / tooling lookup). Opt-in; unnamed
+    /// shapes stay invisible to lookup and UI enumeration. Re-registering a
+    /// name strips it from the previous holder (last registration wins) so
+    /// name → id stays unambiguous. Empty name clears.
+    void set_shape_name(ShapeId id, std::string_view name) noexcept;
+
+    /// Assigned name ("" for unnamed / invalid ids).
+    [[nodiscard]] luisa::string_view shape_name(ShapeId id) const noexcept;
+
+    /// Resolve a name to its ShapeId (kInvalidShapeId when absent).
+    [[nodiscard]] ShapeId find_shape(std::string_view name) const noexcept;
+
+    /// A named shape entry for pickers.
+    struct NamedShape {
+        ShapeId id;
+        luisa::string_view name;
+    };
+
+    /// All named shapes in registration order — only explicitly named ids
+    /// appear, so instance-heavy scenes don't flood the list.
+    [[nodiscard]] luisa::vector<NamedShape> named_shapes() const noexcept;
+
+#if NT_ENABLE_EDITOR
+    // --- Editor pick host accessors (consumed by the viewport pick path only) ---
+    /// ShapeId owning TLAS row `tlas_idx` (kInvalidShapeId when out of range,
+    /// vacant, or mid-reshuffle). The public face of the _tlas_to_shape map.
+    [[nodiscard]] ShapeId shapeIdForTlas(uint tlas_idx) const noexcept;
+
+    /// Host-side view of one shape for pick decode.
+    struct ShapeHostInfo {
+        luisa::string_view name;   // opt-in naming; empty = unnamed
+        float4x4 transform = make_float4x4(1.0f); // instance world-matrix mirror
+        luisa::span<const MeshShape::Vertex> vertices;  // empty: CPU data unloaded
+        luisa::span<const Triangle> triangles;
+        bool valid = false;        // id alive, non-prototype, shape present
+        bool gpuOwned = false;     // TLAS row written by a device kernel
+        bool externalWriter = false; // deformable, parented, or non-static (animated/timeline-polled) chain
+        bool visible = true;
+    };
+    [[nodiscard]] ShapeHostInfo shapeHostData(ShapeId id) const noexcept;
+#endif
+
     /// Update transform for a shape. Fast refit, no TLAS rebuild.
     /// changeHint: pass Change::Affine for rigid transforms to skip LightSampler area rebuild.
     void set_instance_transform(ShapeId id, const float4x4 &matrix,
@@ -380,7 +423,7 @@ public:
     /// TLAS row; read the prototype shape's layers via get_prototype()).
     [[nodiscard]] uint32_t material_layers(ShapeId id) const noexcept;
 
-    // --- Per-instance custom data (track B2; feeds MaterialCallables) ---
+    // --- Per-instance custom data (feeds MaterialCallables) ---
 
     /// Write one float4 slot (0..3) of an instance's 64 B user-params row
     /// (readable shader-side via instance_params). Materializes the pool-side
@@ -416,7 +459,7 @@ public:
     bool remove_shape(ShapeId id) noexcept;
 
     /// Release the CPU vertex/triangle mirrors of meshes no runtime consumer
-    /// needs (A1 system-RAM cut; opt-in, call after buildScene()). Skips
+    /// needs (opt-in, call after buildScene()). Skips
     /// deformables (the CPU cache is the animation source), light-flagged
     /// shapes, and any shape whose own or per-instance layers reference an
     /// emissive material (the LightSampler recomputes triangle areas from
@@ -438,7 +481,7 @@ public:
     /// notify_gpu_transforms_dirty() so the next TLAS build copies the rows
     /// straight from _instance_transform_buffer on the device (LC fork API
     /// Accel::set_transform_buffer_on_update — no host round-trip).
-    /// v1 constraint: the ids must resolve to ONE contiguous row run;
+    /// Constraint: the ids must resolve to ONE contiguous row run;
     /// returns false (without registering) for holes, duplicates, or ids
     /// that are not TLAS instances. A topology change (post-build
     /// add/remove) clears the registration — re-register on a generation
@@ -454,7 +497,6 @@ public:
     /// detect stale row registrations.
     [[nodiscard]] uint topology_generation() const noexcept { return _topologyGeneration; }
 
-    /// True while a GPU transform registration is active.
     [[nodiscard]] bool has_gpu_transform_rows() const noexcept {
         return !_gpuTransformRanges.empty();
     }
@@ -468,7 +510,7 @@ public:
 
     /// Add a lightweight TLAS instance referencing a prototype's BLAS.
     /// Shares the prototype's vertex/triangle buffers and bindless slots.
-    /// `material_layers` (B1): per-instance 4 × 8-bit layer pack — instances
+    /// `material_layers`: per-instance 4 × 8-bit layer pack — instances
     /// of one prototype can render different materials. Default inherits the
     /// prototype's layers. Returns stable ShapeId.
     ShapeId add_instance(ShapeId prototype_id, const float4x4 &transform,
@@ -512,7 +554,6 @@ public:
 
     // --- Accessors ---
 
-    /// Get underlying MeshShape (for direct property access)
     [[nodiscard]] MeshShape* get_shape(ShapeId id) noexcept;
 
     /// Get the transform update route for a shape: the pipeline-owned
@@ -523,13 +564,10 @@ public:
     /// transform — use set_transform for those).
     [[nodiscard]] Transform* get_transform(ShapeId id) noexcept;
 
-    /// Get DeformableMesh if shape is deformable, else nullptr
     [[nodiscard]] DeformableMesh* get_deformable(ShapeId id) noexcept;
 
-    /// Check if ShapeId is valid (alive)
     [[nodiscard]] bool is_valid(ShapeId id) const noexcept;
 
-    /// Check if shape is visible
     [[nodiscard]] bool is_visible(ShapeId id) const noexcept;
 
     /// True after build() has been called. Pipeline uses this to warn when
@@ -559,7 +597,6 @@ public:
     void upload_instance_props(Stream &stream) noexcept;
     void upload_dirty_transforms(Stream &stream) noexcept;
 
-    /// Accessors
     [[nodiscard]] const Accel& tlas() const noexcept { return _tlas; }
     [[nodiscard]] Accel& tlas() noexcept { return _tlas; }
     [[nodiscard]] const Buffer<luisa::uint4>& instance_buffer() const noexcept { return _instance_buffer; }
@@ -569,13 +606,22 @@ public:
     [[nodiscard]] const Buffer<luisa::float4x4>& instance_transform_buffer() const noexcept { return _instance_transform_buffer; }
     [[nodiscard]] Buffer<luisa::float4x4>& instance_transform_buffer() noexcept { return _instance_transform_buffer; }
     [[nodiscard]] const Buffer<luisa::float4x4>& instance_transform_prev_buffer() const noexcept { return _instance_transform_prev_buffer; }
+
+    /// Read back a TLAS row's CPU transform mirror (self-checks/tests; tlas
+    /// row space, i.e. Pipeline::geometryTlasRow(id)). False while the mirror
+    /// is not yet sized for the row (post-build additions until the next
+    /// upload_dirty_transforms resizes it).
+    [[nodiscard]] bool instance_transform_cpu_row(uint tlas_idx, luisa::float4x4 &out) const noexcept {
+        if (tlas_idx >= _instance_transform_cpu.size()) return false;
+        out = _instance_transform_cpu[tlas_idx];
+        return true;
+    }
     [[nodiscard]] const luisa::vector<InstanceData>& instances() const noexcept { return _instances; }
     [[nodiscard]] const luisa::vector<uint>& light_indices() const noexcept { return _light_instance_indices; }
     [[nodiscard]] auto world_min() const noexcept { return _world_min; }
     [[nodiscard]] auto world_max() const noexcept { return _world_max; }
     [[nodiscard]] auto triangle_count() const noexcept { return _triangle_count; }
 
-    /// Check if geometry has any emissive lights
     [[nodiscard]] bool has_lights() const noexcept { return !_light_instance_indices.empty(); }
 
     /// Check if any visible instance uses a glass (Dielectric/ThinDielectric) material
@@ -596,12 +642,38 @@ public:
     [[nodiscard]] const compute::BindlessArray& vertex_bindless() const noexcept { return _vertex_bindless; }
     [[nodiscard]] compute::BindlessArray& vertex_bindless() noexcept { return _vertex_bindless; }
 
+    /// NRD 2.5D VAT prev-pose registry: registers one VAT sequence's GPU position buffer (frame-major
+    /// float3s) and returns its bindless slot. The G-buffer motion block
+    /// samples it at the latched prev_local_frame through the instance
+    /// user-params row (row 0 = {seq_slot, vertex_count, prev_local_frame,
+    /// frame_count}; gate = vertex_count != 0). Geometry holds buffer
+    /// references so a VATMesh rebuild re-registers fresh slots and the old
+    /// array rides the GpuGraveyard (same lifetime contract as
+    /// _vertex_bindless). Re-registering the same sequence (VATMesh
+    /// re-build) appends a NEW slot — rows must be re-authored by the mesh.
+    uint register_vat_positions(const compute::Buffer<luisa::float3> &positions,
+                                Stream &stream) noexcept;
+    /// Bindless array bound by the G-buffer pass (always valid — a zero
+    /// placeholder buffer occupies slot 0 until the first registration).
+    [[nodiscard]] const compute::BindlessArray &vat_positions_bindless() const noexcept { return _vat_positions_bindless; }
+    /// True when at least one VAT sequence is registered (the slot-0
+    /// placeholder does not count). Scenes without VAT never execute the
+    /// G-buffer VAT motion block — the has_vat specialization folds it out,
+    /// so instance user-params row 0 stays fully callable-owned there
+    /// (HowFarIsForever's seam resolver stores weights in row 0).
+    [[nodiscard]] bool has_vat_sequences() const noexcept { return _vat_position_buffers.size() > 1u; }
+    /// Number of bindless slots in the VAT registry (placeholder included);
+    /// baked alongside has_vat so the shader-side gate can reject arbitrary
+    /// row-0 payloads before they index the array.
+    [[nodiscard]] uint vat_slot_count() const noexcept { return static_cast<uint>(_vat_position_buffers.size()); }
+
     /// Set procedural geometry (called by Pipeline after build)
     void set_procedural_geometry(ProceduralGeometry* procGeom) noexcept { _procGeom = procGeom; }
     [[nodiscard]] ProceduralGeometry* procedural_geometry() const noexcept { return _procGeom; }
 
-    /// Hit processing methods are implemented in DSL kernels (PathTracer, etc.)
+    /// Hit processing methods are implemented in the engine's DSL kernels
+    /// (G-buffer / deferred shade / ReSTIR passes).
     /// The instance_buffer provides the data needed for shader-side hit processing.
 };
 
-} // namespace newtype::scene
+}

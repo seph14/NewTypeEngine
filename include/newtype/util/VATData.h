@@ -26,4 +26,4 @@ struct VATData {
     }
 };
 
-} // namespace newtype::util
+}

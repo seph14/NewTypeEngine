@@ -24,17 +24,15 @@ void MotionBlurFeature::onInit(Device& device) {
 
         Float4 center = input.read(coord);
         Float depth = gbuf_depth.read(coord).x;
-        //UInt inst_id = gbuf_vis.read(coord).x;
 
-        // Debug mode 2: pure pass-through (tests blit + pipeline, no blur logic)
+        // Debug mode 2: blit + pipeline self-test (no blur logic).
         $if(debug_mode == 2u) {
             output.write(coord, center);
             $return();
         };
 
-        // Skip sky pixels (inst_id == ~0u = no geometry hit)
+        // Skip sky pixels (depth > 1e10 = no geometry hit)
         $if(depth > 1e10f) {
-        //$if(inst_id == ~0u) {
             output.write(coord, center);
             $return();
         };
@@ -45,9 +43,8 @@ void MotionBlurFeature::onInit(Device& device) {
                                                 cast<float>(resolution.y) * 0.5f);
         Float speed = length(velocity);
 
-        // Debug mode 1: speed heatmap
         $if(debug_mode == 1u) {
-            // Red channel = speed / 20, green = 0, show rings clearly
+            // Blue channel marks speed < 2 so the rings read clearly.
             Float s = saturate(speed / 20.0f);
             output.write(coord, make_float4(s, 0.0f, ite(speed < 2.0f, 1.0f, 0.0f), 1.0f));
             $return();
@@ -68,7 +65,6 @@ void MotionBlurFeature::onInit(Device& device) {
         seed = seed ^ (seed >> 15u);
         Float jitter = cast<float>(seed & 0xffffu) / 65536.0f;
 
-        // Gather along motion vector
         Float2 direction = velocity / speed;
         Float3 accum = center.xyz();
         Float  accum_w = 1.0f;
@@ -91,7 +87,7 @@ void MotionBlurFeature::onInit(Device& device) {
             // cross-surface color bleeding (e.g. floor color onto walls)
             Float depth_diff = abs(sample_depth - depth);
             Float depth_ratio = max(sample_depth, depth) / max(min(sample_depth, depth), 1e-6f);
-            // Hard reject if depth ratio > 1.5% difference (prevents all cross-surface bleeding)
+            // Hard reject if depth ratio > 1.02 (prevents all cross-surface bleeding)
             Float hard_reject = ite(depth_ratio > 1.02f, 0.0f, 1.0f);
             Float sigma = max(0.001f * depth, 0.005f);
             Float weight = hard_reject * exp(-depth_diff * depth_diff / (sigma * sigma));
@@ -117,12 +113,12 @@ void MotionBlurFeature::onExecute(Stream& stream, const core::FeatureContext& ct
     if (!_compiled || !enabled()) return;
     uint w = ctx.width(), h = ctx.height();
 
-    // Request same temp image as DoF (shared pool, same id)
+    // Shared pool with DoF (same id). Storage must match the render target:
+    // copy_to is a D3D12 CopyTextureRegion, only legal between identical formats.
     auto& temp = ctx.pipeline.requestTempImage(
-        PixelStorage::FLOAT4, w, h, "postproc_temp");
+        ctx.renderTarget.storage(), w, h, "postproc_temp");
     auto& profiler = util::Profiler::instance();
 
-    // Ping-pong: blit renderTarget → temp, then MB(temp → renderTarget)
     stream << ctx.renderTarget.copy_to(temp);
     profiler.set_pass("PostEffects/MotionBlur");
     stream << _shader(ctx.renderTarget, temp, ctx.frame.gbufBaryMotion,
@@ -160,4 +156,4 @@ void MotionBlurFeature::drawUi() {
     }
 }
 
-} // namespace newtype::plugin
+}

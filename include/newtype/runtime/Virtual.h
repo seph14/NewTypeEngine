@@ -9,13 +9,11 @@
 
 #ifdef RT_RUNTIME
 
-// Runtime mode: enable virtual functions
 #define RT_DECL
 #define rt_virtual virtual
 
 #else
 
-// Static mode: no virtual overhead
 #define RT_DECL
 #define rt_virtual
 

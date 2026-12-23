@@ -12,6 +12,7 @@
 #include "cinder/Log.h"
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/sugar.h>
+#include "newtype/render/EngineBindlessSlots.h"
 
 namespace newtype::feature {
 
@@ -52,7 +53,6 @@ void Trail::onRasterInit(Device& device) {
         .topology = TopologyType::Triangle,
     };
 
-    // Transparent state: additive blend, no depth write/test
     _transparentRasterState = RasterState{
         .cull_mode = CullMode::None,
         .blend_state = BlendState{
@@ -71,22 +71,20 @@ void Trail::onRasterInit(Device& device) {
     // Ribbon quad: 6 vertices encoding (side, t) pairs
     // Each segment is a quad with 4 corners: (-1,0), (1,0), (-1,1), (1,1)
     luisa::float4 quadVerts[6] = {
-        {-1.f,  0.f, 0.f, 0.f},  // BL
-        {+1.f,  0.f, 0.f, 0.f},  // BR
-        {-1.f,  1.f, 0.f, 0.f},  // TL
-        {-1.f,  1.f, 0.f, 0.f},  // TL
-        {+1.f,  0.f, 0.f, 0.f},  // BR
-        {+1.f,  1.f, 0.f, 0.f},  // TR
+        {-1.f,  0.f, 0.f, 0.f},
+        {+1.f,  0.f, 0.f, 0.f},
+        {-1.f,  1.f, 0.f, 0.f},
+        {-1.f,  1.f, 0.f, 0.f},
+        {+1.f,  0.f, 0.f, 0.f},
+        {+1.f,  1.f, 0.f, 0.f},
     };
 
     _quadVB = device.create_buffer<luisa::float4>(6u);
     auto stream = device.create_stream();
     stream << _quadVB.copy_from(luisa::span{quadVerts, 6u});
 
-    // Compile shaders with current hooks
     _compileShaders(device);
 
-    // Unpack shader: points → flat position buffer for voxelize (applies radius_scale)
     _unpackShader = device.compile<1>(
         [&](BufferVar<TrailPoint> points,
             BufferVar<luisa::float4> positions,
@@ -110,23 +108,18 @@ void Trail::_compileShaders(Device& device) {
     Callable vertFunc = [&](UInt seg_id, UInt seg_count,
         Bool is_end, Float side, Float t, Float miter_limit,
         Float3 campos, BufferVar<TrailPoint> points) noexcept {
-        // Read the two points forming this segment
         Var<TrailPoint> pt0 = points.read(seg_id);
         Var<TrailPoint> pt1 = points.read(seg_id + 1u);
 
-        // Current segment direction
         Float3 dir_curr = luisa::compute::normalize(
             pt1.pos_width.xyz() - pt0.pos_width.xyz());
 
-        // Interpolate position along segment
         Float3 pos = luisa::compute::lerp(pt0.pos_width.xyz(), pt1.pos_width.xyz(), t);
 
-        // Width: custom or default
         Float width = widthFn
             ? widthFn(t, seg_id, points)
             : detail::default_trail_width(t, seg_id, points);
 
-        // Camera-facing ribbon normal (used for shading)
         Float3 to_cam = luisa::compute::normalize(campos - pos);
         Float3 ribbon_n = luisa::compute::normalize(luisa::compute::cross(dir_curr, to_cam));
 
@@ -163,8 +156,7 @@ void Trail::_compileShaders(Device& device) {
         Float3 world_n,
         Var<render::MaterialData> mat,
         ImageFloat envmap,
-        BufferVar<float> env_marginal_cdf,
-        BufferVar<float> env_conditional_cdf,
+        BindlessVar engine_bindless,   // env CDF slots
         Float env_integral,
         UInt env_width,
         UInt env_height,
@@ -176,7 +168,6 @@ void Trail::_compileShaders(Device& device) {
             world_n, envmap, env_width, env_height,
             env_rotation, env_exposure);
 
-        // Custom or default shade
         return shadeFn
             ? shadeFn(world_n, mat, env_radiance)
             : detail::default_trail_shade(world_n, mat, env_radiance);
@@ -194,6 +185,7 @@ void Trail::_compileShaders(Device& device) {
             UInt point_count,
             Float miter_limit) noexcept {
             set_name("trail_vert");
+
 
             UInt seg_id = app.instance_id;
             UInt seg_count = point_count - 1u;
@@ -271,18 +263,14 @@ void Trail::_compileShaders(Device& device) {
     auto trans_frag = RasterStageKernel<TransparentPixelOut(TrailTransparentV2P,
         luisa::uint,
         float,
-        luisa::uint,                                  // receive_shadow
+        luisa::uint,
         // VoxelGrid expanded
-        luisa::compute::Buffer<luisa::half>,
-        luisa::compute::Buffer<luisa::uint>,
-        luisa::compute::Buffer<luisa::uint>,
         scene::VoxelGridParams,
-        // MaterialData
         luisa::compute::Buffer<render::MaterialData>,
         // EnvLight expanded
         luisa::compute::Image<float>,
-        luisa::compute::Buffer<float>,
-        luisa::compute::Buffer<float>,
+        luisa::compute::BindlessArray,
+
         float,
         luisa::uint,
         luisa::uint,
@@ -293,17 +281,10 @@ void Trail::_compileShaders(Device& device) {
             UInt mat_id,
             Float alpha,
             UInt receive_shadow,
-            // VoxelGrid
-            BufferVar<luisa::half> voxel_occupancy,
-            BufferVar<luisa::uint> voxel_summary,
-            BufferVar<luisa::uint> voxel_occupied_count,
             Var<scene::VoxelGridParams> voxel_params,
-            // MaterialData
             BufferVar<render::MaterialData> material_buffer,
-            // EnvLight
             ImageFloat envmap,
-            BufferVar<float> env_marginal_cdf,
-            BufferVar<float> env_conditional_cdf,
+            BindlessVar engine_bindless,   // env CDF slots
             Float env_integral,
             UInt env_width,
             UInt env_height,
@@ -311,6 +292,9 @@ void Trail::_compileShaders(Device& device) {
             Float env_exposure,
             ImageFloat gbuf_depth) noexcept {
             set_name("trail_transparent_frag");
+            // env CDFs come from the engine bindless slots.
+            auto env_marginal_cdf    = newtype::render::engine_buffer<float>(engine_bindless, newtype::render::kSlot_EnvMarginalCDF);
+            auto env_conditional_cdf = newtype::render::engine_buffer<float>(engine_bindless, newtype::render::kSlot_EnvConditionalCDF);
 
             Float linear_depth = vary.packed_data.x;
             Float far_plane    = vary.packed_data.w;
@@ -325,17 +309,18 @@ void Trail::_compileShaders(Device& device) {
 
             Float3 world_n = luisa::compute::normalize(vary.ribbon_normal);
 
-            // Material albedo
             Var<render::MaterialData> mat = material_buffer.read(mat_id);
             Float3 lit = litFunc(world_n, mat,
-                envmap, env_marginal_cdf, env_conditional_cdf,
+                envmap, engine_bindless,
                 env_integral, env_width, env_height,
                 env_rotation, env_exposure);
 
-            // Voxel grid shadow (expanded params)
             $if(Expr{ receive_shadow > 0u }) {
                 lit *= render::dda_march_flat(
-                    voxel_occupancy, voxel_summary, voxel_occupied_count, voxel_params,
+                    newtype::render::engine_buffer<luisa::half>(engine_bindless, newtype::render::kSlot_VoxelOccupancy),
+                    newtype::render::engine_buffer<luisa::uint>(engine_bindless, newtype::render::kSlot_VoxelSummary),
+                    newtype::render::engine_buffer<luisa::uint>(engine_bindless, newtype::render::kSlot_VoxelOccupiedCount),
+                    voxel_params,
                     Expr{ vary.world_pos + world_n * max(0.001f * linear_depth, 1e-4f) }, world_n, 1e10f);
             };
 
@@ -428,14 +413,9 @@ bool Trail::onRasterExecuteTransparent(Stream& rasterStream, RasterContext& rc,
     );
     scene.push_back(std::move(mesh));
 
-    auto voxel_res = _voxelGrid->gpu_resources();
-    auto env_res = ctx.pipeline.env_gpu_resources();
-    scene::VoxelGridParams voxel_params{
-        voxel_res.bounds_min, voxel_res.bounds_max,
-        voxel_res.resolution, voxel_res.cell_size,
-        voxel_res.summary_resolution
-    };
-
+    // Voxel buffers ride engine slots; params pass by value.
+    auto& voxel_params = _voxelGrid->params();
+    auto& ls_env = *ctx.pipeline.lightsampler();
     auto drawCmd = std::move(
         _transparentShader(
             _pointBuffer,
@@ -445,21 +425,16 @@ bool Trail::onRasterExecuteTransparent(Stream& rasterStream, RasterContext& rc,
             material_id,
             _alpha,
             _receiveShadow ? 1u : 0u,
-            // VoxelGrid expanded
-            voxel_res.occupancy,
-            voxel_res.summary,
-            voxel_res.occupied_count,
+            // VoxelGrid (buffers via engine slots; params ride by value)
             voxel_params,
-            // MaterialData
             ctx.pipeline.material()->buffer(),
             // EnvLight expanded
-            env_res.envmap,
-            env_res.env_marginal_cdf,
-            env_res.env_conditional_cdf,
-            env_res.env_integral,
-            env_res.env_width,
-            env_res.env_height,
-            env_res.env_rotation,
+            ls_env.envmap_image(),
+            ctx.pipeline.engine_bindless(),   // env CDF slots
+            ls_env.env_integral(),
+            ls_env.env_width(),
+            ls_env.env_height(),
+            ls_env.env_rotation_matrix(),
             ctx.pipeline.lightsampler()->env_exposure(),
             ctx.frame.gbufDepth
         )
@@ -578,4 +553,4 @@ void Trail::drawUi() {
     }
 }
 
-} // namespace newtype::feature
+}

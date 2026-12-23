@@ -1,19 +1,18 @@
 #include "newtype/scene/ProceduralGeometry.h"
 #include "newtype/scene/VATLoader.h"
 #if !NT_ENABLE_PROCEDURAL
-// ProceduralGeometry not enabled — empty translation unit
 #else
 
 #include "cinder/Log.h"
 #include "cinder/app/App.h"
 #include "newtype/util/Profiler.h"
 #include "newtype/core/ShaderManager.h"
+#include "newtype/core/GpuGraveyard.h"
 #include <filesystem>
 
 namespace newtype::scene {
 using namespace luisa::compute;
 
-// Helper: apply permutation to a vector
 template<typename T>
 static luisa::vector<T> permute(const luisa::vector<T>& src, const luisa::vector<uint>& perm) {
     luisa::vector<T> dst(src.size());
@@ -22,16 +21,13 @@ static luisa::vector<T> permute(const luisa::vector<T>& src, const luisa::vector
     return dst;
 }
 
-// Helper: compute world-space AABB for a rotated cube
 static AABB compute_cube_aabb(luisa::float3 center, float half_extent,
                                luisa::float4 rotation) noexcept {
-    // 8 corners of [-h,h]^3 in local space
     float h = half_extent;
     luisa::float3 corners[8] = {
         {-h,-h,-h}, {h,-h,-h}, {-h,h,-h}, {h,h,-h},
         {-h,-h, h}, {h,-h, h}, {-h,h, h}, {h,h, h}
     };
-    // Rotation matrix from quaternion
     float x=rotation.x, y=rotation.y, z=rotation.z, w=rotation.w;
     float xx=x*x, yy=y*y, zz=z*z;
     float xy=x*y, xz=x*z, yz=y*z;
@@ -62,8 +58,6 @@ static AABB compute_cube_aabb(luisa::float3 center, float half_extent,
 
 ProceduralGeometry::ProceduralGeometry(Device& device) noexcept
     : _device(device), _deformShaderBlock(256u) {
-    // VAT interpolation shader: 2D dispatch — x = instance index, y = vertex stride (0..255).
-    // One block per instance (set_block_size(1, 256, 1)), shared memory AABB reduction.
     _vatInterpolateShader = device.compile<2>(
         [](BufferVar<uint> dispatch_indices,
            BufferVar<luisa::float4> active_pos,
@@ -90,7 +84,6 @@ ProceduralGeometry::ProceduralGeometry(Device& device) noexcept
             Float3 local_min = make_float3(1e10f);
             Float3 local_max = make_float3(-1e10f);
 
-            // Each thread processes vertices [tid, tid+256, tid+512, ...]
             UInt max_iter = (meta.vertex_count + 255u) / 256u;
             $for(iter, max_iter) {
                 UInt v = tid + iter * 256u;
@@ -113,19 +106,10 @@ ProceduralGeometry::ProceduralGeometry(Device& device) noexcept
                 };
             };
 
-            // Shared memory AABB reduction (R3 wave/smem pass). The tree stops
-            // at 32 partials — exactly one warp — and a single
-            // warp_active_min/max pair replaces the five sub-warp tree steps
-            // and their barriers (lc_optimize §4.5 two-level pattern; min/max
-            // are order-invariant over non-NaN inputs, so the AABB is
-            // bit-identical to a full correct tree for these finite VAT
-            // positions and 1e10 sentinels).
-            // BUG FIX carried by the rewrite: the legacy first step merged
-            // smax with stride +64 at the tid<128 gate (copy-paste from the
-            // next step; smin used the correct +128). Deterministic outcome:
-            // threads 192-255's local maxima never reached the final AABB —
-            // the max side under-covered a quarter of the vertices whenever
-            // the extreme vertex's tid landed there. smin was unaffected.
+            // warp_active_min/max reduce only the active lanes; min/max are order-
+                // invariant over non-NaN inputs, so the masked-warp result is bit-identical
+                // to a full tree reduction for these finite VAT positions and 1e10
+                // sentinels.
             Shared<float3> smin(256u);
             Shared<float3> smax(256u);
             smin.write(tid, local_min);
@@ -169,7 +153,6 @@ uint ProceduralGeometry::add_vat_mesh(
     uint mesh_id = static_cast<uint>(_vatMeshes.size());
     uint tri_count = static_cast<uint>(indices.size());
 
-    // Performance warning for high-poly VAT meshes
     if (tri_count > 1000u) {
         CI_LOG_W("VAT mesh " << mesh_id << " has " << tri_count
             << " triangles - recommended limit is 1000 for performance");
@@ -280,7 +263,6 @@ uint ProceduralGeometry::add_cube(luisa::float3 center, float half_extent,
 
     _instances_cpu.push_back(inst);
 
-    // Compute rotated AABB
     _builtinAabbs.push_back(compute_cube_aabb(center, half_extent, rotation));
     return idx;
 }
@@ -385,7 +367,6 @@ uint ProceduralGeometry::add_deformable_instances(
         _instances_cpu.push_back(inst);
         _builtinAabbs.push_back({}); // placeholder, computed by deform shader
 
-        // Deform state
         if (i < initial_states.size()) {
             _deformStateCPU.push_back(initial_states[i]);
         } else {
@@ -427,7 +408,6 @@ ProceduralGeometry::add_vat_from_file(const std::filesystem::path& path) noexcep
 
     results.reserve(topologies.size());
     for (auto& vat_data : topologies) {
-        // Convert indices to Triangle array
         uint32_t tri_count = vat_data.index_count / 3u;
         luisa::vector<compute::Triangle> triangles(tri_count);
         for (uint32_t t = 0; t < tri_count; ++t) {
@@ -435,7 +415,6 @@ ProceduralGeometry::add_vat_from_file(const std::filesystem::path& path) noexcep
                 vat_data.indices[t * 3u], vat_data.indices[t * 3u + 1u], vat_data.indices[t * 3u + 2u]};
         }
 
-        // Convert flat texcoords [vertex_count * 2] to float2 array
         luisa::vector<luisa::float2> uvs;
         if (!vat_data.texcoords.empty()) {
             uvs.resize(vat_data.vertex_count);
@@ -469,7 +448,6 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
     const uint vat_count = static_cast<uint>(_vatMeshes.size());
     const uint deform_count = static_cast<uint>(_deformMeshes.size());
 
-    // --- Cache flags before sort ---
     _has_vat = false;
     _has_deform = false;
     for (auto& inst : _instances_cpu) {
@@ -477,7 +455,6 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
         if ((inst.type & 0xFu) == 3u) _has_deform = true;
     }
 
-    // --- Stable partition: type != 3 first, type == 3 last ---
     if (_has_deform) {
         luisa::vector<uint> perm(_instanceCount);
         uint non_deform = 0u;
@@ -490,13 +467,11 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
             if ((_instances_cpu[i].type & 0xFu) == 3u) perm[d++] = i;
         }
 
-        // Build reverse mapping: original idx → sorted idx
         _originalToSorted.resize(_instanceCount);
         for (uint i = 0u; i < _instanceCount; ++i) {
             _originalToSorted[perm[i]] = i;
         }
 
-        // Apply permutation to all parallel arrays
         _instances_cpu = permute(_instances_cpu, perm);
         _animState = permute(_animState, perm);
         _builtinAabbs = permute(_builtinAabbs, perm);
@@ -506,15 +481,12 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
         for (uint i = 0u; i < _instanceCount; ++i) _originalToSorted[i] = i;
     }
 
-    // --- Remap deform instance mesh_id: deform uses [vat_count..vat_count+deform_count) ---
     for (auto& inst : _instances_cpu) {
         if ((inst.type & 0xFu) == 3u) {
             inst.mesh_id += vat_count;
         }
     }
 
-    // --- Count totals ---
-    // Source data (all VAT frames)
     uint total_all_positions = 0u;
     // Active data (per-instance, single frame — VAT + deform)
     uint total_active_positions = 0u;
@@ -522,7 +494,6 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
     uint total_indices = 0u;
     uint total_uvs = 0u;
 
-    // VAT meshes — source data sizing
     for (auto& mesh : _vatMeshes) {
         uint all_pos_count = mesh.frame_count * mesh.vertex_count;
         mesh.all_data_base = total_all_positions;
@@ -533,7 +504,6 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
         total_uvs += mesh.vertex_count;
     }
 
-    // VAT meshes — count per-mesh instances for active sizing
     luisa::vector<uint> vat_instance_counts(vat_count, 0u);
     for (auto& inst : _instances_cpu) {
         if ((inst.type & 0xFu) == 0u) {
@@ -541,7 +511,6 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
         }
     }
 
-    // Assign active position offsets for VAT instances
     for (uint m = 0u; m < vat_count; ++m) {
         auto& mesh = _vatMeshes[m];
         mesh.position_base = total_active_positions;
@@ -549,7 +518,6 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
         total_active_normals += vat_instance_counts[m] * mesh.vertex_count;
     }
 
-    // --- Update VAT instance offsets (point into active buffer, 1 frame per instance) ---
     luisa::vector<uint> vat_local_counters(vat_count, 0u);
     for (auto& inst : _instances_cpu) {
         if ((inst.type & 0xFu) != 0u) continue;
@@ -559,7 +527,6 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
             mesh.position_base + local_idx * mesh.vertex_count);
     }
 
-    // Deformable meshes — count per-topology instances and assign offsets
     if (_has_deform) {
         for (uint mesh_idx = 0u; mesh_idx < _deformMeshes.size(); ++mesh_idx) {
             auto& dm = _deformMeshes[mesh_idx];
@@ -569,7 +536,6 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
             dm.uv_base = total_uvs;
 
             uint instance_count = 0u;
-            // Remapped mesh_id = vat_count + mesh_idx
             uint remapped_id = vat_count + mesh_idx;
             for (uint i = _deformStartIdx; i < _instanceCount; ++i) {
                 if (_instances_cpu[i].mesh_id == remapped_id) ++instance_count;
@@ -580,7 +546,6 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
             total_uvs += dm.vertex_count;
         }
 
-        // Set packed_offsets for deformable instances (O(N) single pass)
         luisa::vector<uint> mesh_local_counters(_deformMeshes.size(), 0u);
         for (uint i = _deformStartIdx; i < _instanceCount; ++i) {
             auto& inst = _instances_cpu[i];
@@ -592,17 +557,14 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
         }
     }
 
-    // --- Allocate source data buffers (all VAT frames) ---
     _vatAllPositions = _device.create_buffer<luisa::float4>(max(1u, total_all_positions));
     _vatAllNormals = _device.create_buffer<luisa::float4>(max(1u, total_all_positions));
 
-    // --- Allocate active data buffers (per-instance, single frame) ---
     _vatPositions = _device.create_buffer<luisa::float4>(max(1u, total_active_positions));
     _vatNormals = _device.create_buffer<luisa::float4>(max(1u, total_active_normals));
     _vatIndices = _device.create_buffer<compute::Triangle>(max(1u, total_indices));
     _procUVs = _device.create_buffer<luisa::float2>(max(1u, total_uvs));
 
-    // --- Build ProcMeshMeta buffer (VAT topologies + deform topologies) ---
     uint total_topologies = vat_count + deform_count;
     _procMeshMeta = _device.create_buffer<ProcMeshMeta>(max(1u, total_topologies));
     if (total_topologies > 0u) {
@@ -623,7 +585,6 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
         stream << _procMeshMeta.copy_from(meta_cpu.data());
     }
 
-    // --- Upload source data (all VAT frames to _vatAllPositions/_vatAllNormals) ---
     for (auto& mesh : _vatMeshes) {
         uint pos_count = mesh.frame_count * mesh.vertex_count;
 
@@ -651,28 +612,23 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
         stream << _vatAllNormals.view(mesh.all_data_base, pos_count)
                     .copy_from(norm4.data());
 
-        // Upload indices (shared per topology)
         stream << _vatIndices.view(mesh.index_base, mesh.tri_count)
                     .copy_from(mesh.indices_cpu.data());
 
-        // Upload static UVs
         if (!mesh.uvs_cpu.empty()) {
             stream << _procUVs.view(mesh.uv_base, mesh.vertex_count)
                         .copy_from(mesh.uvs_cpu.data());
         }
     }
 
-    // Upload deform data to active buffers (replicated base meshes, packed into float4 with UVs)
     if (_has_deform) {
         for (uint mesh_idx = 0u; mesh_idx < _deformMeshes.size(); ++mesh_idx) {
             auto& dm = _deformMeshes[mesh_idx];
             uint remapped_id = vat_count + mesh_idx;
 
-            // Upload indices (shared per topology)
             stream << _vatIndices.view(dm.index_base, dm.tri_count)
                         .copy_from(dm.indices_cpu.data());
 
-            // Build replicated float4 positions with uv_u in .w
             luisa::vector<luisa::float4> replicated_pos;
             luisa::vector<luisa::float4> replicated_norm;
             for (uint i = 0u; i < _instanceCount; ++i) {
@@ -695,14 +651,12 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
                             .copy_from(replicated_norm.data());
             }
 
-            // Upload static UVs
             if (!dm.uvs_cpu.empty()) {
                 stream << _procUVs.view(dm.uv_base, dm.vertex_count)
                             .copy_from(dm.uvs_cpu.data());
             }
         }
 
-        // Create base positions + normals buffers (one copy per topology)
         uint total_base_verts = 0u;
         for (auto& dm : _deformMeshes) {
             total_base_verts += dm.vertex_count;
@@ -724,12 +678,10 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
         }
         stream << _deformBaseOffsets.copy_from(offsets_cpu.data());
 
-        // Create deform state buffer
         _deformStateBuffer = _device.create_buffer<ProcDeformState>(_deformInstanceCount);
         stream << _deformStateBuffer.copy_from(_deformStateCPU.data());
     }
 
-    // --- Create GPU buffers ---
     _instanceBuffer = _device.create_buffer<ProcInstanceData>(_instanceCount);
     _aabbBuffer = _device.create_buffer<AABB>(_instanceCount);
 
@@ -773,9 +725,7 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
     }
     stream << _aabbBuffer.copy_from(cpu_aabbs.data());
 
-    // --- VAT interpolation: compute active positions/normals + AABBs ---
     if (_has_vat) {
-        // Collect all VAT instance indices for initial dispatch
         luisa::vector<uint> vat_indices;
         for (uint i = 0u; i < _instanceCount; ++i) {
             if ((_instances_cpu[i].type & 0xFu) == 0u) {
@@ -784,7 +734,7 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
         }
         uint vat_instance_count = static_cast<uint>(vat_indices.size());
 
-        // Allocate and fill dispatch buffer
+        core::GpuGraveyard::instance().retire(std::move(_vatDispatchBuf));
         _vatDispatchBuf = _device.create_buffer<uint>(max(1u, vat_instance_count));
         if (vat_instance_count > 0u) {
             stream << _vatDispatchBuf.view(0u, vat_instance_count)
@@ -798,10 +748,11 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
             _vatAllPositions, _vatAllNormals,
             _procMeshMeta)
             .dispatch(vat_instance_count, 256u);
-    } else _vatDispatchBuf = _device.create_buffer<uint>(1u);
+    } else {
+        core::GpuGraveyard::instance().retire(std::move(_vatDispatchBuf));
+        _vatDispatchBuf = _device.create_buffer<uint>(1u);
+    }
 
-    // Run the deform shader for initial deformed positions + AABBs (type=3).
-    // Without a shader id the instances simply keep the rest-pose upload above.
     if (_has_deform && _deformShader.is_set()) {
         if (_deformInstanceCount > 0u) {
             _deformStateCPU[0].params[0].x = 0.0f;
@@ -821,7 +772,6 @@ void ProceduralGeometry::build(Stream& stream) noexcept {
                "rendering the rest-pose mesh (no per-frame deformation)");
     }
 
-    // Create ProceduralPrimitive with the AABB buffer
     _blas = _device.create_procedural_primitive(_aabbBuffer.view());
     stream << _blas.build();
 
@@ -842,7 +792,6 @@ void ProceduralGeometry::set_anim_state(uint instance_idx, float fps,
 bool ProceduralGeometry::update(Stream& stream, float time) noexcept {
     if (!_built || _instanceCount == 0u) return false;
 
-    // Advance animation frames per instance (VAT only), track dirty indices
     bool any_changed = false;
     _dirtyVatIndices.clear();
     for (uint i = 0u; i < _instanceCount; ++i) {
@@ -868,7 +817,6 @@ bool ProceduralGeometry::update(Stream& stream, float time) noexcept {
         any_changed = true;
     }
 
-    // Upload dirty deform states
     if (_has_deform && !_dirtyDeformIndices.empty()) {
         for (uint idx : _dirtyDeformIndices) {
             stream << _deformStateBuffer.view(idx, 1u).copy_from(&_deformStateCPU[idx]);
@@ -890,8 +838,11 @@ bool ProceduralGeometry::update(Stream& stream, float time) noexcept {
     if (_has_vat && !_dirtyVatIndices.empty()) {
         profiler.set_pass("Proc/VATInterp");
         uint dirty_count = static_cast<uint>(_dirtyVatIndices.size());
-        // Reallocate dispatch buffer if needed (dirty count may vary per frame)
+        // Reallocate dispatch buffer if needed (dirty count may vary per frame).
+        // The old buffer was read by the previous frame's interpolate dispatch
+        // on this same stream — retire instead of eager-free.
         if (!_vatDispatchBuf || _vatDispatchBuf.size() < dirty_count) {
+            core::GpuGraveyard::instance().retire(std::move(_vatDispatchBuf));
             _vatDispatchBuf = _device.create_buffer<uint>(max(1u, dirty_count));
         }
         stream << _vatDispatchBuf.view(0u, dirty_count)
@@ -923,6 +874,6 @@ bool ProceduralGeometry::update(Stream& stream, float time) noexcept {
     return true;
 }
 
-} // namespace newtype::scene
+}
 
-#endif // NT_ENABLE_PROCEDURAL
+#endif

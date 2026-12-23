@@ -111,7 +111,7 @@ private:
     float                           mRefDistance    = 1.f;
 };
 
-} // namespace newtype::audio
+}
 
 #else
 // NT_ENABLE_AUDIO=0 / NT_ENABLE_SPATIAL_AUDIO=0 stub — no-op like
@@ -146,6 +146,6 @@ public:
     template<typename... A> void                update( A &&... ) {}
     template<typename... A> void                drawUi() {}
 };
-} // namespace newtype::audio
+}
 
 #endif // NT_ENABLE_AUDIO && NT_ENABLE_SPATIAL_AUDIO

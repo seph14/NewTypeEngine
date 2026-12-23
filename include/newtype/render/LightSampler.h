@@ -1,22 +1,18 @@
-//
-// Created by Claude on 2026/03/25.
-//
-
 #pragma once
 
 #include <luisa/luisa-compute.h>
 #include <luisa/runtime/image.h>
+#include <cmath>
 #include "MaterialPool.h"
 #include "cinder/Surface.h"
 
 namespace newtype {
 
-// Forward declarations
 namespace scene {
 class Geometry;
 class MeshShape;
 class LightShape;
-} // namespace scene
+}
 
 namespace render {
 
@@ -57,10 +53,10 @@ static_assert(sizeof(AliasEntry) == 16u);
  * Stored during build phase for generating the alias table.
  */
 struct EmissiveTriangleRecord {
-    const scene::MeshShape *shape;     // Pointer to the shape (for vertex access)
-    uint          instance_id;   // Which instance contains this triangle
-    uint          primitive_id;  // Which triangle within the instance
-    uint          triangle_index;// Global triangle index
+    const scene::MeshShape *shape;
+    uint          instance_id;
+    uint          primitive_id;
+    uint          triangle_index;
     float         area;          // Triangle area (in world space)
     luisa::float3 emission;      // Emissive color (cached for CPU-side power recalculation)
     float         power;         // Luminance * area
@@ -95,12 +91,25 @@ private:
     uint _width, _height;
     bool _built = false;
 
-    // Original envmap (for radiance lookup)
     Image<float> _envmap;
 
     // GPU CDF buffers (efficient binary search)
     luisa::compute::Buffer<float> _cdfs_buffer_marginal;     // (height+1) floats
     luisa::compute::Buffer<float> _cdfs_buffer_conditional;  // height*(width+1) floats
+
+    // Sun-excluded CDF pair for the DI analytic sun stream (env-flashy doc
+    // F1): the procedural sun disc holds ~29% of the env CDF mass on ~16
+    // texels, making the env stream a Bernoulli sampler for any glossy lobe
+    // that reflects it. The excluded pair zeroes those texels (pdf reads 0
+    // there by construction), and their energy is covered by n_sun uniform-
+    // in-cone draws with q_sun = 1/Omega_cone (PassDI candidate kernel) —
+    // p_hat/q_sun is near-constant across the disc, killing the count
+    // variance at its source. Identical to the original pair when no sun
+    // stream exists (non-procedural envmaps / sun below horizon), so DI
+    // consumers can use it unconditionally.
+    luisa::compute::Buffer<float> _cdfs_buffer_marginal_excl;
+    luisa::compute::Buffer<float> _cdfs_buffer_conditional_excl;
+    float _integral_excl = 0.0f;
 
     // --- Rotation / Exposure / Sky parameters ---
     float _yaw = 0.0f;             // radians, horizontal rotation around Y
@@ -113,11 +122,19 @@ private:
     luisa::compute::Buffer<luisa::float3x3> _rotationBuffer;
     bool _rotationDirty = true;
 
-    // Procedural sky parameters
     float _turbidity = 2.5f;
     float _sunIntensity = 1.5f;
     luisa::float3 _groundAlbedo{luisa::make_float3(0.3f)};
     bool _isProcedural = false;
+
+    // Analytic sun-stream parameters: the sampling cone is chosen so every
+    // zeroed (excluded) texel lies entirely inside it —
+    // directions with q_env_excl == 0 always have q_sun > 0, so no p_hat > 0
+    // direction is left without a stream (the firefly guard for the α-MIS
+    // denominators). q_sun = _sunInvOmega is uniform-in-cone: 1/Ω_cone.
+    bool  _sunStreamValid = false;   // procedural sky with sun above horizon
+    float _sunCosRadius = -2.0f;     // cos of the sampling-cone half-angle
+    float _sunInvOmega = 0.0f;       // 1 / Ω_cone
 
     void _update_rotation() noexcept;
 
@@ -125,27 +142,32 @@ public:
     explicit EnvironmentLight(Device &device) noexcept;
     ~EnvironmentLight() = default;
 
-    /**
-     * @brief Build environment light from HDR image
-     */
     void build(Image<float> &&envmap, Stream &stream) noexcept;
 
     /**
-     * @brief Build CDFs from CPU-side pixel data
+     * @brief Build CDFs from CPU-side pixel data — original AND sun-excluded
+     * pair in one merged row walk. When `_sunStreamValid`, the excluded pair
+     * zeroes texels whose envmap-local direction lies within
+     * `excl_cos_radius` of `local_sun_dir`; otherwise it mirrors the original
+     * pair so DI's unconditional excl-table reads are a no-op. Per-pair
+     * expression and accumulation order are fixed (ascending-i rows,
+     * ascending-j marginals) for deterministic output.
      */
-    void build_cdfs(const float* rgba_data, Stream &stream) noexcept;
+    void build_cdfs(const float* rgba_data, Stream &stream,
+                    luisa::float3 local_sun_dir = luisa::make_float3(0.0f),
+                    float excl_cos_radius = 1.0f) noexcept;
 
     /**
      * @brief Generate Rayleigh/Mie procedural sky
+     *
+     * 1025x512 by default: the sun disc (~0.57 deg radius) needs >=6 texels
+     * across for the coverage-based anti-aliased edge, and 512 rows keeps the
+     * vertical Rayleigh gradient from contour-banding when magnified on screen.
      */
-    void generate_procedural_sky(Stream &stream, uint width = 512u, uint height = 256u) noexcept;
+    void generate_procedural_sky(Stream &stream, uint width = 1024u, uint height = 512u) noexcept;
 
-    /**
-     * @brief Regenerate procedural sky with current parameters
-     */
     void regenerate_procedural_sky(Stream &stream) noexcept;
 
-    /// Rotation / Exposure API
     void set_yaw(float yaw_rad) noexcept;
     void set_elevation(float elev_rad) noexcept;
     void set_exposure(float exp) noexcept { _exposure = exp; }
@@ -157,8 +179,11 @@ public:
     // when a new matrix was queued — consumers with rotation-dependent cached
     // GPU state (env presampled candidates) must order behind the upload.
     bool update_rotation_buffer(Stream &stream) noexcept;
+    // True when the next update_rotation_buffer() call will queue an upload
+    // (yaw/elevation edited). Lets the pipeline pre-order the rare upload
+    // against its tail readers before dispatching it.
+    [[nodiscard]] bool rotation_dirty() const noexcept { return _rotationDirty; }
 
-    /// Accessors
     [[nodiscard]] bool has_envmap() const noexcept { return _built; }
     [[nodiscard]] const Image<float>& envmap() const noexcept { return _envmap; }
     [[nodiscard]] const CDFs& cdfs() const noexcept { return _cdfs; }
@@ -170,6 +195,13 @@ public:
     [[nodiscard]] const luisa::float3x3& rotation_matrix() const noexcept { return _rotationMatrix; }
     [[nodiscard]] const luisa::compute::Buffer<luisa::float3x3>& rotation_buffer() const noexcept { return _rotationBuffer; }
     [[nodiscard]] bool is_procedural() const noexcept { return _isProcedural; }
+
+    [[nodiscard]] const luisa::compute::Buffer<float>& cdf_marginal_excl() const noexcept { return _cdfs_buffer_marginal_excl; }
+    [[nodiscard]] const luisa::compute::Buffer<float>& cdf_conditional_excl() const noexcept { return _cdfs_buffer_conditional_excl; }
+    [[nodiscard]] float integral_excl() const noexcept { return _integral_excl; }
+    [[nodiscard]] bool sun_stream_valid() const noexcept { return _sunStreamValid; }
+    [[nodiscard]] float sun_cos_radius() const noexcept { return _sunCosRadius; }
+    [[nodiscard]] float sun_inv_omega() const noexcept { return _sunInvOmega; }
 };
 
 //==============================================================================
@@ -201,29 +233,20 @@ public:
     // GPU Sampling Data (DSL-accessible)
     //==========================================================================
 
-    /**
-     * @brief Compact triangle data for GPU
-     *
-     * Stores the minimum information needed to evaluate a light:
-     * - Instance ID (for transform lookup)
-     * - Primitive ID (for triangle indexing)
-     * - Emission color
-     */
     struct TriangleLight {
         uint          instance_id;    // 4  @ 0
         uint          primitive_id;   // 4  @ 4
         float         area;           // 4  @ 8
         float         pdf;            // 4  @ 12  (power / total_power, precomputed)
         // Precomputed world-space geometric normal, normalize(cross(v1-v0, v2-v0)),
-        // refreshed alongside the vertex buffer in update_transforms. Replaces the
-        // per-eval cross+normalize in DI/GI/shade light evaluation. Stored as 3 raw
-        // floats (not luisa::float3) to keep the struct size predictable.
+        // refreshed alongside the vertex buffer in update_transforms. Stored as
+        // 3 raw floats (not luisa::float3) to keep the struct size predictable.
         float         nx;             // 4  @ 16
         float         ny;             // 4  @ 20
         float         nz;             // 4  @ 24
         // Baked emissive color (copy of MaterialData::emission). Refreshed in
-        // _upload_to_gpu / update_weights / update_transforms; lets every light-eval
-        // site skip the 192-byte MaterialData read it previously paid for .emission.
+        // _upload_to_gpu / update_weights / update_transforms; lets every
+        // light-eval site skip the 192-byte MaterialData read for .emission.
         float         ex;             // 4  @ 28
         float         ey;             // 4  @ 32
         float         ez;             // 4  @ 36
@@ -236,30 +259,23 @@ public:
      * Parallel to TriangleLight buffer (same index).
      */
     struct TriangleVertexData {
-        luisa::float3 v0;  // First vertex position (world space)
-        luisa::float3 v1;  // Second vertex position (world space)
-        luisa::float3 v2;  // Third vertex position (world space)
-        //uint            _padding;  // Pad to 16-byte boundary
+        luisa::float3 v0;
+        luisa::float3 v1;
+        luisa::float3 v2;
     };
 
-    /**
-     * @brief Light sampling result
-     *
-     * Returned by the GPU sampling function.
-     */
     struct Sample {
         uint          triangle_index;// Index into triangle_lights buffer
         luisa::float2 uv;            // Barycentric coordinates on triangle
-        float         pdf;           // Selection PDF
+        float         pdf;
     };
 
 private:
     Device &_device;
 
-    // Emissive triangles
     luisa::vector<EmissiveTriangleRecord> _emissive_tris_cpu;
     Buffer<TriangleLight>       _triangle_lights;
-    Buffer<TriangleVertexData>  _triangle_vertices;  // World-space vertex positions
+    Buffer<TriangleVertexData>  _triangle_vertices;
     Buffer<AliasEntry>          _alias_table;
 
     // Persistent staging buffers (avoid per-frame heap allocation in update_transforms)
@@ -281,10 +297,8 @@ private:
     Buffer<uint> _instanceToLightBase;
     uint _instanceCount = 0u;
 
-    // Environment light
     EnvironmentLight _env_light;
 
-    // GPU buffers for envmap CDFs
     Buffer<float> _env_marginal_buffer;
     Buffer<float> _env_conditional_buffer;
 
@@ -296,7 +310,6 @@ public:
     explicit LightSampler(Device &device) noexcept;
     ~LightSampler() = default;
 
-    // Non-copyable
     LightSampler(const LightSampler&) = delete;
     LightSampler& operator=(const LightSampler&) = delete;
 
@@ -316,9 +329,6 @@ public:
     void build(Stream &stream, const scene::Geometry &geometry,
                const MaterialPool &material_pool) noexcept;
 
-    /**
-     * @brief Build with optional environment map
-     */
     void build(Stream &stream, const scene::Geometry &geometry,
                const MaterialPool &material_pool,
                luisa::compute::Image<float> &&envmap) noexcept;
@@ -329,8 +339,12 @@ public:
     void build_envmap(uint width, uint height, const float* rgba_data, Stream &stream) noexcept;
 
     /**
-     * @brief Build envmap from a Cinder Surface32f (HDR)
+     * @brief Float4 overload — the aligned buffer is borrowed by the
+     *        compressor with no intermediate copy, so the caller's vector
+     *        must outlive the call
      */
+    void build_envmap(uint width, uint height, const luisa::float4* rgba_data, Stream &stream) noexcept;
+
     void build_envmap(const ci::Surface32f &surface, Stream &stream) noexcept;
 
     /**
@@ -349,6 +363,23 @@ public:
      */
     void update_weights(Stream &stream, const MaterialPool &material_pool,
                         const scene::Geometry &geometry) noexcept;
+
+    /**
+     * @brief Partial weight refresh for emission edits on known materials
+     *
+     * Same contract as update_weights (alias table + total power + pdf rows
+     * stay exact — pdf is normalized by the global total), but recomputes
+     * emission/power only for records of the listed materials via
+     * _materialToRecords. Skips the O(N) per-triangle vertex fetch, the
+     * _triangle_vertices re-upload, and the _instanceToLightBase rebuild —
+     * an emission edit changes none of those. The full _triangle_lights
+     * buffer is still re-serialized and uploaded (every record's pdf field
+     * depends on the global _total_power). Records of materials not in the
+     * sampler's set are untouched; materials with no records are a no-op.
+     */
+    void update_emissions(Stream &stream, const MaterialPool &material_pool,
+                          const scene::Geometry &geometry,
+                          luisa::span<const uint> material_ids) noexcept;
 
     /**
      * @brief Update light vertex positions (and optionally areas) when transforms change
@@ -399,14 +430,8 @@ public:
      */
     [[nodiscard]] Float light_pdf(const UInt &triangle_index) const noexcept;
 
-    /**
-     * @brief Sample environment map (GPU-side)
-     */
     [[nodiscard]] auto sample_env(const Float2 &u) const noexcept;
 
-    /**
-     * @brief Get environment map PDF
-     */
     [[nodiscard]] auto env_pdf(const Float3 &direction) const noexcept;
 
     /**
@@ -451,6 +476,7 @@ public:
     void regenerate_procedural_sky(Stream &stream) noexcept { _env_light.regenerate_procedural_sky(stream); }
     // Returns true when update_rotation_buffer queued a new matrix this call.
     bool update_env_rotation(Stream &stream) noexcept { return _env_light.update_rotation_buffer(stream); }
+    [[nodiscard]] bool env_rotation_dirty() const noexcept { return _env_light.rotation_dirty(); }
 
     //==========================================================================
     // GPU Resource Access (for shader binding)
@@ -465,6 +491,21 @@ public:
     [[nodiscard]] const Buffer<float>& env_conditional() const noexcept { return _env_conditional_buffer; }
     [[nodiscard]] const luisa::compute::Buffer<float>& env_cdf_marginal() const noexcept { return _env_light._cdfs_buffer_marginal; }
     [[nodiscard]] const luisa::compute::Buffer<float>& env_cdf_conditional() const noexcept { return _env_light._cdfs_buffer_conditional; }
+    [[nodiscard]] const luisa::compute::Buffer<float>& env_cdf_marginal_excl() const noexcept { return _env_light.cdf_marginal_excl(); }
+    [[nodiscard]] const luisa::compute::Buffer<float>& env_cdf_conditional_excl() const noexcept { return _env_light.cdf_conditional_excl(); }
+    [[nodiscard]] float env_integral_excl() const noexcept { return _env_light.integral_excl(); }
+    [[nodiscard]] bool env_sun_stream_valid() const noexcept { return _env_light.sun_stream_valid(); }
+    [[nodiscard]] float env_sun_cos_radius() const noexcept { return _env_light.sun_cos_radius(); }
+    [[nodiscard]] float env_sun_inv_omega() const noexcept { return _env_light.sun_inv_omega(); }
+    // Envmap-local sun center (generation bakes elevation at local phi = pi/2);
+    // world direction = env_rotation_matrix() * this (same shader-side operator
+    // uv_to_direction uses — true since the BUG-06 azimuth unification: both
+    // families now share phi = 2*pi*u, so the cone tracks the rendered disc).
+    [[nodiscard]] luisa::float3 env_sun_dir_local() const noexcept {
+        float se = std::sin(_env_light.elevation());
+        float ce = std::cos(_env_light.elevation());
+        return luisa::make_float3(0.0f, se, ce);
+    }
     [[nodiscard]] const Image<float>& envmap_image() const noexcept { return _env_light._envmap; }
     [[nodiscard]] float env_integral() const noexcept { return _env_light._cdfs.integral; }
     [[nodiscard]] uint env_width() const noexcept { return _env_light._width; }
@@ -482,26 +523,53 @@ private:
     // Internal Helpers
     //==========================================================================
 
-    /**
-     * @brief Scan geometry for emissive triangles
-     */
     void _collect_emissive_tris(
         const scene::Geometry &geometry,
         const MaterialPool &material_pool) noexcept;
 
-    /**
-     * @brief Build alias table from collected triangles
-     */
     void _build_alias_table(Stream &stream) noexcept;
 
     /**
      * @brief Upload light data to GPU
+     *
+     * Full path (build/rebuild): instance map + vertex fetch + lights.
+     * total_instances = the geometry's full instance count — the
+     * instance->light-base map must cover EVERY instance id, not just
+     * emissive ones (BRDF hits index it by instance id).
      */
-    void _upload_to_gpu(Stream &stream) noexcept;
+    void _upload_to_gpu(Stream &stream, uint total_instances) noexcept;
 
     /**
-     * @brief Calculate triangle area
+     * @brief Re-serialize the full _triangle_lights buffer into _light_staging
+     *        and upload it
+     *
+     * Refreshes the scalar fields (ids/area/pdf/emission) of every row from
+     * the CPU records — full buffer, NOT dirty-row ranges: every record's
+     * pdf is power * _total_power_inv (globally normalized), so any power
+     * edit rewrites every pdf. Preserves the nx/ny/nz staged by the last
+     * _upload_vertices (emission-only refreshes skip the vertex fetch).
      */
+    void _upload_lights(Stream &stream) noexcept;
+
+    /**
+     * @brief Refetch world-space vertices + light normals into the staging
+     *        mirrors and upload _triangle_vertices
+     *
+     * Only build/rebuild and update_transforms call this — an emission edit
+     * cannot change vertices, areas, or normals. The recomputed normals are
+     * staged into _light_staging's nx/ny/nz and survive the following
+     * _upload_lights (which refreshes only the scalar fields).
+     */
+    void _upload_vertices(Stream &stream) noexcept;
+
+    /**
+     * @brief Rebuild + upload the instance→light-base map
+     *
+     * Topology-only (instance→record layout): unchanged by emission edits
+     * and transform updates, so only the full build path calls it.
+     */
+    void _upload_instance_map(Stream &stream, uint total_instances) noexcept;
+
     [[nodiscard]] float _triangle_area(
         const scene::MeshShape &shape,
         uint primitive_id) const noexcept;
@@ -516,9 +584,6 @@ private:
         luisa::float3 &v1,
         luisa::float3 &v2) const noexcept;
 
-    /**
-     * @brief Sample point on triangle (helper for ReSTIR)
-     */
     [[nodiscard]] static Float3 _sample_triangle(
         const Float3 &p0, const Float3 &p1, const Float3 &p2,
         const Float2 &u) noexcept;
@@ -548,8 +613,8 @@ struct EmissiveTriangle {
     luisa::float3 emission{0.0f};
 };
 
-} // namespace render
-} // namespace newtype
+}
+}
 
 //==============================================================================
 // DSL Struct Registration
@@ -574,7 +639,7 @@ LUISA_STRUCT(newtype::render::LightSampler::TriangleLight,
 };
 
 LUISA_STRUCT(newtype::render::LightSampler::TriangleVertexData,
-              v0, v1, v2/*, _padding*/) { };
+              v0, v1, v2) { };
 
 LUISA_STRUCT(newtype::render::LightSampler::Sample,
               triangle_index, uv, pdf) {};

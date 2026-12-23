@@ -123,6 +123,22 @@ inline constexpr float kDispersionCauchyAnchor = 1.5168f;  // 523655/λ_d², zer
     return ite(abbe > 0.0f, max(n_d + delta, 1.0001f), n_d);
 }
 
+/**
+ * @brief Continuous-wavelength IOR from the Abbe number (Cauchy first-order fit)
+ *
+ * Same KHR closed form as dispersed_ior() but for an arbitrary wavelength in
+ * micrometers instead of the discrete R/G/B channel triple — the screen-space
+ * chromatic aberration feature uses it to sweep spectral taps across the
+ * visible band. Anchoring matches dispersed_ior(): n(λ_d) = n_d and the Abbe
+ * floor of 5 applies. `abbe` <= 0 → n_d (dispersion off).
+ */
+[[nodiscard]] inline Float dispersed_ior_wavelength(
+    Expr<float> n_d, Expr<float> abbe, Expr<float> lam_um) noexcept {
+    Float b = (n_d - 1.0f) / max(abbe, 5.0f);
+    Float delta = b * (kDispersionCauchyUm2 / sqr(lam_um) - kDispersionCauchyAnchor);
+    return ite(abbe > 0.0f, max(n_d + delta, 1.0001f), n_d);
+}
+
 /// Stochastic channel pick from a uniform variate: 0=R, 1=G, 2=B (1/3 each).
 [[nodiscard]] inline UInt pick_dispersion_channel(Expr<float> u) noexcept {
     return min(cast<uint>(u * 3.0f), 2u);
@@ -186,19 +202,11 @@ inline constexpr float kDispersionCauchyAnchor = 1.5168f;  // 523655/λ_d², zer
     Expr<luisa::float3> wi,
     Expr<luisa::float2> alpha) noexcept;
 
-/**
- * @brief Sample GGX microfacet normal
- *
- * Importance sampling of GGX distribution for BSDF sampling.
- */
 [[nodiscard]] Float3 sample_ggx_wh(
     Expr<luisa::float3> wo,
     Expr<luisa::float2> alpha,
     Expr<luisa::float2> u) noexcept;
 
-/**
- * @brief PDF of sampled GGX microfacet normal
- */
 [[nodiscard]] Float ggx_pdf(
     Expr<luisa::float3> wo,
     Expr<luisa::float3> wh,
@@ -217,6 +225,19 @@ inline constexpr float kDispersionCauchyAnchor = 1.5168f;  // 523655/λ_d², zer
  */
 inline constexpr float kMinRoughness = 0.03f;
 
+/// Cheap-p̂ eligibility thresholds. kCheapPhatRoughness confines the
+/// Lambertian RIS-target swap to surfaces where the diffuse term dominates
+/// (the RTXDI roughnessThreshold anchor; the in-repo kin is the
+/// brdfCandidateRoughnessCutoff knob that gates the BRDF STREAM — this
+/// constant is the target-function analogue; tune together if A/B says
+/// so). kCheapPhatAlbedoFloor (kSlot0EnergyGateFloor precedent) excludes
+/// the degenerate black surface: true p̂ keeps the gate-open dielectric-GGX
+/// reflection while albedo/π → 0 — the unbounded f_true/p̂ class. This
+/// guard is albedo-positivity, NOT spec_gate == 0: the slot-0 gate is open
+/// for essentially every real dielectric (ior 1.5 → R0 0.04).
+inline constexpr float kCheapPhatRoughness  = 0.5f;
+inline constexpr float kCheapPhatAlbedoFloor = 1e-3f;
+
 /**
  * @brief Convert roughness to GGX alpha
  *
@@ -229,6 +250,20 @@ inline constexpr float kMinRoughness = 0.03f;
 
 [[nodiscard]] inline Float2 roughness_to_alpha(Float2 roughness) noexcept {
     return sqr(max(roughness, make_float2(kMinRoughness)));
+}
+
+/// Specular-lobe anisotropic GGX alpha from (roughness, anisotropic).
+/// The MaterialBSDF factories build it once per surface construction
+/// (alpha_val) so evaluate/evaluate_split/sample/pdf do not rebuild it per
+/// call. The roughness floor (kMinRoughness, applied inside
+/// roughness_to_alpha) applies at the roughness level; callers pass their
+/// roughness member/param (floored or not).
+[[nodiscard]] inline Float2 spec_alpha_from(
+    Expr<float> roughness, Expr<float> anisotropic) noexcept {
+    Float aspect = sqrt(max(1.f - anisotropic * 0.9f, 0.1f));
+    return roughness_to_alpha(make_float2(
+        max(roughness / aspect, 1e-4f),
+        max(roughness * aspect, 1e-4f)));
 }
 
 //==============================================================================
@@ -289,20 +324,24 @@ inline constexpr float kMinRoughness = 0.03f;
 struct LambertianBSDF {
     Expr<luisa::float3> albedo;
 
-    /** @brief Evaluate BRDF */
     [[nodiscard]] Float3 evaluate(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
         Expr<luisa::float3> normal) const noexcept;
 
-    /** @brief Sample BRDF (cosine-weighted) */
+    /** @brief Sample BRDF (cosine-weighted); template skip: every
+     *         MaterialBSDF::sample lobe dispatch passes a write-only pdf
+     *         sink (the mixture pdf is recomputed by pdf() at the dispatch
+     *         tail), so sample<false> elides the dead per-lobe pdf IR while
+     *         keeping one body (wi's expression sequence is identical by
+     *         construction). Default keeps the contract. */
+    template<bool WantPdf = true>
     [[nodiscard]] Float3 sample(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> normal,
         Expr<luisa::float2> u,
         Float& out_pdf) const noexcept;
 
-    /** @brief PDF of sampling */
     [[nodiscard]] Float pdf(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
@@ -314,40 +353,41 @@ struct LambertianBSDF {
  *
  * Uses Cook-Torrance microfacet model:
  * f = D * F * G / (4 * cos(wo) * cos(wi))
+ *
+ * The orthonormal basis is a CONSTRUCTION input (Expr<float3x3> tnb).
+ * CONTRACT: the caller's basis must be built from the same normal the
+ * entry points expect (MaterialBSDF passes tnb_val, built at view
+ * construction from the construction normal).
  */
 struct MicrofacetBSDF {
     Expr<luisa::float3> albedo;
-    Expr<luisa::float2> alpha;         // Roughness^2 (alpha.x for tangent, alpha.y for bitangent)
+    Expr<float2> alpha;         // Roughness^2 (alpha.x for tangent, alpha.y for bitangent)
     Expr<float> metallic;       // 0 = dielectric, 1 = conductor
     Expr<float> ior;            // Index of refraction (for dielectric)
     Expr<float> iridescence;
     Expr<float> iridescence_ior;
     Expr<float> iridescence_thickness;
-    Expr<luisa::float3> tangent_dir;  // world-space tangent
-    Expr<float> bitangent_sign;                        // handedness
+    Expr<luisa::float3x3> tnb;  // (tangent, bitangent, normal) basis — construction input
     // Complex-IOR conductor Fresnel — active when metallic > 0.5 AND conductor_k != 0.
     // attenuation slot is overloaded as conductor_eta_re.
     Expr<luisa::float3> conductor_eta;
     Expr<luisa::float3> conductor_k;
 
-    /** @brief Evaluate BRDF */
     [[nodiscard]] Float3 evaluate(
         Expr<luisa::float3> wo,
-        Expr<luisa::float3> wi,
-        Expr<luisa::float3> normal) const noexcept;
+        Expr<luisa::float3> wi) const noexcept;
 
-    /** @brief Sample BRDF (GGX importance sampling) */
+    /** @brief Sample BRDF (GGX importance sampling); template skip
+     *         (see LambertianBSDF::sample). */
+    template<bool WantPdf = true>
     [[nodiscard]] Float3 sample(
         Expr<luisa::float3> wo,
-        Expr<luisa::float3> normal,
         Expr<luisa::float2> u,
         Float& out_pdf) const noexcept;
 
-    /** @brief PDF of sampling */
     [[nodiscard]] Float pdf(
         Expr<luisa::float3> wo,
-        Expr<luisa::float3> wi,
-        Expr<luisa::float3> normal) const noexcept;
+        Expr<luisa::float3> wi) const noexcept;
 };
 
 //==============================================================================
@@ -367,13 +407,14 @@ struct MicrofacetTransmissionBSDF {
     Expr<float> eta;          // IOR ratio: eta_i / eta_t (e.g., 1.0/ior for entering)
     Expr<float> ior;          // absolute IOR of dielectric material
 
-    /** @brief Evaluate BTDF */
     [[nodiscard]] Float3 evaluate(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
         Expr<luisa::float3> normal) const noexcept;
 
-    /** @brief Sample BTDF (Fresnel-weighted reflection or transmission) */
+    /** @brief Sample BTDF (Fresnel-weighted reflection or transmission);
+     *         template skip (see LambertianBSDF::sample). */
+    template<bool WantPdf = true>
     [[nodiscard]] Float3 sample(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> normal,
@@ -394,7 +435,9 @@ struct MicrofacetTransmissionBSDF {
      * reflection lobe stay at the d-line IOR (dispersion in reflection is
      * negligible); only the refraction direction, its eta-Jacobian pdf, and
      * the transmission Fresnel factor use the channel IOR.
+     * template skip — see LambertianBSDF::sample.
      */
+    template<bool WantPdf = true>
     [[nodiscard]] Float3 sample(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> normal,
@@ -405,7 +448,6 @@ struct MicrofacetTransmissionBSDF {
         Bool& out_is_transmission,
         Float3& out_dispersion_tint) const noexcept;
 
-    /** @brief PDF of sampling */
     [[nodiscard]] Float pdf(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
@@ -428,13 +470,14 @@ struct DielectricBSDF {
     Expr<float> roughness;
     Expr<float> ior;
 
-    /** @brief Evaluate dielectric BSDF */
     [[nodiscard]] Float3 evaluate(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
         Expr<luisa::float3> normal) const noexcept;
 
-    /** @brief Sample dielectric BSDF */
+    /** @brief Sample dielectric BSDF (template skip — see
+     *         LambertianBSDF::sample). */
+    template<bool WantPdf = true>
     [[nodiscard]] Float3 sample(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> normal,
@@ -443,7 +486,9 @@ struct DielectricBSDF {
         Bool& out_is_transmission) const noexcept;
 
     /** @brief Sample dielectric BSDF with stochastic dispersion (see
-     *         MicrofacetTransmissionBSDF::sample — forwarded). */
+     *         MicrofacetTransmissionBSDF::sample — forwarded;
+     *         template skip). */
+    template<bool WantPdf = true>
     [[nodiscard]] Float3 sample(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> normal,
@@ -454,7 +499,6 @@ struct DielectricBSDF {
         Bool& out_is_transmission,
         Float3& out_dispersion_tint) const noexcept;
 
-    /** @brief PDF of sampling */
     [[nodiscard]] Float pdf(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
@@ -480,20 +524,20 @@ struct ThinDielectricBSDF {
     Expr<float> roughness;
     Expr<float> ior;
 
-    /** @brief Evaluate thin dielectric BSDF */
     [[nodiscard]] Float3 evaluate(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
         Expr<luisa::float3> normal) const noexcept;
 
-    /** @brief Sample thin dielectric BSDF */
+    /** @brief Sample thin dielectric BSDF (template skip — see
+     *         LambertianBSDF::sample). */
+    template<bool WantPdf = true>
     [[nodiscard]] Float3 sample(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> normal,
         Expr<luisa::float2> u,
         Float& out_pdf) const noexcept;
 
-    /** @brief PDF of sampling */
     [[nodiscard]] Float pdf(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
@@ -507,10 +551,7 @@ struct ThinDielectricBSDF {
 /**
  * @brief Sheen lobe — Charlie microfacet distribution (KHR_materials_sheen)
  *
- * Velvet / peach-fuzz rim at grazing angles. Replaces the old overlay
- * sheen * (1 - cos_theta_d^5), which read ~0.97 already at theta_d = 60 deg
- * and whitened the entire material (unbounded additive energy on top of the
- * base).
+ * Velvet / peach-fuzz rim at grazing angles.
  *
  * f_sheen = strength * D_charlie(theta_h) * G_charlie * sheen_color
  *           / (4 * NoV * NoL)
@@ -540,7 +581,9 @@ struct SheenBSDF {
         Expr<luisa::float3> wi,
         Expr<luisa::float3> normal) const noexcept;
 
-    /** @brief Sample sheen lobe (cosine-weighted hemisphere) */
+    /** @brief Sample sheen lobe (cosine-weighted hemisphere; template
+     *         skip — see LambertianBSDF::sample). */
+    template<bool WantPdf = true>
     [[nodiscard]] Float3 sample(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> normal,
@@ -582,7 +625,9 @@ struct ClearcoatBSDF {
         Expr<luisa::float3> wi,
         Expr<luisa::float3> normal) const noexcept;
 
-    /** @brief Sample coat reflection (GGX NDF sampling with alpha_cc) */
+    /** @brief Sample coat reflection (GGX NDF sampling with alpha_cc;
+     *         template skip — see LambertianBSDF::sample). */
+    template<bool WantPdf = true>
     [[nodiscard]] Float3 sample(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> normal,
@@ -625,14 +670,15 @@ struct SubsurfaceBSDF {
         Expr<luisa::float3> wi,
         Expr<luisa::float3> normal) const noexcept;
 
-    /** @brief Sample SSS BRDF (bidirectional) */
+    /** @brief Sample SSS BRDF (bidirectional; template skip — see
+     *         LambertianBSDF::sample). */
+    template<bool WantPdf = true>
     [[nodiscard]] Float3 sample(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> normal,
         Expr<luisa::float2> u,
         Float& out_pdf) const noexcept;
 
-    /** @brief PDF of sampling */
     [[nodiscard]] Float pdf(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
@@ -655,20 +701,20 @@ struct SubsurfaceBSDF {
 struct FabricDiffuseBSDF {
     Expr<luisa::float3> albedo;
 
-    /** @brief Evaluate fabric diffuse BRDF */
     [[nodiscard]] Float3 evaluate(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
         Expr<luisa::float3> normal) const noexcept;
 
-    /** @brief Sample fabric diffuse BRDF (cosine-weighted hemisphere) */
+    /** @brief Sample fabric diffuse BRDF (cosine-weighted hemisphere;
+     *         template skip — see LambertianBSDF::sample). */
+    template<bool WantPdf = true>
     [[nodiscard]] Float3 sample(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> normal,
         Expr<luisa::float2> u,
         Float& out_pdf) const noexcept;
 
-    /** @brief PDF of sampling */
     [[nodiscard]] Float pdf(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
@@ -689,8 +735,8 @@ struct FabricDiffuseBSDF {
  *     — the per-shade path; views a resolved SurfaceData.
  *   - make_material_bsdf(...) — the scalar-parameter path for call sites
  *     without a SurfaceData (legacy scalar p_hat/direct-illuminance helpers,
- *     gi_bounce x2 NEE). Pins the layered/MS fields to their historical
- *     defaults, bit-identical to the previous inline aggregate constructions.
+ *     gi_bounce x2 NEE). Pins the layered/MS fields to their neutral
+ *     defaults.
  *
  * Selects between diffuse and specular based on material properties.
  * - Low metallic: Lambertian diffuse + GGX specular (layered)
@@ -724,13 +770,40 @@ struct MaterialBSDF {
     // Complex-IOR conductor Fresnel — set by make_bsdf() from SurfaceData.
     Expr<luisa::float3> conductor_k_val;
 
-    // Anisotropy-rotated tangent (item 10 hoist): the cos/sin/normalize
-    // rotation depends only on the tangent frame + anisotropic_rot + the
-    // surface normal — not on (wo, wi) — so it is computed once per
-    // construction (a pure expression node in the factories) instead of being
-    // rebuilt at every evaluate/evaluate_split/sample/pdf call site (was 10
-    // mirrored copies). Default = no rotation (tangent passed through).
+    // Anisotropy-rotated tangent: the cos/sin/normalize rotation depends only
+    // on the tangent frame + anisotropic_rot + the surface normal — not on
+    // (wo, wi) — so it is computed once per construction (a pure expression
+    // node in the factories) instead of being rebuilt at every
+    // evaluate/evaluate_split/sample/pdf call site. Default = no rotation
+    // (tangent passed through).
     Expr<luisa::float3> t_rot_val;
+
+    // Specular-lobe anisotropic alpha: spec_alpha_from(roughness,
+    // anisotropic), computed once per construction instead of at every
+    // spec-lobe dispatch site. The evaluate/evaluate_split/sample/pdf spec
+    // blocks and their MS-GGX E_i fits consume this view field. The
+    // roughened factory RECOMPUTES it from its floored roughness — never
+    // copies the incoming view's alpha_val and never clamps at the alpha
+    // level (roughness_to_alpha floors at the roughness level by design).
+    Expr<luisa::float2> alpha_val;
+
+    // Spec-lobe orthonormal basis: make_orthonormal_basis_tangent(
+    // t_rot_val, bitangent_sign, ns) — the rotated tangent over the
+    // CONSTRUCTION normal. Evaluate/sample/pdf spec traversals consume it
+    // from the view (deleting a static-Callable GPU call per traversal).
+    // The basis has no roughness dependence — the roughened factory copies
+    // it verbatim. The coat constructions do NOT use this field (they build
+    // from the UNROTATED tangent over coat_normal; see BSDF.cpp coat sites).
+    Expr<luisa::float3x3> tnb_val;
+
+    // P27g: per-call invariants hoisted to the view. spec_tint_color feeds
+    // both evaluate_split spec paths (composed + standard dispatch shapes);
+    // sss_tx_color feeds the six SubsurfaceBSDF constructions. Both are pure
+    // functions of construction-time fields, rebuilt at every call today.
+    // Deliberately view fields, NOT SurfaceData fields — the latter would
+    // bump kCallableAbiVersion and marshal through every resolver.
+    Expr<luisa::float3> spec_tint_color_val;
+    Expr<luisa::float3> sss_tx_color_val;
 
     // Lobe-list metadata. DAG view built by build_standard_lobe_list() and,
     // for layered surfaces, merged with SurfaceData's composed list via
@@ -754,6 +827,13 @@ struct MaterialBSDF {
     // evaluates against this, not the base `normal` param. Equals ns for
     // coats without their own normal map.
     Expr<luisa::float3> coat_normal;
+    // P27b: the coat lobe's basis — make_orthonormal_basis_tangent(
+    // tangent_dir, bitangent_sign, coat_normal) — built once per view in the
+    // factories instead of per evaluate/sample/pdf entry call. Consumed only
+    // inside the coat branches, so uncoated surfaces emit nothing (an
+    // expression node, not a store). No roughness dependence — the roughened
+    // factory copies it verbatim.
+    Expr<luisa::float3x3> coat_tnb_val;
     Expr<luisa::float3> fuzz_albedo;
     Expr<float> fuzz_sheen_val;
     Expr<float> fuzz_sheen_tint_val;
@@ -772,13 +852,32 @@ struct MaterialBSDF {
     Expr<float> ms_e_avg;
     Expr<luisa::float3> ms_f_avg;
 
-    /** @brief Evaluate material BSDF */
+    // Slot-0 specular energy gate (slot0_spec_gate above): 1 = evaluate the
+    // SpecularMetal/dielectric-GGX lobe (standard slot 0 / composed base
+    // slot 1), 0 = skip it (and its MS-GGX compensation) — the lobe is
+    // provably dark. TWO DISTINCT QUANTITIES BY DESIGN, never fold them into
+    // one: this eval-presence guard vs. the sampling-pool weight
+    // (metallic * spec_gate) — the eval guard must not become the pool
+    // weight or open-gate non-metals lose their dielectric specular.
+    Expr<float> spec_gate;
+
+    /** @brief Evaluate material BSDF.
+     *  Thin aliasing wrapper over evaluate_split (both out-params alias one
+     *  accumulator) — value-exact by construction; see the aliasing/order
+     *  contract on evaluate_split. */
     [[nodiscard]] Float3 evaluate(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
         Expr<luisa::float3> normal) const noexcept;
 
-    /** @brief Evaluate material BSDF with diffuse/specular separated */
+    /** @brief Evaluate material BSDF with diffuse/specular separated.
+     *  ALIASING CONTRACT (load-bearing, evaluate() relies on it): the two
+     *  out-params may alias the SAME variable. The body only ever `= def(0)`s
+     *  then `+=`s each out-param — never reads one while writing the other —
+     *  and walks the slots in a fixed order that evaluate()'s aliased sum
+     *  depends on. Reordering slots or cross-reading the outputs breaks
+     *  evaluate()'s value-exactness silently; the harness cross-entry row
+     *  (tools/bsdf_harness.cpp) is the standing detector. */
     void evaluate_split(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
@@ -786,19 +885,45 @@ struct MaterialBSDF {
         Float3& out_diffuse,
         Float3& out_specular) const noexcept;
 
-    /** @brief Sample material BSDF */
     [[nodiscard]] Float3 sample(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> normal,
         Expr<luisa::float2> u,
         Float& out_pdf) const noexcept;
 
-    /** @brief PDF of sampling */
     [[nodiscard]] Float pdf(
         Expr<luisa::float3> wo,
         Expr<luisa::float3> wi,
         Expr<luisa::float3> normal) const noexcept;
 };
+
+/// Cheap-p̂ eligibility — pure in MaterialBSDF view fields (~7 compares),
+/// evaluated inside the three Shading.h p̂ wrappers (no new view field:
+/// deletes a fourth factory-sync site, the stale-copy hazard when a
+/// roughness floor crosses the threshold, and a register-pressure field in
+/// the reuse kernels). Standard slot layout per build_standard_lobe_list:
+/// 0 spec (w = metallic*spec_gate — also 1 on the delta path, excluding
+/// glass), 1 diffuse (the only weight allowed nonzero here), 2 fabric,
+/// 3 subsurface, 4 transmission, 5 sheen, 6 clearcoat. Fabric is excluded
+/// conservatively (Ashikhmin-Premoze deviates from Lambertian enough to
+/// matter for target correlation; re-admitting it later is a
+/// predicate-local change). Full safety argument in Config.h.
+[[nodiscard]] inline Bool cheap_phat_eligible(const MaterialBSDF& bsdf) noexcept {
+    Bool only_diffuse =
+        (bsdf.lobe_list.weights[0] == 0.f) &   // spec (metallic*spec_gate; delta w=1)
+        (bsdf.lobe_list.weights[2] == 0.f) &   // fabric
+        (bsdf.lobe_list.weights[3] == 0.f) &   // subsurface
+        (bsdf.lobe_list.weights[4] == 0.f) &   // transmission
+        (bsdf.lobe_list.weights[5] == 0.f) &   // sheen (additive)
+        (bsdf.lobe_list.weights[6] == 0.f);    // clearcoat (additive)
+    return (!bsdf.has_composed_lobe_list)
+         & only_diffuse
+         & (bsdf.roughness >= kCheapPhatRoughness)
+         // Rec.709 luminance (Shading.h's luminance() inlined — Shading.h
+         // includes this header, so the helper itself is not visible here).
+         & (dot(bsdf.albedo, luisa::make_float3(0.2126f, 0.7152f, 0.0722f))
+                > kCheapPhatAlbedoFloor);
+}
 
 /// Same view with the roughness floored (RTXDI kMinRoughness parity — see
 /// SurfaceData::make_bsdf_roughened). For sites that only hold a MaterialBSDF
@@ -807,6 +932,13 @@ struct MaterialBSDF {
 /// copy with the overridden roughness is exact.
 [[nodiscard]] inline MaterialBSDF make_bsdf_roughened(
     const MaterialBSDF& bsdf, Expr<float> roughness_floor) noexcept {
+    // alpha is RECOMPUTED from the floored roughness through the full
+    // spec_alpha_from expression — never copied from the incoming view
+    // (which was built from the un-floored roughness) and never clamped at
+    // the alpha level. tnb_val is copied verbatim — the basis has no
+    // roughness dependence.
+    Float2 alpha_rough = spec_alpha_from(
+        max(bsdf.roughness, roughness_floor), bsdf.anisotropic_val);
     return MaterialBSDF{
         bsdf.albedo, max(bsdf.roughness, roughness_floor), bsdf.metallic, bsdf.ior,
         bsdf.sheen_val, bsdf.sheen_tint_val,
@@ -820,34 +952,76 @@ struct MaterialBSDF {
         bsdf.diffuse_trans_val, bsdf.attenuation_distance_val,
         bsdf.conductor_k_val,
         bsdf.t_rot_val,
+        alpha_rough,
+        bsdf.tnb_val,
+        bsdf.spec_tint_color_val,
+        bsdf.sss_tx_color_val,
         bsdf.lobe_list,
         bsdf.has_composed_lobe_list,
         bsdf.coat_bsdf_type, bsdf.coat_clearcoat_val, bsdf.coat_clearcoat_gloss_val,
         bsdf.coat_ior, bsdf.coat_roughness, bsdf.coat_attenuation, bsdf.coat_normal,
+        bsdf.coat_tnb_val,
         bsdf.fuzz_albedo, bsdf.fuzz_sheen_val, bsdf.fuzz_sheen_tint_val, bsdf.fuzz_sheen_roughness_val,
         bsdf.coat_F12, bsdf.coat_F23,
-        bsdf.ms_e_o, bsdf.ms_e_avg, bsdf.ms_f_avg};
+        bsdf.ms_e_o, bsdf.ms_e_avg, bsdf.ms_f_avg,
+        bsdf.spec_gate};
 }
 
 //==============================================================================
-// View factories — Phase 2C replacement for build_lobe_list() /
-// precompute_tangent_rotation() mutation-after-construction
+// View factories
 //==============================================================================
 
+/// Normal-incidence energy floor for the slot-0 specular gate (R0-equivalent
+/// units). Surfaces below it evaluate the SpecularMetal/dielectric-GGX lobe
+/// to ~0 today (eta=1 dielectrics: Fresnel == 0 at every angle), so closing
+/// them is visually exact while skipping the MicrofacetBSDF construction +
+/// D*F*G + specular-tint math on every evaluate/evaluate_split call.
+inline constexpr float kSlot0EnergyGateFloor = 1e-3f;
+
+/// Slot-0 (SpecularMetal / dielectric-GGX) energy gate — 1 when the lobe
+/// carries real normal-incidence energy, 0 when it is provably dark.
+/// Energy-based, NOT type-based: the dielectric lobe survives wherever its
+/// Fresnel energy is real (plastic ior 1.5 -> R0 0.04; a Diffuse material
+/// with an artist-set specular tint), and closes only where it evaluates
+/// to ~0 anyway (DiffuseParams bakes ior=1). Complex-IOR conductors fold
+/// |F(0)|^2 of eta+ik in (same closed form as the MS-GGX F0 in
+/// resolve_surface_verts) so a Conductor whose — for conductors unused —
+/// ior field sits at ~1 can't gate its lobe closed. Computed once per
+/// surface at resolve time (SurfaceData::spec_gate), never per evaluate
+/// call. NT_SLOT0_ENERGY_GATE=0 compiles it to a constant 1 (legacy).
+[[nodiscard]] inline Float slot0_spec_gate(
+    Expr<float> ior,
+    Expr<float> specular_tint,
+    Expr<float3> attenuation,
+    Expr<float3> conductor_k) noexcept {
+#if NT_SLOT0_ENERGY_GATE
+    Float R0 = sqr((ior - 1.0f) / (ior + 1.0f));
+    Float spec_energy = max(specular_tint, R0);
+    Bool use_complex_f0 = any(conductor_k != 0.f);
+    Float3 complex_f0 = (sqr(attenuation - 1.f) + sqr(conductor_k))
+                      / (sqr(attenuation + 1.f) + sqr(conductor_k));
+    Float conductor_energy = ite(use_complex_f0,
+        max(complex_f0.x, max(complex_f0.y, complex_f0.z)), 0.0f);
+    return ite(max(spec_energy, conductor_energy) > kSlot0EnergyGateFloor, 1.0f, 0.0f);
+#else
+    (void)ior; (void)specular_tint; (void)attenuation; (void)conductor_k;
+    return 1.0f;
+#endif
+}
+
 /// Build the standard-layered (count==7) / delta-only (count==1) LobeList as
-/// a pure expression DAG — no local variables, no stores. Slot layout and
-/// arithmetic are identical to the former build_lobe_list_for_layer writes
-/// (branch writes became per-slot ite selects of the same values):
-///   slot 0: SpecularMetal w=metallic  (or DeltaDielectric w=1 when
-///           bsdf_type is 3/11, count=1)
+/// a pure expression DAG — no local variables, no stores. Slot layout:
+///   slot 0: SpecularMetal w=metallic*spec_gate  (or DeltaDielectric w=1
+///           when bsdf_type is 3/11, count=1 — the gate never applies to
+///           the delta lobe)
 ///   slot 1: Diffuse     w = diffuse_pool_budget * (1-fabric)
 ///   slot 2: Fabric      w = diffuse_pool_budget * fabric
 ///   slot 3: Subsurface  w = (1-m)(1-st)*flat*(1-sheen_w)
 ///   slot 4: Transmission w = (1-m)*st
 ///   slot 5: Sheen       w = 0.25*(1-m)*sheen
 ///   slot 6: Clearcoat (add.) w = 0.25*clearcoat
-/// Slots 1-6 evaluate to 0 on the delta-only path (same as the old reset +
-/// guarded writes). Slots 7-9 stay at the null reset defaults.
+/// Slots 1-6 evaluate to 0 on the delta-only path. Slots 7-9 stay at the
+/// null reset defaults.
 [[nodiscard]] LobeList build_standard_lobe_list(
     Expr<float> metallic,
     Expr<float> specular_trans,
@@ -855,16 +1029,14 @@ struct MaterialBSDF {
     Expr<float> sheen,
     Expr<float> fabric,
     Expr<float> clearcoat,
-    Expr<uint> bsdf_type) noexcept;
+    Expr<uint> bsdf_type,
+    Expr<float> spec_gate) noexcept;
 
 /// Scalar-parameter MaterialBSDF view (non-composed single layer).
-/// Replaces the legacy "24-field aggregate init + build_lobe_list() +
-/// precompute_tangent_rotation(ns)" sequence at sites without a SurfaceData.
-/// bsdf_type is pinned to 0 and the layered fields to their historical
-/// defaults, so the lobe weights and t_rot are bit-identical to those legacy
-/// constructions. attenuation is the overloaded conductor-eta slot.
-/// normal must be the same normal the evaluate/sample/pdf entry points
-/// receive (t_rot depends on it).
+/// For sites without a SurfaceData. bsdf_type is pinned to 0 and the
+/// layered fields to their neutral defaults. attenuation is the overloaded
+/// conductor-eta slot. normal must be the same normal the evaluate/sample/
+/// pdf entry points receive (t_rot depends on it).
 [[nodiscard]] inline MaterialBSDF make_material_bsdf(
     Expr<luisa::float3> albedo,
     Expr<float> roughness,
@@ -885,13 +1057,25 @@ struct MaterialBSDF {
     Expr<luisa::float3> conductor_k,
     Expr<luisa::float3> normal) noexcept {
 
-    // t_rot — same expression the former precompute_tangent_rotation computed.
+    // t_rot — the anisotropy-rotated tangent.
     Expr<luisa::float3> bitangent = cross(normal, tangent) * tangent_sign;
     Expr<luisa::float3> t_rot = normalize(
         tangent * cos(anisotropic_rot) + bitangent * sin(anisotropic_rot));
 
+    // Spec-lobe alpha.
+    Float2 alpha = spec_alpha_from(roughness, anisotropic);
+
+    // Spec-lobe basis — the rotated tangent over `normal` (the construction
+    // normal; the entry points receive the same one).
+    Float3x3 tnb = make_orthonormal_basis_tangent(t_rot, tangent_sign, normal);
+
+    // Slot-0 energy gate from the scalar params (specular_tint is pinned to
+    // 0 on this path) — the GIShading legacy/NEE constructions inherit the
+    // gate without each site re-deriving it.
+    Float spec_gate = slot0_spec_gate(ior, 0.f, attenuation, conductor_k);
+
     LobeList lobes = build_standard_lobe_list(
-        metallic, 0.f, 0.f, sheen, 0.f, clearcoat, 0u);
+        metallic, 0.f, 0.f, sheen, 0.f, clearcoat, 0u, spec_gate);
 
     return MaterialBSDF{
         albedo, roughness, metallic, ior,
@@ -900,7 +1084,7 @@ struct MaterialBSDF {
         iridescence, iridescence_ior, iridescence_thickness,
         anisotropic, anisotropic_rot,
         tangent, tangent_sign,
-        0u,                 // bsdf_type — pinned, as before
+        0u,                 // bsdf_type — pinned
         0.f,                // flatness_val
         0.f,                // fabric_val
         0.f,                // specular_tint_val
@@ -910,6 +1094,10 @@ struct MaterialBSDF {
         1.f,                // attenuation_distance_val
         conductor_k,
         t_rot,
+        alpha,
+        tnb,
+        make_float3(1.f),   // spec_tint_color (specular_tint pinned 0)
+        albedo * exp(-attenuation), // sss_tx_color (unconsumed: flatness pinned 0)
         lobes,
         false,              // has_composed_lobe_list
         0u,                 // coat_bsdf_type
@@ -919,6 +1107,7 @@ struct MaterialBSDF {
         0.f,                // coat_roughness
         luisa::float3(1.f), // coat_attenuation
         normal,             // coat_normal (no layered coat — base normal)
+        make_orthonormal_basis_tangent(tangent, tangent_sign, normal), // coat_tnb == base basis
         luisa::float3(1.f), // fuzz_albedo
         0.f,                // fuzz_sheen_val
         0.f,                // fuzz_sheen_tint_val
@@ -927,7 +1116,8 @@ struct MaterialBSDF {
         0.f,                // coat_F23
         1.f,                // ms_e_o
         1.f,                // ms_e_avg
-        luisa::float3(0.f)};// ms_f_avg
+        luisa::float3(0.f), // ms_f_avg
+        spec_gate};
 }
 
-} // namespace newtype::render
+}

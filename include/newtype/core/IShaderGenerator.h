@@ -22,7 +22,7 @@ namespace newtype::core {
  * Usage:
  * @code
  * // Define a shader generator
- * class PathTracerShader : public IShaderGenerator {
+ * class MyShader : public IShaderGenerator {
  *     RT_DECL  // Empty in Release, tracked in Debug_Runtime
  * public:
  *     using ShaderType = Shader2D<Image<float>, Image<uint>, Accel, CameraData, uint>;
@@ -36,22 +36,15 @@ class IShaderGenerator {
 public:
     virtual ~IShaderGenerator() = default;
 
-    /**
-     * @brief Get the unique name identifier for this shader
-     */
     [[nodiscard]] virtual std::string getName() const = 0;
 
     /**
      * @brief Compile and return the shader
      *
      * This method is called during initial load and after hot-reload.
-     * The shader type is defined by the implementing class.
      */
     [[nodiscard]] virtual luisa::unique_ptr<luisa::compute::Resource> compile(luisa::compute::Device& device) = 0;
 
-    /**
-     * @brief Get the type name of the shader for type checking
-     */
     [[nodiscard]] virtual std::string getTypeName() const = 0;
 
 protected:
@@ -64,4 +57,4 @@ protected:
 #endif
 };
 
-} // namespace newtype::core
+}

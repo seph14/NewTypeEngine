@@ -26,7 +26,6 @@
 #include <vector>
 #include <memory>
 
-// Type alias for DLL loader pointer
 #ifdef _DEBUG
 namespace newtype::runtime {
     using DllRef = std::unique_ptr<DLLHotReload>;
@@ -35,7 +34,6 @@ namespace newtype::runtime {
 
 namespace newtype::core {
 
-// Forward declarations
 template<uint dim>
 class IShaderGenerator;
 class ShaderManager;
@@ -60,10 +58,8 @@ class ShaderHandle {
 public:
     ShaderHandle() = default;
 
-    /// Configure the shader name; drops any cached resolution.
     void assign(std::string_view name) { _name = name; _shader = nullptr; }
 
-    /// A name is configured (not necessarily resolvable yet).
     [[nodiscard]] bool is_set() const noexcept { return !_name.empty(); }
     /// Resolved and current (false until the first successful dispatch).
     [[nodiscard]] bool valid() const noexcept { return _shader != nullptr; }
@@ -74,7 +70,7 @@ private:
 
     std::string _name;
     const luisa::compute::Shader<dim, Args...> *_shader = nullptr;
-    uint32_t _generation = 0u;  // registry epoch _shader was resolved in
+    uint32_t _generation = 0u;
 };
 
 /**
@@ -110,13 +106,13 @@ using ReloadCallback = std::function<void(std::string_view)>;
  *   // In setup() - unified API for both modes!
  *   auto& sm = ShaderManager::instance();
  *
- *   PathTracerShader generator;  // Implements IShaderGenerator
+ *   MyShader generator;  // Implements IShaderGenerator
  *   sm.loadShader(generator, true);  // Enable hot-reload (Debug_Runtime only)
  *
  *   // Member: resolved once, re-resolved automatically after registry
  *   // mutations (registration, clear, DLL hot-reload).
- *   ShaderHandle<2, Buffer<float4>, uint> _pathTracer;
- *   _pathTracer.assign("path_tracer");
+ *   ShaderHandle<2, Buffer<float4>, uint> _myShader;
+ *   _myShader.assign("my_shader");
  *
  *   // In draw() - no string lookup on the hot path
  *   stream << sm.shader(_pathTracer, args...).dispatch(w, h);
@@ -126,15 +122,11 @@ class ShaderManager {
 public:
     using RscHdl = luisa::unique_ptr<luisa::compute::Resource>;
 
-    // Non-copyable, non-movable
     ShaderManager(const ShaderManager&) = delete;
     ShaderManager& operator=(const ShaderManager&) = delete;
     ShaderManager(ShaderManager&&) = delete;
     ShaderManager& operator=(ShaderManager&&) = delete;
 
-    /**
-     * @brief Get the singleton instance
-     */
     static ShaderManager& instance();
 
     /**
@@ -166,24 +158,8 @@ public:
         return loadShaderImpl(generator, hotReload);
     }
 #endif
-    /**
-     * @brief Load a DLL shader for hot-reload (runtime mode only)
-     *
-     * This overload allows loading a DLL shader without requiring an IShaderGenerator instance.
-     * Use this when you want to load a pre-compiled DLL shader.
-     *
-     * @param name Unique identifier for the shader (used to construct DLL name: name + "Shader.dll")
-     * @param sourcePath Path to the source file to watch for changes
-     * @return true if loaded successfully
-     */
-    //bool loadShader(std::string_view name, std::string_view sourcePath);
 
 #ifdef _DEBUG
-    /**
-     * @brief Set the reload callback for the DLL hot-reload manager
-     *
-     * @param callback Function to call after successful reload
-     */
     void setReloadCallback(ReloadCallback callback);
 #endif
 
@@ -193,29 +169,29 @@ public:
     /**
      * @brief Process any pending shader DLL reloads (main thread only).
      *
-     * Called from the render loop. For each DLL whose source changed (flag
-     * set by the watch thread's checkForChanges), this performs the actual
-     * destroy + rebuild + compile on the calling thread. Doing the work here
-     * — rather than on the watch thread — guarantees the render loop is
-     * paused and no in-flight stream commands reference the shader we're
-     * about to delete.
+     * Doing the work on the calling thread — rather than on the watch
+     * thread — guarantees the render loop is paused and no in-flight
+     * stream commands reference the shader we're about to delete.
      *
      * @param stream Stream to synchronize before destroying the old shader
+     * @return true if at least one shader was swapped in for a new build.
+     *         The caller resets temporal accumulation on true: history
+     *         from the old kernel must not blend with the new one. A failed
+     *         reload that restored the last-good DLL returns false — same
+     *         code, history stays valid.
      */
-    void processPendingReloads(luisa::compute::Stream& stream);
-#endif
+    bool processPendingReloads(luisa::compute::Stream& stream);
 
     /**
-     * @brief Register a pre-compiled shader directly
+     * @brief Whether any registered DLL has a pending reload (main thread).
      *
-     * Use this when you have a pre-compiled shader and want to manage
-     * recompilation yourself.
-     *
-     * @tparam ShaderT The shader type
-     * @param name Unique identifier
-     * @param shader Compiled shader kernel
-     * @return true if registered successfully
+     * The caller (Pipeline::render) drains its in-flight render tail first
+     * when this is true — under pipelined submission the previous frame's
+     * tail is still executing and may hold shader pointers.
      */
+    [[nodiscard]] bool hasPendingReloads() const noexcept;
+#endif
+
     template<uint dim, typename Def>
     bool registerShader(std::string_view name, Def&& def);
 
@@ -244,34 +220,15 @@ public:
     template<uint dim, typename... Args, typename... CallArgs>
     [[nodiscard]] auto shader(ShaderHandle<dim, Args...> &handle, CallArgs &&...call_args) const;
 
-    /**
-     * @brief Register a helper callable for use in shaders
-     *
-     * @tparam CallableT The callable type
-     * @param name Unique identifier
-     * @param callable The LuisaCompute Callable
-     */
     template<typename CallableT>
     void registerCallable(std::string_view name, CallableT&& callable);
 
-    /**
-     * @brief Clear all cached shaders
-     */
     void clear();
 
-    /**
-     * @brief Check if a shader is loaded
-     */
     [[nodiscard]] bool hasShader(std::string_view name) const;
 
-    /**
-     * @brief Get list of all loaded shader names
-     */
     [[nodiscard]] std::vector<std::string> shaderNames() const;
 
-    /**
-     * @brief Check if running in runtime mode
-     */
     [[nodiscard]] static bool isRuntimeMode() noexcept {
 #ifdef RT_RUNTIME
         return true;
@@ -299,7 +256,6 @@ private:
         if (!hotReload)
 #endif
         {
-            // Static compilation path
             try {
                 auto compiled   = generator.compile(*sDevice);
                 {
@@ -330,7 +286,6 @@ private:
         }
 
         auto projPath = "../runtime_shaders/" + name + "Shader/" + name;
-        // Create DLL loader for this shader
         auto loader = std::make_unique<runtime::DLLHotReload>(
             name,
             "build/Runtime/x64/Debug_Runtime/" + name + "Shader.dll",
@@ -358,10 +313,9 @@ private:
 #endif
     }
 
-    // Shader entry
     struct ShaderEntry {
-        RscHdl kernel;      // Stores the compiled shader
-        bool valid = false; // True if compilation succeeded
+        RscHdl kernel;
+        bool valid = false;
     };
 
     // Runtime-specific members (compiled into every _DEBUG binary so the
@@ -380,14 +334,11 @@ private:
     std::unordered_map<std::string, runtime::DllRef> _dllLoaders;
 #endif
 
-    // File watching utilities
     [[nodiscard]] static std::filesystem::file_time_type getLastModified(
         const std::filesystem::path& path);
 
-    // Log error message
     static void logError(std::string_view msg);
 
-    // Members
     mutable std::mutex _shadersMutex;
     std::unordered_map<std::string, ShaderEntry> _shaders;
 
@@ -405,10 +356,8 @@ private:
     mutable std::mutex _callablesMutex;
     std::unordered_map<std::string, std::any> _callables;  // Stores Callable<Ts...>
 
-    // LuisaCompute device (for shader compilation)
     static luisa::compute::Device* sDevice;
 
-    // Set device reference
     static void setDevice(luisa::compute::Device* device) { sDevice = device; }
 
     // Allow Renderer to set device
@@ -485,8 +434,14 @@ auto ShaderManager::shader(ShaderHandle<dim, Args...> &handle, CallArgs &&...cal
         handle._shader = _lookup_shader<dim, Args...>(handle._name);
         handle._generation = _generation;
         if (handle._shader == nullptr)
+            // By design this only fires for names that were never loaded — a
+            // mid-session reload failure restores the last-good DLL instead of
+            // emptying the loader, so this is a startup programming error
+            // (DLL load/build failed earlier, or a typo).
             throw std::runtime_error(
-                "ShaderManager: cannot resolve shader '" + handle._name + "'");
+                "ShaderManager: cannot resolve shader '" + handle._name
+                + "' — the shader was never loaded (DLL load/build failed "
+                  "earlier, or a name typo; see the log)");
     }
     return (*handle._shader)(std::forward<CallArgs>(call_args)...);
 }
@@ -498,4 +453,4 @@ void ShaderManager::registerCallable(std::string_view name, CallableT&& callable
     CI_LOG_D("ShaderManager: Registered callable '" << name << "'");
 }
 
-} // namespace newtype::core
+}

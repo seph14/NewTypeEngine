@@ -4,6 +4,7 @@
 #include "newtype/render/ProceduralTrace.h"
 #include "newtype/core/FrameContext.h"
 #include "newtype/core/Renderer.h"
+#include "newtype/core/GpuGraveyard.h"
 #include "newtype/util/Rng.h"
 #include "newtype/util/Profiler.h"
 #include "cinder/CinderImGui.h"
@@ -12,6 +13,9 @@
 #include <luisa/dsl/sugar.h>
 #include <luisa/runtime/rtx/accel.h>
 #include <luisa/runtime/rtx/mesh.h>
+
+#include <algorithm>
+#include "newtype/render/EngineBindlessSlots.h"
 
 namespace newtype {
 namespace core {
@@ -34,6 +38,9 @@ void PassSSS::release() {
 // createImages — HALF4 simultaneous-access image + params buffer
 //==============================================================================
 void PassSSS::createImages(luisa::compute::Device& device, uint width, uint height) {
+    GpuGraveyard::instance().retire(std::move(_sssRadiance));
+    GpuGraveyard::instance().retire(std::move(_sssParamsBuf));
+
     // HALF4: 3 channels of demodulated radiance (per-channel strobing) + alpha.
     // simultaneous_access=true matches _accumBuffer/_specularBuffer so it's
     // safe to read in the shade shader on Renderer::stream().
@@ -42,15 +49,14 @@ void PassSSS::createImages(luisa::compute::Device& device, uint width, uint heig
 
     _sssParamsBuf = device.create_buffer<SSSParams>(1u);
 
-    // Default params — match plan §1.2 / §7 defaults
-    // radiusQuantile=0.5 (median) instead of plan's 0.999: the 99.9th percentile
+    // radiusQuantile=0.5 (median): the 99.9th percentile
     // Burley radius is ~14x larger than the median, which exceeds typical scene
     // object sizes (1-unit sphere etc.) and causes the probe ray to miss the
     // actual surface. Lower quantile = smaller probe disk = more hits, at the
-    // cost of truncating the long tail (~50% of energy at q=0.5). The x3
-    // channel-strobe scale below does NOT compensate for this; SSS regions
-    // will appear dimmer than physically correct until a future Phase adds
-    // a 1/radiusQuantile normalization term.
+    // cost of truncating the long tail (~50% of energy at q=0.5). The probe
+    // estimator divides accepted contributions by q (rejection-sampling
+    // normalization), so the estimate is unbiased FOR THE TRUNCATED profile —
+    // the tail beyond R(q) is still lost energy, only the dimming bias is gone.
     _sssParamsCpu.radiusQuantile       = 0.5f;
     _sssParamsCpu.scatterDistanceScale = 1.0f;
     _sssParamsCpu.nLocalFloor          = 1e-3f;
@@ -62,18 +68,37 @@ void PassSSS::createImages(luisa::compute::Device& device, uint width, uint heig
 void PassSSS::_populateParams(luisa::compute::CommandList& cmdlist) noexcept {
     // _sssParamsCpu is a class member because cmdlist << copy_from(&local)
     // is deferred; a stack-local struct would be freed before the GPU reads it.
+    // Clamp radiusQuantile to the quantile function's valid domain
+    // [0.2, 1 - 1e-3]: u = 1 - xi reaches 0 at xi = 1 and the closed-form
+    // inversion yields an infinite radius; below ~0.2 the truncated tail
+    // makes the 1/q boost explode. Covers JSON-loaded configs that bypass
+    // the UI drag range.
+    _sssParamsCpu.radiusQuantile = std::clamp(_sssParamsCpu.radiusQuantile, 0.2f, 1.0f - 1e-3f);
     cmdlist << _sssParamsBuf.copy_from(&_sssParamsCpu);
 }
 
 //==============================================================================
-// compile
+// compile / recompileCallables
 //==============================================================================
 void PassSSS::compile(luisa::compute::Device& device,
                       scene::Geometry& geom,
                       const SurfaceResolverPoly& resolver) {
     _geom = &geom;
+    compileImpl(device, resolver);
+}
 
-    using Vertex   = MeshShape::GpuVertex;   // A2 active GPU layout
+// Callable-DLL hot-reload arm: behavior-neutral today (the type-6 gate makes
+// the baked resolver dead code for custom materials) but keeps the reload
+// invariant simple — see the PassSSS.h recompileCallables comment.
+void PassSSS::recompileCallables(luisa::compute::Device& device,
+                                 const SurfaceResolverPoly& resolver) {
+    compileImpl(device, resolver);
+}
+
+void PassSSS::compileImpl(luisa::compute::Device& device,
+                          const SurfaceResolverPoly& resolver) {
+
+    using Vertex   = MeshShape::GpuVertex;
     using Triangle = luisa::compute::Triangle;
 
     _probeShader = device.compile<2>([&](
@@ -85,53 +110,90 @@ void PassSSS::compile(luisa::compute::Device& device,
         UInt                  frame_count,
         AccelVar              accel,
         Var<util::CameraData> camera,
-        Var<SceneGeometryResources> scene,
+        BindlessVar engine_bindless,   // engine invariant slots
+        BufferVar<LightSampler::TriangleLight> triangle_lights,
+        BufferVar<luisa::uint4> instance_buffer,
+        BufferVar<luisa::float4x4> instance_transform_buffer,
+        BufferVar<MaterialData> material_buffer,
+        Var<SceneGeometryParams> scene_params,
+        ImageFloat gbuf_ray_cone,
         BindlessVar           vertex_bindless,
         BindlessVar           tex_bindless,
-        Var<LightSamplingResources> lights
+        Var<LightSamplingParams> light_params,
+        UInt cbField
 #if NT_ENABLE_PROCEDURAL
         , BindlessVar proc_bindless
 #endif
     ) noexcept {
         set_name("SSS_Probe");
+            // Light-domain buffers via engine slots (uniform-index path).
+            auto triangle_vertices    = newtype::render::engine_buffer<newtype::render::LightSampler::TriangleVertexData>(engine_bindless, newtype::render::kSlot_TriangleVertices);
+            auto alias_table          = newtype::render::engine_buffer<newtype::render::AliasEntry>(engine_bindless, newtype::render::kSlot_AliasTable);
+            UInt emissive_count       = light_params.emissive_count;
+            Float total_power_inv     = light_params.total_power_inv;
+            Float emissive_count_inv  = light_params.emissive_count_inv;
+            // Instance/transform/material arrive as direct Buffer args; slots
+            // 0/1/3 of the engine bindless array stay populated — LC array
+            // semantics are slot-population-sensitive (no holes allowed).
+            Float tex_lod_bias                  = scene_params.tex_lod_bias;
         set_block_size(16u, 16u, 1u);
 
         UInt2 coord = dispatch_id().xy();
         UInt2 resolution = dispatch_size().xy();
         $if(any(coord >= resolution)) { $return(); };
 
-        // Clear to zero by default. Write only happens inside the gated SSS path.
-        sss_radiance.write(coord, make_float4(0.0f));
+        // P29b: checkerboard halving — the compacted index maps to this
+        // thread's active pixel (the DI candidate kernel's mapping); every
+        // gbuf read and the radiance write use the full-res coordinate, so
+        // shade's read is unchanged. Odd width: the mapped x can reach
+        // resolution.x — those threads carry no active pixel and return
+        // without writing.
+        $if(cbField != 0u) {
+            coord = make_uint2(coord.x << 1u, coord.y);
+            coord.x = coord.x + ((coord.y + cbField) & 1u);
+            resolution = make_uint2(min(resolution.x * 2u, gbuf_vis.size().x), resolution.y);
+            $if(coord.x >= resolution.x) { $return(); };
+        };
 
         auto p = sss_params.read(0u);
 
-        Float depth = gbuf_depth.read(coord).x;
         UInt4 vis   = gbuf_vis.read(coord);
         UInt  inst_id = vis.x;
 
-        // Sky / no hit — nothing to do (already zeroed).
-        $if(inst_id == ~0u) { $return(); };
+        // P29c: the zero-write rides each early-out instead of running
+        // unconditionally at the top — contributing pixels write exactly
+        // once (today: the pre-write plus the accepted write = two HALF4
+        // stores per SSS pixel), and sky/glass/point/procedural/material
+        // pixels keep today's zero the shade kernel reads. The depth read
+        // moves behind the geometry gates for the same reason.
+        $if(inst_id == ~0u) { sss_radiance.write(coord, make_float4(0.0f)); $return(); };
 
         UInt  prim_id       = vis.y & 0x3FFFFFFFu;
         Bool  is_glass      = (vis.y >> 31u) > 0u;
         Bool  is_point      = ((vis.y >> 30u) & 1u) > 0u;
         Bool  is_procedural = ((vis.y >> 29u) & 1u) > 0u;
 
-        // SSS probe only handles opaque mesh Subsurface pixels. Glass has its
-        // own PSR; point primitives have no SSS; procedural geometry is out of
-        // Phase 1 scope.
-        $if(is_glass | is_point | is_procedural) { $return(); };
+        $if(is_glass | is_point | is_procedural) {
+            sss_radiance.write(coord, make_float4(0.0f)); $return();
+        };
 
-        UInt4 inst_data = scene.instance_buffer.read(inst_id);
-        Var<MaterialData> material = scene.material_buffer.read(Expr{ inst_data.y & 0xFFu });
+        Float depth = gbuf_depth.read(coord).x;
+        UInt4 inst_data = instance_buffer.read(inst_id);
+        Var<MaterialData> material = material_buffer.read(Expr{ inst_data.y & 0xFFu });
 
         // Only run on Subsurface materials with flatness > 0 (HK gate) that
         // are NOT thin-wall (diffuse_trans > 0 keeps the HK/transmission
         // BSDF lobes as the sole model — a volumetric probe here would
         // double-count with the thin transmission lobe).
-        $if(material.type != 6u) { $return(); };
-        $if(material.flatness <= 0.0f) { $return(); };
-        $if(material.diffuse_trans > 0.0f) { $return(); };
+        $if(material.type != 6u) { sss_radiance.write(coord, make_float4(0.0f)); $return(); };
+        $if(material.flatness <= 0.0f) { sss_radiance.write(coord, make_float4(0.0f)); $return(); };
+        $if(material.diffuse_trans > 0.0f) { sss_radiance.write(coord, make_float4(0.0f)); $return(); };
+
+        // P29d: without lights the probe ray and both surface resolves are
+        // dead work — the NEE block below is their only consumer. (The host
+        // still dispatches: skipping it would leave stale radiance after a
+        // light removal.)
+        $if(emissive_count == 0u) { sss_radiance.write(coord, make_float4(0.0f)); $return(); };
 
         Float4 barymotion = gbuf_bary_motion.read(coord);
         Float2 bary = barymotion.xy();
@@ -142,17 +204,19 @@ void PassSSS::compile(luisa::compute::Device& device,
         Float3 world_pos = ray->origin() + ray->direction() * depth;
 
         // Resolve surface at x0 (camera pixel) — needed for albedo, geo_ns.
-        // Pass zeros for screen-uv/wh since this is full-res and textures are
-        // sampled inside resolve_surface via the per-pixel uv.
-        auto instance_xform = scene.instance_transform_buffer.read(inst_id);
+        auto instance_xform = instance_transform_buffer.read(inst_id);
         SurfaceData surface = resolve_surface_from_instance(
             resolver, vertex_bindless, tex_bindless,
             inst_data, prim_id, bary,
-            scene.material_buffer, wo,
+            material_buffer, wo,
             instance_xform,
             cast<Float>(frame_count),
             (make_float2(coord) + 0.5f) / make_float2(resolution),
-                        resolution.x, resolution.y, inst_id);
+                        resolution.x, resolution.y, inst_id
+                        #if NT_ENABLE_RAYCONES
+                        , cone_apply_lod_bias(gbuf_ray_cone.read(coord).x, tex_lod_bias)
+                        #endif
+                        );
 
         Float3 geo_ns   = surface.geo_ns;
         Float3 facing_ns = ite(dot(wo, geo_ns) < 0.0f, -geo_ns, geo_ns);
@@ -177,10 +241,8 @@ void PassSSS::compile(luisa::compute::Device& device,
         Float s_ch = ite(channel == 0u, s_rgb.x,
                       ite(channel == 1u, s_rgb.y, s_rgb.z));
 
-        // === Sample radius, angle, axis ===
         Float radius_max = bssrdf_sample_radius(p.radiusQuantile, s_ch);
 
-        // Advance RNG for radius / phi / axis
         seed = util::lcg_ui(seed);
         Float u_radius = util::uniform_uint_to_float(seed);
         seed = util::lcg_ui(seed);
@@ -188,17 +250,20 @@ void PassSSS::compile(luisa::compute::Device& device,
         seed = util::lcg_ui(seed);
         Float u_axis   = util::uniform_uint_to_float(seed);
 
-        Float radius = bssrdf_sample_radius(u_radius, s_ch);
-        // Reject samples outside the radius_max quantile — keeps tMin/tMax
-        // bounded and matches the reference GLSL's clamp behavior.
-        $if(radius > radius_max) { $return(); };
+        // P29a: sample the TRUNCATED profile directly — u_radius * q maps
+        // the unit draw onto [0, R(q)] through the same complementary-CDF
+        // inverse, so the rejection half of today's pixels disappears along
+        // with the 1/q boost below (same expectation, lower variance).
+        // radius_max stays for the probe disk geometry.
+        Float q = clamp(p.radiusQuantile, 1e-3f, 1.0f);
+        Float radius = bssrdf_sample_radius(u_radius * q, s_ch);
 
         Float phi = u_phi * 2.0f * pi;
 
         // Build orthonormal basis (columns: t, b, n) — make_orthonormal_basis
         // returns a 3x3 whose columns are (b1, b2, normal).
-        Float3x3 tnb = make_orthonormal_basis(facing_ns);
-        // NaN guard: initialize to defaults before branching (Risk #18).
+        Float3x3 tnb = make_orthonormal_basis_upstream(facing_ns);
+        // NaN guard: initialize to defaults before branching.
         Float3 axis_n = facing_ns;
         Float3 axis_t = tnb[0];
         Float3 axis_b = tnb[1];
@@ -222,8 +287,10 @@ void PassSSS::compile(luisa::compute::Device& device,
                       + (sin(phi) * radius) * axis_b;
         Float3 dir = -axis_n;
         Float sphere_frac = sqrt(radius_max * radius_max - radius * radius);
-        Float tMin = max(radius_max - sphere_frac, 1e-4f);  // Risk #6: floor at 1e-4
-        Float tMax = radius_max + sphere_frac;
+        Float tMin = max(radius_max - sphere_frac, 1e-4f);
+        // Zero scatter distance (radius == radius_max == 0) would give
+        // tMax = 0 < tMin - keep the ray valid.
+        Float tMax = max(radius_max + sphere_frac, tMin);
         auto probe_ray = make_ray(origin, dir, tMin, tMax);
         auto probe_hit = render::trace_closest(accel, probe_ray
 #if NT_ENABLE_PROCEDURAL
@@ -231,11 +298,9 @@ void PassSSS::compile(luisa::compute::Device& device,
 #endif
         );
 
-        $if(probe_hit->miss()) { $return(); };
+        $if(probe_hit->miss()) { sss_radiance.write(coord, make_float4(0.0f)); $return(); };
 
-        // Same-instance heuristic — Phase 1 limitation (Risk #12). Adjacent
-        // instances sharing the SSS material are rejected; Phase 2 will relax.
-        $if(probe_hit.inst != inst_id) { $return(); };
+        $if(probe_hit.inst != inst_id) { sss_radiance.write(coord, make_float4(0.0f)); $return(); };
 
         // === Resolve geometry at exit point x2 ===
         // probe_hit.inst == inst_id verified above — reuse x0's inst_data +
@@ -257,13 +322,13 @@ void PassSSS::compile(luisa::compute::Device& device,
         Float3 x2_pos = make_float3(instance_xform * make_float4(x2_obj_p, 1.0f));
         Float3 x2_ns  = transform_normal(instance_xform, x2_obj_n);
 
-        // Surface-to-disk Jacobian (Bug 4): tilted exit surface needs |dot(axis_n, x2_ns)|.
+        // Surface-to-disk Jacobian: tilted exit surface needs |dot(axis_n, x2_ns)|.
         Float n_local = abs(dot(axis_n, x2_ns));
-        $if(n_local < p.nLocalFloor) { $return(); };
+        $if(n_local < p.nLocalFloor) { sss_radiance.write(coord, make_float4(0.0f)); $return(); };
 
-        // === Sample one light (single-technique NEE, no MIS Phase 1) ===
-        $if(lights.emissive_count > 0u) {
-            // Alias-table light selection (power-weighted).
+        // === Sample one light (single-technique NEE, no MIS) ===
+        Bool contributed = def(false);
+        {
             UInt lseed = util::xxhash32(make_uint4(
                 coord.x * 1973u + coord.y * 9277u,
                 frame_count,
@@ -276,16 +341,16 @@ void PassSSS::compile(luisa::compute::Device& device,
             lseed = util::lcg_ui(lseed);
             Float u_tri_y  = util::uniform_uint_to_float(lseed);
 
-            Float u_scaled = u_select * cast<Float>(lights.emissive_count);
+            Float u_scaled = u_select * cast<Float>(emissive_count);
             UInt  aidx = cast<uint>(u_scaled);
-            aidx = min(aidx, lights.emissive_count - 1u);
-            Var<AliasEntry> entry = lights.alias_table.read(aidx);
+            aidx = min(aidx, emissive_count - 1u);
+            Var<AliasEntry> entry = alias_table.read(aidx);
             UInt light_idx = ite(u_scaled - cast<Float>(aidx) < entry.pdf,
                                  entry.triangle_index, entry.alias_index);
-            light_idx = min(light_idx, lights.emissive_count - 1u);
+            light_idx = min(light_idx, emissive_count - 1u);
 
-            auto tri_light = lights.triangle_lights.read(light_idx);
-            auto verts     = lights.triangle_vertices.read(light_idx);
+            auto tri_light = triangle_lights.read(light_idx);
+            auto verts     = triangle_vertices.read(light_idx);
 
             // Uniform area-weighted triangle sample (matches the GI/shade pattern).
             Float su = sqrt(u_tri_x);
@@ -296,7 +361,6 @@ void PassSSS::compile(luisa::compute::Device& device,
 
             Float3 light_n_unaligned = normalize(
                 cross(verts.v1 - verts.v0, verts.v2 - verts.v0));
-            // Align light normal to face x2.
             Float3 to_light_x2 = light_point - x2_pos;
             Float3 light_n = ite(dot(light_n_unaligned, to_light_x2) >= 0.0f,
                                  light_n_unaligned, -light_n_unaligned);
@@ -307,7 +371,6 @@ void PassSSS::compile(luisa::compute::Device& device,
             Float  cos_x2    = max(0.0f, dot(x2_ns, light_dir));
 
             $if(cos_x2 > 0.0f) {
-                // Self-intersection offset at x2 (Risk #9).
                 Float offset = max(0.001f * sqrt(dist_sq), 1e-4f);
                 Float3 origin2 = x2_pos + x2_ns * offset;
                 auto s_ray = make_ray(origin2, light_dir, 0.0f, sqrt(dist_sq) - offset);
@@ -317,16 +380,15 @@ void PassSSS::compile(luisa::compute::Device& device,
 #endif
                 );
 
-                $if(!occluded) {
+                $if(!occluded & tri_light.pdf > 0.0f & tri_light.area > 0.0f) {
+                    // Hidden lights carry pdf == 0: the divide below would
+                    // inflate the estimate by 1e10 without this gate.
                     Float cos_light = max(0.0f, dot(light_n, -light_dir));
 
                     Float3 Le_rgb = tri_light->emission();
-                    // Extract chosen channel — per-channel strobing (Phase 1).
                     Float Le = ite(channel == 0u, Le_rgb.x,
                                 ite(channel == 1u, Le_rgb.y, Le_rgb.z));
 
-                    // Fresnel at x0 (outgoing) and x2 (incoming) — Bug 3.
-                    // Schlick R0 from material IOR (dielectric form).
                     Float ior_ratio = (material.ior - 1.0f) / (material.ior + 1.0f);
                     Float R0 = sqr(ior_ratio);
                     Float F_x0 = 1.0f - fresnel_schlick(R0, abs(dot(facing_ns, wo)));
@@ -342,10 +404,12 @@ void PassSSS::compile(luisa::compute::Device& device,
                     Float source_pdf = tri_light.pdf / tri_light.area;
                     source_pdf = max(source_pdf, 1e-10f);
 
-                    // === Corrected single-sample estimator (§3) ===
+                    // === Corrected single-sample estimator ===
                     // R(r_p) cancels between S and p_x2; remaining denom = n_local.
                     // The x3 scale compensates for the 1/3 channel strobe.
-                    // Per-channel scalar — write only the chosen slot this frame.
+                    // P29a: the radius draw IS the truncated inverse CDF
+                    // (u_radius * q) — no rejection normalization, no 1/q
+                    // factor; every pixel traces and contributes.
                     Float sss_c = (3.0f / axis_weight)
                                 * F_x0 * F_x2 * (1.0f / pi)
                                 * geom_visible
@@ -359,9 +423,13 @@ void PassSSS::compile(luisa::compute::Device& device,
                         ite(channel == 2u, sss_c, 0.0f));
 
                     sss_radiance.write(coord, make_float4(out_rgb, 1.0f));
+                    contributed = true;
                 };
             };
         };
+        // P29c: every path that reaches here without contributing keeps
+        // today's zero — one write instead of the unconditional head write.
+        $if(!contributed) { sss_radiance.write(coord, make_float4(0.0f)); };
     });
 }
 
@@ -375,20 +443,9 @@ void PassSSS::renderProbe(luisa::compute::CommandList& cmdlist, const FrameConte
     }
 
     auto& ls = ctx.lightSampler;
-    LightSamplingResources light_resources {
-        ls.triangle_buffer(), ls.vertex_buffer(),
-        ls.alias_table(), ls.emissive_triangle_count(),
-        ls.total_power_inv(), ls.emissive_count_inv(),
-        ls.instance_to_light_base()
-    };
+    LightSamplingParams light_params{ ls.emissive_triangle_count(), ls.total_power_inv(), ls.emissive_count_inv() };
 
-    SceneGeometryResources scene_resources {
-        _geom->instance_buffer(),
-        _geom->instance_transform_buffer(),
-        _geom->instance_transform_prev_buffer(),
-        ctx.materialPool.buffer(),
-        ctx.materialPool.simKeyBuffer()
-    };
+    SceneGeometryParams scene_params{ ctx.texLodBias };
 
     cmdlist << _probeShader(
         _sssParamsBuf,
@@ -399,22 +456,26 @@ void PassSSS::renderProbe(luisa::compute::CommandList& cmdlist, const FrameConte
         ctx.frameCount,
         _geom->tlas(),
         ctx.camera,
-        scene_resources,
+        *ctx.engineBindless,
+        ls.triangle_buffer(),
+        ctx.geometry.instance_buffer(), ctx.geometry.instance_transform_buffer(), ctx.materialPool.buffer(),
+        scene_params, ctx.gbufRayCone,
         _geom->vertex_bindless(),
         ctx.materialPool.textures(),
-        light_resources
+        light_params,
+        ctx.cbField
 #if NT_ENABLE_PROCEDURAL
         , *ctx.procBindless
 #endif
-    ).dispatch(ctx.width, ctx.height);
+    ).dispatch(ctx.cbField != 0u ? (ctx.width + 1u) / 2u : ctx.width, ctx.height);
 }
 
 void PassSSS::drawUi() {
     if (ImGui::CollapsingHeader("SubSurfaceScattering")) {
         _paramDirty |= ImGui::DragFloat("Distance Scale", &_sssParamsCpu.scatterDistanceScale, .005f, .5f, 2.5f);
-        _paramDirty |= ImGui::DragFloat("Radius Quantile", &_sssParamsCpu.radiusQuantile, .005f, .2f, 1.5f);
+        _paramDirty |= ImGui::DragFloat("Radius Quantile", &_sssParamsCpu.radiusQuantile, .005f, .2f, 1.0f - 1e-3f);
     }
 }
 
-} // namespace core
-} // namespace newtype
+}
+}

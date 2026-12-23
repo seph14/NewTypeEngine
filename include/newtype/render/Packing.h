@@ -1,16 +1,13 @@
 #pragma once
 
-// Bit-pack helpers for reservoir packing (#6 Stage A).
+// Bit-pack helpers for reservoir packing.
 //
-// Self-contained DSL utilities for encoding/decoding unit normals via
-// octahedral projection (oct32: 16-bit per axis in a single uint32) and
-// HDR RGB radiance via LogLuv (16-bit log luminance + 8-bit chroma u + v).
+// Encoding schemes: unit normals via octahedral projection (oct32: 16-bit
+// per axis in a single uint32); HDR RGB radiance via LogLuv (16-bit log
+// luminance + 8-bit chroma u + v).
 //
-// All functions are inline and only callable inside device.compile()
-// contexts (they use DSL primitives: cast, ite, clamp, log2, exp2).
-//
-// Reference: Cigolle et al. 2014, "Survey of Efficient Representations
-// for Independent Unit Vectors" for octahedral encoding. LogLuv uses
+// References: octahedral encoding — Cigolle et al. 2014, "Survey of
+// Efficient Representations for Independent Unit Vectors"; LogLuv uses
 // the standard Ward formulation.
 
 #include <luisa/luisa-compute.h>
@@ -31,7 +28,7 @@ using namespace luisa::compute;
     Float denom = abs(n.x) + abs(n.y) + abs(n.z);
     Float2 enc = make_float2(n.x, n.y) / max(denom, 1e-10f);
     enc = ite(n.z < 0.0f,
-        (make_float2(1.0f) - abs(enc)) * make_float2(
+        (make_float2(1.0f) - abs(enc.yx())) * make_float2(
             ite(n.x >= 0.0f, 1.0f, -1.0f),
             ite(n.y >= 0.0f, 1.0f, -1.0f)),
         enc);
@@ -106,15 +103,12 @@ using namespace luisa::compute;
     auto Ue = cast<UInt>(clamp(u_prime * 410.0f + 0.5f, 0.0f, 255.0f));
     auto Ve = cast<UInt>(clamp(v_prime * 410.0f + 0.5f, 0.0f, 255.0f));
 
-    // 3. Log2 luminance
     auto Le = cast<UInt>(clamp(256.0f * (log2(max(Y, 1e-6f)) + 64.0f) + 0.5f, 0.0f, 65535.0f));
     
-    // 4. Pack into uint
     return ((Le & 0xFFFFu) << 16) | ((Ue & 0xFFu) << 8) | (Ve & 0xFFu);
 }
 
 [[nodiscard]] inline Float3 logluv_decode(UInt packed) noexcept {
-    // 1. Unpack the components
     auto Le = (packed >> 16) & 0xFFFFu;
     auto Ue = (packed >> 8) & 0xFFu;
     auto Ve = packed & 0xFFu;
@@ -151,4 +145,4 @@ using namespace luisa::compute;
     return rgb;
 }
 
-} // namespace newtype::render
+}

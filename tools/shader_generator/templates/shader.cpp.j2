@@ -6,8 +6,6 @@
  *
  * When RT_RUNTIME is NOT defined (static linking):
  * - Provides static compile() function
- *
- * EDIT THIS CODE FOR HOT-RELOAD!
  */
 
 #include "{{ shader_name }}.h"
@@ -31,17 +29,7 @@ using namespace {{ ns }};
 //==============================================================================
 
 static luisa::compute::Resource* compile{{ function_suffix }}(luisa::compute::Device& device) {
-    // TODO: Implement your shader kernel here
-    //
-    // Example kernel structure:
-    // Kernel2D {{ shader_name | lower }}_kernel = [&](/* params */) noexcept {
-    //     set_block_size(16u, 16u, 1u);
-    //     UInt2 coord = dispatch_id().xy();
-    //
-    //     // Your shader code here
-    // };
 
-    // Placeholder kernel - replace with your implementation
     Kernel2D {{ shader_name | lower }}_kernel = [&](
         {% for param in kernel_params %}
         {{ param.split("::") | last | replace("Var<", "") | replace(">", "") }} {{ param.split() | last | lower }}{{ "," if not loop.last else "" }}
@@ -49,8 +37,6 @@ static luisa::compute::Resource* compile{{ function_suffix }}(luisa::compute::De
     ) noexcept {
         set_block_size(16u, 16u, 1u);
         UInt2 coord = dispatch_id().xy();
-
-        // TODO: Implement your shader logic
     };
 
     // Heap-allocate so the shader is destroyed when destroy{{ function_suffix }} calls
@@ -81,7 +67,7 @@ extern "C" {
     delete shader;
 }
 
-} // extern "C"
+}
 #endif
 //==============================================================================
 // Static Mode Implementation
@@ -92,14 +78,12 @@ extern "C" {
 // Runtime mode: compile() is not used, but we need a stub implementation
 // to allow instantiation of {{ class_name }} for metadata access
 luisa::unique_ptr<luisa::compute::Resource> {{ class_name }}::compile(Device& device) {
-    // In runtime mode, shaders are loaded from DLL, not compiled directly
     throw std::runtime_error("{{ class_name }}::compile() should not be called in runtime mode. Use loadShader(..., true) instead.");
 }
 
 #else
 
 luisa::unique_ptr<luisa::compute::Resource> {{ class_name }}::compile(Device& device) {
-    // create{{ function_suffix }} now returns Resource*
     auto* resource = static_cast<luisa::compute::Resource*>(create{{ function_suffix }}(device));
     return luisa::unique_ptr<luisa::compute::Resource>(resource);
 }

@@ -1,8 +1,12 @@
 #include "newtype/timeline/Timeline.h"
+#include "newtype/timeline/PropertyBinding.h"
 #include "cinder/CinderImGui.h"
 #include "cinder/Utilities.h"
 #include "cinder/app/App.h"
 #include "cinder/Log.h"
+#if NT_ENABLE_TIMELINE_EDITOR
+#include <magic_enum/magic_enum.hpp>
+#endif
 
 using namespace ci;
 using namespace std;
@@ -30,6 +34,7 @@ void Timeline::evaluate(float dt) {
 void Timeline::addEvent(std::shared_ptr<EventTrigger> evt) {
     _events.push_back(std::move(evt));
     recalcDuration();
+    markWiringDirty();
 }
 
 void Timeline::removeEvent(const std::string& name) {
@@ -38,6 +43,7 @@ void Timeline::removeEvent(const std::string& name) {
             [&](const auto& e) { return e->name == name; }),
         _events.end());
     recalcDuration();
+    markWiringDirty();
 }
 
 std::shared_ptr<EventTrigger> Timeline::findEvent(const std::string& name) {
@@ -81,6 +87,7 @@ void Timeline::fromJson(const ci::Json& j) {
         _events.push_back(std::move(evt));
     }
     recalcDuration();
+    markWiringDirty();
 }
 
 void Timeline::load(const fs::path& path) {
@@ -88,8 +95,12 @@ void Timeline::load(const fs::path& path) {
     try {
         auto j = ci::Json::parse(loadString(loadFile(path)));
         fromJson(j);
-    } catch (const ci::Exception& ex) {
-        CI_LOG_EXCEPTION("Timeline load error: ", ex);
+    } catch (const std::exception& ex) {
+        // Malformed timeline.json (hand edits, partial saves) must not take
+        // the engine down — ci::Exception alone misses nlohmann type errors
+        // (e.g. a gradient that is not the expected marks array).
+        CI_LOG_E("Timeline load error (" << path.filename().string()
+            << "): " << ex.what());
     }
 }
 
@@ -99,9 +110,7 @@ void Timeline::save(const fs::path& path) {
     out << j.dump(4) << std::endl;
 }
 
-bool Timeline::drawUi() {
-    bool requestWire = false;
-
+void Timeline::drawUi() {
     if (ImGui::CollapsingHeader("Timeline")) {
         ImGui::ScopedId scpId("timeline");
 
@@ -119,10 +128,9 @@ bool Timeline::drawUi() {
         ImGui::Checkbox("Update", &_updateEnabled);
         ImGui::Checkbox("Show Timeline", &_showTimeline);
         ImGui::Checkbox("3D Path Gizmos", &_showGizmos);
-        if (ImGui::Button("Require Update")) {
-            requestWire = true;
-            recalcDuration();
-        }
+        // No "Require Update" button anymore: editing targets/properties or
+        // the event list flags the timeline and the app re-wires on the next
+        // update automatically.
 
         ImGui::DragFloat("Time", &_currentTime, 0.1f, 0.f, _duration);
         ImGui::Text("Duration: %.1f", _duration);
@@ -153,8 +161,6 @@ bool Timeline::drawUi() {
         ImGui::SameLine();
         if (ImGui::Button("Load")) load(app::getAssetPath("") / "timeline.json");
     }
-
-    return requestWire;
 }
 
 void Timeline::drawTimeline(float time, float winHeight, float winMaxWidth) {
@@ -188,8 +194,12 @@ void Timeline::drawTimeline(float time, float winHeight, float winMaxWidth) {
             bool isSelected = (int)idx == _selectedEventIdx;
             if (_scrollToSelected)
                 ImGui::SetNextItemOpen(isSelected);
+            const uint8_t evtIdx = idx;
             if (evt->drawUi(idx++, isSelected && _scrollToSelected))
                 rmvIdx = idx - 1;
+#if NT_ENABLE_TIMELINE_EDITOR
+            drawBindingUi(*evt, evtIdx);
+#endif
             if (isSelected && _scrollToSelected) {
                 ImGui::SetScrollHereY(0.3f);
                 _scrollToSelected = false;
@@ -212,8 +222,10 @@ void Timeline::drawTimeline(float time, float winHeight, float winMaxWidth) {
             evt->fromJson(item);
             _events.push_back(std::move(evt));
         }
-        if (rmvIdx >= 0 || !toAdd.empty())
+        if (rmvIdx >= 0 || !toAdd.empty()) {
             recalcDuration();
+            markWiringDirty();
+        }
     }
     
     //==========================================================================
@@ -250,6 +262,92 @@ void Timeline::drawTimeline(float time, float winHeight, float winMaxWidth) {
     }
 }
 
+#if NT_ENABLE_TIMELINE_EDITOR
+//==============================================================================
+// Binding pickers — target / property / path-channel combos
+//------------------------------------------------------------------------------
+// The pick-flow the auto-wiring enables: select a named geometry, select the
+// property this event type can drive (list filtered by Driver), and the
+// binder resolves (target, property) -> setter on the next update. No event
+// names, no manual re-wire step.
+//==============================================================================
+void Timeline::drawBindingUi(EventTrigger& evt, uint8_t idx) {
+    // The combo labels below repeat once per event row, and ImGui hashes
+    // the label into the widget ID — without an explicit scope every row's
+    // Target/Property combos share one ID (asserts + shared open-state).
+    // Same convention as EventTrigger::drawUi.
+    ImGui::ScopedId scpId(to_string(idx).c_str());
+
+    auto& registry = PropertyRegistry::instance();
+
+    Driver driver = Driver::None;
+    if (dynamic_cast<PathTrigger*>(&evt))        driver = Driver::Path;
+    else if (dynamic_cast<CurveTrigger*>(&evt))  driver = Driver::Curve;
+    else if (dynamic_cast<ColorTrigger*>(&evt))  driver = Driver::Color;
+
+    // --- Target: named-shape combo (provider from the app) ---
+    {
+        vector<string> items{ "(none)" };
+        if (_enumerateTargets)
+            for (auto& name : _enumerateTargets())
+                items.push_back(name);
+
+        int sel = 0;
+        for (size_t i = 1; i < items.size(); ++i)
+            if (items[i] == evt.targetName) { sel = (int)i; break; }
+
+        if (ImGui::Combo("Target", &sel, items)) {
+            evt.targetName = sel <= 0 ? string{} : items[sel];
+            markWiringDirty();
+        }
+
+        if (!evt.targetName.empty() && _targetExists && !_targetExists(evt.targetName))
+            ImGui::TextColored(ImVec4(1.f, .4f, .4f, 1.f),
+                "target not found: %s", evt.targetName.c_str());
+    }
+
+    // --- Property: registry entries this trigger type can drive ---
+    if (driver != Driver::None) {
+        auto drivable = registry.forDriver(driver);
+
+        vector<string> items{ "(custom action)" };
+        int sel = 0;
+        for (size_t i = 0; i < drivable.size(); ++i) {
+            items.push_back(drivable[i]->name);
+            if (drivable[i]->name == evt.propertyName) sel = (int)i + 1;
+        }
+
+        if (ImGui::Combo("Property", &sel, items)) {
+            evt.propertyName = sel <= 0 ? string{} : items[sel];
+            // Sensible default label so timeline rows stay readable.
+            if (evt.name.empty() || evt.name == "Trigger")
+                evt.name = evt.propertyName;
+            markWiringDirty();
+        }
+
+        if (!evt.propertyName.empty()) {
+            const PropertyDesc* desc = registry.find(evt.propertyName);
+            if (desc == nullptr || !has_driver(desc->drivers, driver))
+                ImGui::TextColored(ImVec4(1.f, .4f, .4f, 1.f),
+                    "property \"%s\" is not drivable by this event type",
+                    evt.propertyName.c_str());
+        }
+    }
+
+    // --- Path channel: which transform components the spline drives ---
+    if (auto* pathEvt = dynamic_cast<PathTrigger*>(&evt)) {
+        static const auto channelNamesArr = magic_enum::enum_names<PathChannel>();
+        static const vector<string> channelNames(
+            channelNamesArr.begin(), channelNamesArr.end());
+        int ch = static_cast<int>(pathEvt->channel);
+        if (ImGui::Combo("Path Channel", &ch, channelNames)) {
+            pathEvt->channel = static_cast<PathChannel>(ch);
+            markWiringDirty();
+        }
+    }
+}
+#endif
+
 void Timeline::drawEditor() {
 #if NT_ENABLE_TIMELINE_EDITOR
     // Playhead ratio so the 3D marker tracks playback (a node must be
@@ -263,4 +361,4 @@ void Timeline::drawEditor() {
 #endif
 }
 
-} // namespace newtype::timeline
+}

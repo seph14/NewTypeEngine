@@ -11,10 +11,12 @@
 #include "newtype/scene/ProceduralGeometry.h"
 #endif
 #include "newtype/util/Profiler.h"
+#include "newtype/core/GpuGraveyard.h"
 #include <luisa/dsl/syntax.h>
 #include "cinder/Log.h"
 #include "cinder/CinderAssert.h"
 #include <algorithm>
+#include <bit>
 
 namespace newtype::scene {
 
@@ -23,16 +25,82 @@ using compute::Expr;
 using compute::Float3;
 using compute::Var;
 
+// Power-of-two instance-row capacity floor (MaterialPool's instance-params
+// precedent): a spawn storm reallocates O(log N) times instead of once per
+// add, and each realloc retires the old buffers through the GpuGraveyard
+// instead of freeing memory in-flight frames still read. Slack rows are
+// never touched by shaders — instance ids come from the TLAS.
+constexpr size_t kMinInstanceRowCapacity = 64u;
+
+// Walk a SORTED, UNIQUE index list and emit one [start, start+len) range
+// per maximal run of consecutive indices, breaking runs at gaps and at
+// rows `skip` rejects (GPU-owned transform rows must never be covered by
+// a ranged copy). Callers turn each run into a single buffer command
+// instead of one 64 B per-row command per index.
+template<typename Skip, typename Emit>
+inline void for_contiguous_runs(const luisa::vector<uint> &sorted,
+                                Skip &&skip, Emit &&emit) noexcept {
+    const uint count = static_cast<uint>(sorted.size());
+    uint i = 0u;
+    while (i < count) {
+        if (skip(sorted[i])) { ++i; continue; }
+        const uint start = sorted[i];
+        uint len = 1u;
+        while (i + len < count &&
+               sorted[i + len] == sorted[i + len - 1u] + 1u &&
+               !skip(sorted[i + len])) {
+            ++len;
+        }
+        emit(start, len);
+        i += len;
+    }
+}
+
 //==============================================================================
 // Geometry
 //==============================================================================
 
 Geometry::Geometry(Device &device) noexcept
     : _device(device),
-      _tlas(device.create_accel()),
+      // P17a: allow_update lets the per-frame PREFER_UPDATE request run as a
+      // real in-place refit — LC TopAccel::PreProcess downgrades every build
+      // to a full rebuild when the option is false (the default), which is
+      // what animated scenes have paid since c15a870-era defaults.
+      _tlas(device.create_accel(AccelOption{
+          .hint = AccelOption::UsageHint::FAST_TRACE,
+          .allow_update = true})),
       _vertex_bindless(device.create_bindless_array()),
+      _vat_positions_bindless(device.create_bindless_array(1u)),
+      _vat_placeholder(device.create_buffer<luisa::float3>(1u)),
       _world_max(std::numeric_limits<float>::lowest()),
-      _world_min(std::numeric_limits<float>::max()) { }
+      _world_min(std::numeric_limits<float>::max()) {
+    // NRD 2.5D VAT registry: a zero-filled 1-float3 placeholder occupies
+    // slot 0 so the array is always dispatchable (scenes without VAT never
+    // reference any slot — the gbuf gate is the params row's vertex_count).
+    // The emplace flushes in build() (no stream at construction).
+    _vat_position_buffers.push_back(&_vat_placeholder);
+    _vat_positions_bindless.emplace_on_update(0u, _vat_placeholder);
+}
+
+uint Geometry::register_vat_positions(
+    const compute::Buffer<luisa::float3> &positions, Stream &stream) noexcept {
+    const uint slot = static_cast<uint>(_vat_position_buffers.size());
+    _vat_position_buffers.push_back(&positions);
+
+    // Rebuild-from-scratch (the _rebuild_bindless_array pattern): the old
+    // descriptor heap is read by the previous frame's G-buffer dispatch —
+    // defer its free through the graveyard. Slot numbering is dense over
+    // the buffer list; a VATMesh re-build appends fresh slots (rows are
+    // re-authored by the mesh itself).
+    compute::BindlessArray new_array = _device.create_bindless_array(
+        static_cast<uint>(_vat_position_buffers.size()));
+    for (uint i = 0u; i < _vat_position_buffers.size(); ++i)
+        new_array.emplace_on_update(i, *_vat_position_buffers[i]);
+    core::GpuGraveyard::instance().retire(std::move(_vat_positions_bindless));
+    _vat_positions_bindless = std::move(new_array);
+    stream << _vat_positions_bindless.update();
+    return slot;
+}
 
 ShapeId Geometry::add_shape(luisa::unique_ptr<MeshShape> shape, const Transform *transform,
                              float shadow_terminator,
@@ -59,9 +127,7 @@ ShapeId Geometry::_add_shape_impl(luisa::unique_ptr<MeshShape> shape, const Tran
                                   float intersection_offset) noexcept {
     if (!shape) return kInvalidShapeId;
 
-    // Capture before `owned` is moved into the instance data below.
     const bool has_owned_transform = owned != nullptr;
-    // Allocate ShapeId (reuse free slot or append)
     ShapeId shape_id;
     if (!_free_slots.empty()) {
         shape_id = _free_slots.back();
@@ -70,22 +136,17 @@ ShapeId Geometry::_add_shape_impl(luisa::unique_ptr<MeshShape> shape, const Tran
         shape_id = static_cast<ShapeId>(_slots.size());
         _slots.emplace_back();
     }
-    // Dense TLAS index
     uint tlas_index = static_cast<uint>(_instances.size());
-    // Set transform on the shape
     shape->set_transform(transform->matrix());
 
-    // Create instance data
     InstanceData data;
     uint properties = shape->properties();
     uint tri_count  = shape->triangle_count();
 
-    // Track light shapes (before moving)
     if (properties & PROPERTY_HAS_LIGHT) {
         _light_instance_indices.push_back(tlas_index);
     }
 
-    // Maintain O(1) light lookup
     if (tlas_index >= _is_light_instance.size())
         _is_light_instance.resize(tlas_index + 1u, false);
     _is_light_instance[tlas_index] = (properties & PROPERTY_HAS_LIGHT) != 0;
@@ -101,7 +162,6 @@ ShapeId Geometry::_add_shape_impl(luisa::unique_ptr<MeshShape> shape, const Tran
 
     _instances.push_back(std::move(data));
 
-    // Update slot map
     _slots[shape_id] = { tlas_index, true, false };
     _tlas_to_shape.push_back(shape_id);
 
@@ -111,6 +171,14 @@ ShapeId Geometry::_add_shape_impl(luisa::unique_ptr<MeshShape> shape, const Tran
     // borrowed transforms, is_static() is chain-aware: a static transform
     // under an animated parent is registered so parent motion re-flushes it.
     if (has_owned_transform || !transform->is_static()) {
+        // Sharing one node across N instances is supported (each carrying
+        // entry flushes per poll), but easy to do by accident — surface it. The
+        // map read returns the count BEFORE this registration.
+        uint sharing = _transformShareCount[transform]++;
+        if (sharing)
+            CI_LOG_D("Geometry::add_shape: transform " << transform
+                << " shared by " << sharing + 1u
+                << " instances — poll flushes each");
         _instanced_transforms.emplace_back(transform, tlas_index);
     }
 
@@ -128,7 +196,6 @@ ShapeId Geometry::_add_shape_impl(luisa::unique_ptr<MeshShape> shape, const Tran
     if (_instances[tlas_index].get_shape()->deformable())
         _deformable_instances.push_back(tlas_index);
 
-    // Update triangle count
     _triangle_count += tri_count;
     // Note: prototype instances share the prototype's triangles, so we don't
     // double-count for prototype instances. The prototype itself is NOT in
@@ -139,7 +206,6 @@ ShapeId Geometry::_add_shape_impl(luisa::unique_ptr<MeshShape> shape, const Tran
     if (_built) {
         auto &inst = _instances[tlas_index];
 
-        // Mark BLAS build as pending (needs stream, handled in update())
         _pending_blas_build = true;
 
         // Recreate bindless array with the new buffer included. Helper also
@@ -180,8 +246,27 @@ void Geometry::_rebuild_bindless_array() noexcept {
     // prototype and owning instance. Prototype instances copy their prototype's
     // freshly-assigned slots. Used by build() and the post-build paths of
     // add_shape()/add_prototype() so all three stay in sync.
-    uint total = static_cast<uint>(_instances.size()) + static_cast<uint>(_prototypes.size());
-    compute::BindlessArray new_bindless = _device.create_bindless_array(total * 2u);
+    // Capacity = ACTUAL slots: 2 per prototype + 2 per owning instance
+    // (prototype instances share their prototype's slots) — found while
+    // bisecting the P33b experiment (recorded in build/wave2/WAVE2-LOG.md):
+    // the old 2*(instances+prototypes) sized tetcage's array at ~3.16M slots
+    // for ~3k real ones. Under MULTIPLE the oversizing cost a 38 MB GPU
+    // table per rebuild (arraySize * sizeof(BindlessStruct)) instead of a
+    // crash — under BUFFER_ONLY it would be a hard host fault (LC reserves
+    // capacity descriptors up front; SubAllocate returns NULL past the 1M
+    // heap and DescriptorHeap.cpp:75-82 dereferences it unchecked). Floor at
+    // one slot: a 0-capacity bindless array
+    // wedges the DX backend (SubAllocate(0) returns a 0-size node and the
+    // following array update never completes) — same zero-size resource
+    // family as the empty-TLAS failure guarded in build(). The VAT arrays
+    // keep the MULTIPLE default: their reads are untyped (arr[slot*3]) and
+    // the non-MULTIPLE table is one word (arr[0] only).
+    uint slot_total = static_cast<uint>(_prototypes.size()) * 2u;
+    for (auto &i : _instances) {
+        if (i.owns_shape()) slot_total += 2u;
+    }
+    compute::BindlessArray new_bindless = _device.create_bindless_array(
+        std::max(slot_total, 1u));
     uint slot = 0u;
     for (auto &proto : _prototypes) {
         new_bindless.emplace_on_update(slot, proto.shape->vertex_buffer());
@@ -211,6 +296,9 @@ void Geometry::_rebuild_bindless_array() noexcept {
             }
         }
     }
+    // Old descriptor heap is read by the previous frame's DI/GI dispatches —
+    // defer its free through the graveyard.
+    core::GpuGraveyard::instance().retire(std::move(_vertex_bindless));
     _vertex_bindless = std::move(new_bindless);
 }
 
@@ -277,11 +365,12 @@ void Geometry::_update_instance_props_buffer() noexcept {
     }
 #endif
 
-    if (!_instance_buffer || _instance_buffer.size() != _instance_buffer_cpu.size())
-        _instance_buffer = _device.create_buffer<luisa::uint4>(_instance_buffer_cpu.size());
+    if (!_instance_buffer || _instance_buffer.size() < _instance_buffer_cpu.size()) {
+        core::GpuGraveyard::instance().retire(std::move(_instance_buffer));
+        _instance_buffer = _device.create_buffer<luisa::uint4>(
+            std::bit_ceil(std::max(_instance_buffer_cpu.size(), kMinInstanceRowCapacity)));
+    }
 
-    // _has_visible_glass / _has_active_subsurface were just recomputed inline
-    // above; clear deferred flags to avoid a redundant scan in update().
     _has_visible_glass_dirty = false;
     _has_active_subsurface_dirty = false;
 }
@@ -330,23 +419,21 @@ void Geometry::_recompute_has_visible_glass() noexcept {
 }
 
 void Geometry::build(Stream &stream) noexcept {
-    // First, build all prototype BLAS
     for (auto &proto : _prototypes) {
         if (!proto.shape->built()) {
             proto.shape->build(stream);
         }
     }
 
-    // Build all regular mesh BLAS
     for (auto &inst : _instances) {
         if (inst.owns_shape() && !inst.get_shape()->built()) {
             inst.get_shape()->build(stream);
         }
     }
 
-    // VRAM accounting (A2 gate): distinct GPU vertex buffers (prototypes +
-    // owning instances share nothing; prototype instances share the
-    // prototype's buffer). Reported per layout for the before/after gate.
+    // VRAM accounting: distinct GPU vertex buffers (prototypes + owning
+    // instances share nothing; prototype instances share the prototype's
+    // buffer).
     {
         size_t vertex_bytes = 0u, triangle_bytes = 0u;
         auto accumulate = [&](const MeshShape *s) noexcept {
@@ -365,25 +452,38 @@ void Geometry::build(Stream &stream) noexcept {
     // Prototypes get their own slots; prototype instances share them
     _rebuild_bindless_array();
     stream << _vertex_bindless.update();
+    // Flush the VAT registry's constructor-time placeholder emplace (no-op
+    // when register_vat_positions already rebuilt + updated the array).
+    stream << _vat_positions_bindless.update();
 
-    // Update instance buffer
     _update_instance_props_buffer();
-    stream << _instance_buffer.copy_from(_instance_buffer_cpu.data());
+    if (!_instance_buffer_cpu.empty())
+        stream << _instance_buffer.view(0u, static_cast<uint>(_instance_buffer_cpu.size()))
+                      .copy_from(_instance_buffer_cpu.data());
 
-    // Populate transform CPU buffer and upload
     _instance_transform_cpu.clear();
     _instance_transform_cpu.reserve(_instances.size());
     for (const auto &inst : _instances)
         _instance_transform_cpu.push_back(inst._transform);
-    if (!_instance_transform_buffer || _instance_transform_buffer.size() != _instance_transform_cpu.size())
-        _instance_transform_buffer = _device.create_buffer<luisa::float4x4>(_instance_transform_cpu.size());
-    stream << _instance_transform_buffer.copy_from(_instance_transform_cpu.data());
+    if (!_instance_transform_buffer || _instance_transform_buffer.size() < _instance_transform_cpu.size()) {
+        core::GpuGraveyard::instance().retire(std::move(_instance_transform_buffer));
+        _instance_transform_buffer = _device.create_buffer<luisa::float4x4>(
+            std::bit_ceil(std::max(_instance_transform_cpu.size(), kMinInstanceRowCapacity)));
+    }
+    if (!_instance_transform_cpu.empty())
+        stream << _instance_transform_buffer.view(0u, static_cast<uint>(_instance_transform_cpu.size()))
+                      .copy_from(_instance_transform_cpu.data());
     // Topology (re)build: prev = curr so instances get zero object motion on
     // the first frame; dense indices reshuffle on add/remove, so carrying old
     // per-slot transforms would reproject through the wrong instance.
-    if (!_instance_transform_prev_buffer || _instance_transform_prev_buffer.size() != _instance_transform_cpu.size())
-        _instance_transform_prev_buffer = _device.create_buffer<luisa::float4x4>(_instance_transform_cpu.size());
-    stream << _instance_transform_buffer.copy_to(_instance_transform_prev_buffer);
+    if (!_instance_transform_prev_buffer || _instance_transform_prev_buffer.size() != _instance_transform_buffer.size()) {
+        core::GpuGraveyard::instance().retire(std::move(_instance_transform_prev_buffer));
+        _instance_transform_prev_buffer = _device.create_buffer<luisa::float4x4>(
+            _instance_transform_buffer.size());
+    }
+    if (!_instance_transform_cpu.empty())
+        stream << _instance_transform_buffer.view(0u, static_cast<uint>(_instance_transform_cpu.size()))
+                      .copy_to(_instance_transform_prev_buffer.view(0u, static_cast<uint>(_instance_transform_cpu.size())));
     _transform_prev_stale = false;
 
     // Build TLAS with all mesh instances (regular + prototype instances).
@@ -400,7 +500,21 @@ void Geometry::build(Stream &stream) noexcept {
         }
     }
 
-    // Ensure O(1) light lookup is sized correctly
+    // A zero-instance TLAS must not be built: the DX backend's PreProcess
+    // creates 0-byte instance/accel buffers (invalid D3D12 resources) and
+    // the following stream sync never completes. Leave the accel unbuilt
+    // and _built false — Pipeline::render skips frames while !isBuilt().
+    bool has_tlas_instances = !_instances.empty();
+#if NT_ENABLE_PROCEDURAL
+    has_tlas_instances = has_tlas_instances
+        || (_procGeom && _procGeom->has_instances());
+#endif
+    if (!has_tlas_instances) {
+        CI_LOG_E("Geometry::build: scene has no instances - TLAS build "
+            "skipped and rendering disabled (check the model import logs).");
+        return;
+    }
+
     _is_light_instance.resize(_instances.size(), false);
     for (uint i = 0u; i < _instances.size(); ++i)
         _is_light_instance[i] = (_instances[i].properties & PROPERTY_HAS_LIGHT) != 0;
@@ -416,7 +530,6 @@ void Geometry::build(Stream &stream) noexcept {
     stream << _tlas.build();
 
 #if NT_ENABLE_PROCEDURAL
-    // Register procedural primitive BLAS in TLAS (identity transform)
     if (_procGeom && _procGeom->has_instances()) {
         uint proc_tlas_index = static_cast<uint>(_instances.size());
         _tlas.emplace_back(_procGeom->blas());
@@ -427,12 +540,26 @@ void Geometry::build(Stream &stream) noexcept {
 #endif
 
     _built = true;
+
+    // Pre-build mutations (set_instance_transform / set_visibility before
+    // build) are baked into the TLAS descriptors by the build above, and the
+    // transform rows are uploaded right there — these flags are stale by
+    // then. Left set they only schedule a redundant PREFER_UPDATE refit plus
+    // a re-upload of rows build() just wrote, on the very first frame. Any
+    // post-build mutation re-raises the flags. The per-index lists go too:
+    // build() wrote every row fresh (and prev = curr), so stale pre-build
+    // entries would only re-upload identical values and pollute the
+    // prev-snapshot repair list on the next post-build update.
+    _transform_dirty = false;
+    _instance_transforms_dirty = false;
+    _visibility_dirty = false;
+    _dirty_transform_indices.clear();
+    _last_dirty_transform_indices.clear();
 }
 
 bool Geometry::update(Stream &stream, bool requireTLASRefit, float time) noexcept {
     bool needs_update = requireTLASRefit, requireSync = false;
 
-    // Build any pending BLAS (from post-build additions)
     if (_pending_blas_build) {
         for (auto &proto : _prototypes) {
             if (!proto.shape->built()) {
@@ -467,7 +594,6 @@ bool Geometry::update(Stream &stream, bool requireTLASRefit, float time) noexcep
             _instances[tlas_idx].get_shape());
         if (deformable->update(stream)) {
             _tlas.set_mesh(tlas_idx, *deformable->mesh_resource());
-            // Update bindless array to point to the new frame's vertex buffer
             _vertex_bindless.emplace_on_update(
                 deformable->vertex_bindless_slot(),
                 deformable->vertex_buffer());
@@ -476,7 +602,6 @@ bool Geometry::update(Stream &stream, bool requireTLASRefit, float time) noexcep
         }
     }
 
-    // Flush bindless updates from deformable mesh buffer swaps
     if (_bindless_update_needed) {
         stream << _vertex_bindless.update();
         _bindless_update_needed = false;
@@ -500,16 +625,17 @@ bool Geometry::update(Stream &stream, bool requireTLASRefit, float time) noexcep
             if (_instances[tlas_idx].owns_shape())
                 _instances[tlas_idx].get_shape()->store_transform(new_matrix);
 
-            // Self-only clear: ancestors keep their own flags so their
-            // registered instances are still processed this frame; the
-            // sweep below clears the chains afterwards.
-            const_cast<Transform*>(inst_transform.transform)->clear_dirty();
             needs_update = true;
             transforms_dirty = true;
         }
     }
-    // Clear ancestor dirty state (group-only transforms without shapes of
-    // their own are never polled directly and would stay dirty forever).
+    // Sole clear point for registered transforms (self + ancestors): the
+    // dirty flag lives on the Transform, which SEVERAL instances may share
+    // (twin rows riding one node), so it must survive until every carrying
+    // entry has flushed above — an in-loop clear froze the later twins'
+    // TLAS rows at their first-ever flush. Group-only transforms without
+    // shapes of their own are never polled directly and would stay dirty
+    // forever without this sweep.
     for (auto &inst_transform : _instanced_transforms) {
         const_cast<Transform*>(inst_transform.transform)->clear_dirty_chain();
     }
@@ -520,6 +646,10 @@ bool Geometry::update(Stream &stream, bool requireTLASRefit, float time) noexcep
     // scan; prototype instances share the prototype's transform, which is
     // not authoritative per instance. The matrix comparison absorbs
     // redundant marks (e.g. the add-time seed writing the same matrix).
+    // INVARIANT: one entry per add_shape instance, each owning its shape
+    // uniquely — the per-entry clear below is safe ONLY under that. If this
+    // list ever registers borrowed/shared shapes, apply the loop-2 rule:
+    // clear after every carrying entry has flushed, never mid-loop.
     for (uint tlas_idx : _shape_transform_instances) {
         auto &inst = _instances[tlas_idx];
         Transform *shape_transform = inst.get_shape()->transform();
@@ -539,7 +669,6 @@ bool Geometry::update(Stream &stream, bool requireTLASRefit, float time) noexcep
     }
     if (transforms_dirty) _instance_transforms_dirty = true;
 
-    // 3. Visibility + transform changes (already queued via set_*_on_update)
     if (_visibility_dirty || _transform_dirty) {
         needs_update = true;
         _visibility_dirty = false;
@@ -568,7 +697,7 @@ bool Geometry::update(Stream &stream, bool requireTLASRefit, float time) noexcep
     if (_gpuTransformsDirty) {
         const bool buffersInSync = _instance_transform_buffer &&
             _instance_transform_cpu.size() == _instances.size() &&
-            _instance_transform_buffer.size() == _instances.size();
+            _instance_transform_buffer.size() >= _instances.size();
         if (_gpuTransformRanges.empty()) {
             // Registration lost (topology) and not re-established — drop the
             // flag so we don't force refits forever.
@@ -584,14 +713,30 @@ bool Geometry::update(Stream &stream, bool requireTLASRefit, float time) noexcep
     }
 
     // 4. Build TLAS
-    if (_tlas_needs_rebuild) {
-        // Full rebuild (topology changed from add/remove)
-        stream << _tlas.build(); 
+    // Empty scene: nothing can dirty the (never-built) TLAS and issuing a
+    // build anyway would send a 0-instance command to the DX backend (same
+    // failure Geometry::build guards). Keep it unbuilt; render() skips
+    // frames while !isBuilt().
+    if (_instances.empty()) {
         _tlas_needs_rebuild = false;
-        needs_update = true;  // Ensure caller knows something changed
+        return false;
+    }
+    if (_tlas_needs_rebuild) {
+        stream << _tlas.build();
+        _tlas_needs_rebuild = false;
+        _tlas_updates_since_rebuild = 0u;
+        needs_update = true;
     } else if (needs_update) {
-        // Fast refit
-        stream << _tlas.build(Accel::BuildRequest::PREFER_UPDATE);  
+        // P17a: with allow_update this is an in-place refit (a real
+        // PREFER_UPDATE; LC downgrades it to a full rebuild otherwise). Refit
+        // quality degrades as edits accumulate — promote every
+        // kTlasRebuildInterval consecutive updates to a full rebuild.
+        if (++_tlas_updates_since_rebuild >= kTlasRebuildInterval) {
+            stream << _tlas.build(Accel::BuildRequest::FORCE_BUILD);
+            _tlas_updates_since_rebuild = 0u;
+        } else {
+            stream << _tlas.build(Accel::BuildRequest::PREFER_UPDATE);
+        }
     }
 
     return needs_update || requireSync;
@@ -604,7 +749,6 @@ bool Geometry::update(Stream &stream, bool requireTLASRefit, float time) noexcep
 ShapeId Geometry::add_prototype(luisa::unique_ptr<MeshShape> prototype) noexcept {
     if (!prototype) return kInvalidShapeId;
 
-    // Allocate ShapeId for the prototype
     ShapeId proto_id;
     if (!_free_slots.empty()) {
         proto_id = _free_slots.back();
@@ -614,7 +758,6 @@ ShapeId Geometry::add_prototype(luisa::unique_ptr<MeshShape> prototype) noexcept
         _slots.emplace_back();
     }
 
-    // Store prototype with its ShapeId for later lookup
     uint proto_idx = static_cast<uint>(_prototypes.size());
     PrototypeData pd;
     pd.shape = std::move(prototype);
@@ -677,7 +820,6 @@ ShapeId Geometry::_add_instance_impl(ShapeId prototype_id, const float4x4 &initi
     if (prototype_id >= _slots.size() || !_slots[prototype_id].alive)
         return kInvalidShapeId;
 
-    // Lookup prototype via slot map (tlas_index stores proto_idx for prototypes)
     uint proto_idx = _slots[prototype_id].tlas_index;
     if (proto_idx >= _prototypes.size()) {
         CI_LOG_E("add_instance: ShapeId " << prototype_id << " is not a prototype");
@@ -690,7 +832,6 @@ ShapeId Geometry::_add_instance_impl(ShapeId prototype_id, const float4x4 &initi
         return kInvalidShapeId;
     }
 
-    // Allocate ShapeId for this instance
     ShapeId instance_id;
     if (!_free_slots.empty()) {
         instance_id = _free_slots.back();
@@ -699,19 +840,17 @@ ShapeId Geometry::_add_instance_impl(ShapeId prototype_id, const float4x4 &initi
         instance_id = static_cast<ShapeId>(_slots.size());
         _slots.emplace_back();
     }
-    // Dense TLAS index
     uint tlas_index = static_cast<uint>(_instances.size());
 
-    // Create lightweight InstanceData (no owning shape)
     InstanceData data;
-    data.shape              = nullptr;                   // No owning shape
-    data.shape_ref          = proto_shape;                // Reference to prototype
+    data.shape              = nullptr;
+    data.shape_ref          = proto_shape;
     data.instance_id        = instance_id;
     data.properties         = proto_shape->properties();
     data.shadow_terminator  = 0.0f;
     data.intersection_offset= 0.0f;
     data._transform         = initial_world;
-    // Per-instance material layers (B1): an explicit value becomes this
+    // Per-instance material layers: an explicit value becomes this
     // instance's own layer pack; the sentinel inherits the prototype's.
     if (material_layers == kInheritMaterialLayers) {
         data._material_layers = proto_shape->material_layers();
@@ -732,26 +871,30 @@ ShapeId Geometry::_add_instance_impl(ShapeId prototype_id, const float4x4 &initi
     data._owned_transform    = std::move(owned);
     const Transform *xform  = data._owned_transform ? data._owned_transform.get() : borrowed;
 
-    // Track light shapes
     if (data.properties & PROPERTY_HAS_LIGHT) {
         _light_instance_indices.push_back(tlas_index);
         _lights_dirty = true;
     }
 
-    // Maintain O(1) light lookup
     if (tlas_index >= _is_light_instance.size())
         _is_light_instance.resize(tlas_index + 1u, false);
     _is_light_instance[tlas_index] = (data.properties & PROPERTY_HAS_LIGHT) != 0;
 
     _instances.push_back(std::move(data));
 
-    // Update slot map
     _slots[instance_id] = { tlas_index, true, false };
     _tlas_to_shape.push_back(instance_id);
 
     // Register for per-frame polling (same rule as add_shape; is_static()
     // is chain-aware so a static transform under an animated parent polls).
     if (xform != nullptr && (data._owned_transform || !xform->is_static())) {
+        // Same share-count semantics as add_shape (count before this
+        // registration; diagnostic log only).
+        uint sharing = _transformShareCount[xform]++;
+        if (sharing)
+            CI_LOG_D("Geometry::add_instance: transform " << xform
+                << " shared by " << sharing + 1u
+                << " instances — poll flushes each");
         _instanced_transforms.emplace_back(xform, tlas_index);
     }
 
@@ -837,7 +980,12 @@ void Geometry::_apply_instance_transform(uint tlas_idx, const float4x4 &matrix,
         _instance_transform_cpu[tlas_idx] = matrix;
         _dirty_transform_indices.push_back(tlas_idx);
     }
-    _tlas.set_transform_on_update(tlas_idx, matrix);
+    // Pre-build: build() populates the TLAS descriptors from inst._transform
+    // (add_shape / build's repopulate), so queuing an update op here is
+    // redundant — and on a not-yet-built accel there is no instance at that
+    // index: LC drops the op with an "Invalid index" warning.
+    if (_built)
+        _tlas.set_transform_on_update(tlas_idx, matrix);
 
     // Track light transform changes for LightSampler re-upload (O(1))
     if (tlas_idx < _is_light_instance.size() && _is_light_instance[tlas_idx]) {
@@ -851,9 +999,8 @@ void Geometry::set_instance_transform(ShapeId id, const float4x4 &matrix,
                                       Change changeHint) noexcept {
     if (!is_valid(id)) return;
     if (!_built) {
-        CI_LOG_W("Geometry::set_instance_transform called before build() - transform "
-            "will be applied when build() runs, but TLAS ops are queued on "
-            "an unbuilt accel (ShapeId=" << id << ").");
+        CI_LOG_W("Geometry::set_instance_transform called before build() - "
+            "transform recorded, applied when build() runs (ShapeId=" << id << ").");
     }
     uint tlas_idx = _slots[id].tlas_index;
     auto &inst = _instances[tlas_idx];
@@ -871,18 +1018,77 @@ void Geometry::set_instance_transform(ShapeId id, const float4x4 &matrix,
     _transform_dirty = true;
 }
 
+#if NT_ENABLE_EDITOR
+
+ShapeId Geometry::shapeIdForTlas(uint tlas_idx) const noexcept {
+    if (tlas_idx >= _tlas_to_shape.size()) return kInvalidShapeId;
+    const ShapeId id = _tlas_to_shape[tlas_idx];
+    if (id >= _slots.size() || !_slots[id].alive || _slots[id].prototype)
+        return kInvalidShapeId;
+    // Dense-row invariant: a mid-remove swap-and-pop can briefly leave the
+    // reverse map ahead of the slot map — treat a non-matching row as
+    // unmapped (the pick is one frame stale by construction anyway).
+    if (_slots[id].tlas_index != tlas_idx) return kInvalidShapeId;
+    return id;
+}
+
+Geometry::ShapeHostInfo Geometry::shapeHostData(ShapeId id) const noexcept {
+    ShapeHostInfo info;
+    if (!is_valid(id) || _slots[id].prototype) return info;
+    const uint tlas_idx = _slots[id].tlas_index;
+    if (tlas_idx >= _instances.size()) return info;
+    const InstanceData &inst = _instances[tlas_idx];
+    const MeshShape *shape = inst.get_shape();
+    if (shape == nullptr) return info;
+
+    info.valid = true;
+    info.visible = inst.visible;
+    info.transform = inst._transform;
+    if (id < _shape_names.size()) info.name = _shape_names[id].c_str();
+    if (shape->has_cpu_data()) {
+        info.vertices = luisa::span<const MeshShape::Vertex>{shape->vertices()};
+        info.triangles = luisa::span<const Triangle>{shape->triangles()};
+    }
+    info.gpuOwned = _row_is_gpu_owned(tlas_idx);
+
+    // Writer-detection: deformable shapes are vertex-owned elsewhere; a
+    // parented (world-matrix commits on root instances only) or non-static
+    // (animated / timeline-polled) transform chain means another per-frame
+    // writer can fight a drag. For REGULAR shapes the borrowed transform is
+    // NOT stored on the instance (the caller owns it — InstanceData note) —
+    // the polled registration list is where an animated chain surfaces, so
+    // scan it (per-pick cost, O(N) on a click).
+    const Transform *eff = inst._owned_transform ? inst._owned_transform.get()
+                          : (inst._borrowed_transform ? inst._borrowed_transform
+                                                      : shape->transform());
+    if (shape->deformable() || eff == nullptr || !eff->is_static() ||
+        eff->parent() != nullptr) {
+        info.externalWriter = true;
+    }
+    if (!info.externalWriter) {
+        for (const auto &it : _instanced_transforms) {
+            if (it.get_instance_id() == tlas_idx && it.transform != nullptr &&
+                (!it.transform->is_static() || it.transform->parent() != nullptr)) {
+                info.externalWriter = true;
+                break;
+            }
+        }
+    }
+    return info;
+}
+#endif
+
 void Geometry::set_visibility(ShapeId id, bool visible) noexcept {
     if (!is_valid(id)) return;
-    if (!_built) {
-        // Recorded on the instance; build() applies it to the TLAS mask when
-        // the accel is constructed.
-        CI_LOG_D("Geometry::set_visibility called before build() - recorded, "
-            "applied at TLAS build (ShapeId=" << id << ").");
-    }
     uint tlas_idx = _slots[id].tlas_index;
     if (_instances[tlas_idx].visible == visible) return;
     _instances[tlas_idx].visible = visible;
-    _tlas.set_visibility_on_update(tlas_idx, visible ? 0xFFu : 0x00u);
+    // Pre-build: build() emplaces the descriptor from inst.visible, so
+    // queuing an update op here is redundant — and on a not-yet-built accel
+    // there is no instance at that index: LC drops the op with an "Invalid
+    // index" warning.
+    if (_built)
+        _tlas.set_visibility_on_update(tlas_idx, visible ? 0xFFu : 0x00u);
     _visibility_dirty = true;
 
     // If this is a light shape, light sampler weights need refreshing
@@ -942,7 +1148,6 @@ void Geometry::set_material_layers(ShapeId id, uint32_t layers) noexcept {
     auto &inst = _instances[tlas_idx];
     if (inst._material_layers == layers) return;
 
-    // B9: validate layer indices against material pool if available
     _validate_material_layers(layers, "set_material_layers");
 
     inst._material_layers = layers;
@@ -1014,18 +1219,25 @@ bool Geometry::remove_shape(ShapeId id) noexcept {
     uint tlas_idx = _slots[id].tlas_index;
     uint last_idx = static_cast<uint>(_instances.size()) - 1u;
 
-    // Subtract triangle count (only for owned shapes, not prototype instances)
     if (_instances[tlas_idx].owns_shape()) {
         _triangle_count -= _instances[tlas_idx].get_shape()->triangle_count();
     }
 
-    // Remove the removed instance's animated transform entry (if any)
-    _instanced_transforms.erase(
-        std::remove_if(_instanced_transforms.begin(), _instanced_transforms.end(),
-            [tlas_idx](const InstancedTransform &it) {
-                return it.get_instance_id() == tlas_idx;
-            }),
-        _instanced_transforms.end());
+    // Remove the removed instance's animated transform entry (if any),
+    // decrementing its share count in lockstep (the count only feeds the
+    // registration-time sharing log). An instance registers at most one
+    // entry, so this loop erases at most one element; the moved instance's
+    // reindex below keeps its pointer (and count) untouched.
+    for (auto it = _instanced_transforms.begin(); it != _instanced_transforms.end(); ++it) {
+        if (it->get_instance_id() == tlas_idx) {
+            if (auto cit = _transformShareCount.find(it->transform);
+                cit != _transformShareCount.end() && --cit->second == 0u) {
+                _transformShareCount.erase(cit);
+            }
+            _instanced_transforms.erase(it);
+            break;
+        }
+    }
     _shape_transform_instances.erase(
         std::remove(_shape_transform_instances.begin(),
                     _shape_transform_instances.end(), tlas_idx),
@@ -1035,7 +1247,6 @@ bool Geometry::remove_shape(ShapeId id) noexcept {
                     _deformable_instances.end(), tlas_idx),
         _deformable_instances.end());
 
-    // Remove from light indices if it was a light
     if (_instances[tlas_idx].properties & PROPERTY_HAS_LIGHT) {
         _light_instance_indices.erase(
             std::remove(_light_instance_indices.begin(), _light_instance_indices.end(), tlas_idx),
@@ -1043,14 +1254,21 @@ bool Geometry::remove_shape(ShapeId id) noexcept {
         _lights_dirty = true;
     }
 
+    // Retire the doomed shape's LC resources BEFORE the swap-and-pop below —
+    // both the move-assign (tlas_idx != last_idx) and pop_back destroy the
+    // MeshShape immediately on the CPU, and the DX12 backend frees its
+    // BLAS/vertex/triangle buffers eagerly while compute-stream uploads and
+    // BLAS rebuilds (deform churn) may still reference them. Retiring moves
+    // the handles into the graveyard; the freed slot's destruction is a no-op.
+    // Prototype instances share a shape we must NOT retire (owns_shape false).
+    if (_instances[tlas_idx].owns_shape())
+        _instances[tlas_idx].get_shape()->retireGpuResources();
+
     if (tlas_idx != last_idx) {
-        // Swap with last instance
         uint moved_shape_id = _tlas_to_shape[last_idx];
 
-        // Move instance data
         _instances[tlas_idx] = std::move(_instances[last_idx]);
 
-        // Update TLAS: set moved mesh at the new position
         auto &moved = _instances[tlas_idx];
         MeshShape *moved_shape = moved.get_shape();
         const compute::Mesh *mesh = moved_shape->mesh_resource();
@@ -1058,14 +1276,13 @@ bool Geometry::remove_shape(ShapeId id) noexcept {
             _tlas.set(tlas_idx, *mesh, moved._transform);
         }
 
-        // Bindless slots are stable global indices — no recalculation needed.
-        // The moved instance keeps its existing _bindless_vert/_bindless_tri.
+        // The moved instance's _bindless_vert/_bindless_tri are recaptured
+        // wholesale by the post-pop array rebuild below (slots are reassigned
+        // from scratch there, same as the post-build add paths).
 
-        // Update slot map for moved instance
         _slots[moved_shape_id].tlas_index = tlas_idx;
         _tlas_to_shape[tlas_idx] = moved_shape_id;
 
-        // Update the moved instance's animated transform entry (last_idx → tlas_idx)
         for (auto &it : _instanced_transforms) {
             if (it.get_instance_id() == last_idx) {
                 it.instance_id = tlas_idx;
@@ -1085,27 +1302,48 @@ bool Geometry::remove_shape(ShapeId id) noexcept {
             }
         }
 
-        // Update light_instance_indices: moved light last_idx → tlas_idx
         for (auto &li : _light_instance_indices) {
             if (li == last_idx) li = tlas_idx;
         }
 
-        // Update O(1) light lookup for swapped instance
         _is_light_instance[tlas_idx] = _is_light_instance[last_idx];
         _is_light_instance[last_idx] = false;
     }
 
-    // Pop last from containers
     _tlas.pop_back();
     _instances.pop_back();
     _tlas_to_shape.pop_back();
     _is_light_instance.pop_back();
 
-    // Free the slot
+    // Bindless bookkeeping: the doomed shape's LC vertex/triangle buffers
+    // were registered in _vertex_bindless at add time, and remove is the one
+    // path that frees registered buffers without an add-path array rebuild
+    // to drop them. The DX backend's reorder snapshot keeps the raw resource
+    // pointer of every registration, so the next dispatch taking the array
+    // as an argument would call get_tag() on the freed dx::Resources once
+    // the graveyard drain releases them. Recreate the array from the
+    // survivors — the same pattern as the post-build add paths — which also
+    // reassigns every survivor's slots (uploaded by update()'s
+    // _bindless_update_needed block, driven by the flags below) and retires
+    // the stale array wholesale, graveyard-safe: its destructor never walks
+    // the snapshot.
+    if (_built) {
+        _rebuild_bindless_array();
+        _bindless_update_needed = true;
+    }
+
+    // Drop the freed slot's name so a recycled ShapeId can't inherit it
+    // (names are keyed by slot id, not tlas index — no swap remap needed).
+    if (id < _shape_names.size() && !_shape_names[id].empty()) {
+        _shape_names[id].clear();
+        _named_shapes.erase(
+            std::remove(_named_shapes.begin(), _named_shapes.end(), id),
+            _named_shapes.end());
+    }
+
     _slots[id].alive = false;
     _free_slots.push_back(id);
 
-    // Mark dirty
     _instance_props_dirty = true;
     _instance_props_structure_changed = true;
     _instance_transforms_dirty = true;
@@ -1204,6 +1442,61 @@ bool Geometry::register_gpu_transform_rows(luisa::span<const ShapeId> ids) noexc
 }
 
 //==============================================================================
+// Shape naming (timeline targeting / tooling lookup)
+//==============================================================================
+
+void Geometry::set_shape_name(ShapeId id, std::string_view name) noexcept {
+    if (!is_valid(id)) return;
+
+    if (name.empty()) {
+        if (id < _shape_names.size() && !_shape_names[id].empty()) {
+            _shape_names[id].clear();
+            _named_shapes.erase(
+                std::remove(_named_shapes.begin(), _named_shapes.end(), id),
+                _named_shapes.end());
+        }
+        return;
+    }
+
+    // Last registration wins: strip a previous holder so name → id stays
+    // unambiguous for find_shape and timeline targeting.
+    if (ShapeId prev = find_shape(name); prev != kInvalidShapeId && prev != id) {
+        CI_LOG_W("Geometry::set_shape_name(\"" << std::string(name)
+            << "\") reassigns the name from ShapeId=" << prev
+            << " to ShapeId=" << id << " (last registration wins)");
+        _shape_names[prev].clear();
+        _named_shapes.erase(
+            std::remove(_named_shapes.begin(), _named_shapes.end(), prev),
+            _named_shapes.end());
+    }
+
+    if (_shape_names.size() < _slots.size())
+        _shape_names.resize(_slots.size());
+    if (_shape_names[id].empty())
+        _named_shapes.push_back(id);
+    _shape_names[id].assign(name.begin(), name.end());
+}
+
+luisa::string_view Geometry::shape_name(ShapeId id) const noexcept {
+    if (id >= _shape_names.size()) return {};
+    return _shape_names[id];
+}
+
+ShapeId Geometry::find_shape(std::string_view name) const noexcept {
+    for (ShapeId id : _named_shapes)
+        if (_shape_names[id] == name) return id;
+    return kInvalidShapeId;
+}
+
+luisa::vector<Geometry::NamedShape> Geometry::named_shapes() const noexcept {
+    luisa::vector<NamedShape> out;
+    out.reserve(_named_shapes.size());
+    for (ShapeId id : _named_shapes)
+        out.push_back(NamedShape{ id, _shape_names[id] });
+    return out;
+}
+
+//==============================================================================
 // Accessors
 //==============================================================================
 
@@ -1251,7 +1544,6 @@ void Geometry::unload_static_cpu_data() noexcept {
 
     size_t freed = 0u, count = 0u;
 
-    // Owning shapes: unload when non-deformable, non-light, non-emissive.
     for (const auto &inst : _instances) {
         if (!inst.owns_shape()) continue;
         MeshShape *shape = inst.shape.get();
@@ -1304,10 +1596,16 @@ void Geometry::upload_instance_props(Stream &stream) noexcept {
         if (_material_pool && _material_pool->instanceParamsResident())
             _instance_params_dirty = true;
     }
-    // Ensure buffer exists and is correct size
-    if (!_instance_buffer || _instance_buffer.size() != _instance_buffer_cpu.size())
-        _instance_buffer = _device.create_buffer<luisa::uint4>(_instance_buffer_cpu.size());
-    stream << _instance_buffer.copy_from(_instance_buffer_cpu.data());
+    // bit_ceil slack: rows beyond the CPU mirror are never read
+    // (view-scoped upload below).
+    if (!_instance_buffer || _instance_buffer.size() < _instance_buffer_cpu.size()) {
+        core::GpuGraveyard::instance().retire(std::move(_instance_buffer));
+        _instance_buffer = _device.create_buffer<luisa::uint4>(
+            std::bit_ceil(std::max(_instance_buffer_cpu.size(), kMinInstanceRowCapacity)));
+    }
+    if (!_instance_buffer_cpu.empty())
+        stream << _instance_buffer.view(0u, static_cast<uint>(_instance_buffer_cpu.size()))
+                      .copy_from(_instance_buffer_cpu.data());
     _instance_props_dirty = false;
 }
 
@@ -1317,7 +1615,6 @@ void Geometry::upload_instance_params(
         _instance_params_dirty = false;
         return;
     }
-    // Serialize the dense TLAS-ordered rows (4 float4 per instance).
     luisa::vector<luisa::float4> rows;
     rows.reserve(_instances.size() * 4u);
     for (const auto &inst : _instances)
@@ -1347,22 +1644,34 @@ void Geometry::upload_dirty_transforms(Stream &stream) noexcept {
             _instance_transform_cpu.resize(_instances.size());
             for (uint i = 0u; i < _instances.size(); ++i)
                 _instance_transform_cpu[i] = _instances[i]._transform;
-            _instance_transform_buffer = _device.create_buffer<luisa::float4x4>(_instance_transform_cpu.size());
-            _instance_transform_prev_buffer = _device.create_buffer<luisa::float4x4>(_instance_transform_cpu.size());
-            stream << _instance_transform_buffer.copy_from(_instance_transform_cpu.data());
+            // Reallocate only when the count outgrows capacity (bit_ceil
+            // slack); the old pair rides the graveyard — freeing them here
+            // would destroy buffers the previous frame's render tail still
+            // reads (D3D12 "object still in use", 0x87D).
+            if (!_instance_transform_buffer || _instance_transform_buffer.size() < _instance_transform_cpu.size()) {
+                core::GpuGraveyard::instance().retire(std::move(_instance_transform_buffer));
+                core::GpuGraveyard::instance().retire(std::move(_instance_transform_prev_buffer));
+                const size_t cap = std::bit_ceil(
+                    std::max(_instance_transform_cpu.size(), kMinInstanceRowCapacity));
+                _instance_transform_buffer = _device.create_buffer<luisa::float4x4>(cap);
+                _instance_transform_prev_buffer = _device.create_buffer<luisa::float4x4>(cap);
+            }
+            const auto count = static_cast<uint>(_instance_transform_cpu.size());
+            stream << _instance_transform_buffer.view(0u, count)
+                          .copy_from(_instance_transform_cpu.data());
             // prev = curr: new/swapped instances get zero object motion rather
             // than reprojection through a reshuffled slot (same rationale as
             // build()).
-            stream << _instance_transform_buffer.copy_to(_instance_transform_prev_buffer);
+            stream << _instance_transform_buffer.view(0u, count)
+                          .copy_to(_instance_transform_prev_buffer.view(0u, count));
             return;
         }
-        // Snapshot prev BEFORE the dirty uploads: at this point curr still
-        // holds last frame's transforms. Only indices whose curr is about to
-        // change — this frame's AND last frame's movers (the latter get their
-        // stop-frame prev fix here; the full-buffer copy that used to run
-        // every moving frame repaired them as a side effect) — need the
-        // refresh; static instances already have prev == curr. 64B device
-        // copy per index, no host staging.
+        // Snapshot prev BEFORE the dirty uploads: at this point curr still holds
+        // last frame's transforms. Only indices whose curr is about to change —
+        // this frame's AND last frame's movers (the latter get their stop-frame
+        // prev fix here) — need the refresh; static instances already have
+        // prev == curr. Device-side copies, no host staging (coalesced into one
+        // ranged command per contiguous run of movers).
         const bool prevValid = _instance_transform_prev_buffer &&
             _instance_transform_prev_buffer.size() == _instance_transform_buffer.size();
         const size_t n = _instance_transform_cpu.size();
@@ -1377,27 +1686,51 @@ void Geometry::upload_dirty_transforms(Stream &stream) noexcept {
         const bool lastMany = !hasGpuRows && _last_dirty_transform_indices.size() * 4u >= n;
         if (prevValid) {
             if (many || lastMany) {
-                stream << _instance_transform_buffer.copy_to(_instance_transform_prev_buffer);
+                stream << _instance_transform_buffer.view(0u, static_cast<uint>(n))
+                              .copy_to(_instance_transform_prev_buffer.view(0u, static_cast<uint>(n)));
             } else {
-                for (uint idx : _last_dirty_transform_indices)
-                    if (!_row_is_gpu_owned(idx))
-                        stream << _instance_transform_prev_buffer.view(idx, 1u).copy_from(
-                            _instance_transform_buffer.view(idx, 1u));
-                for (uint idx : _dirty_transform_indices)
-                    if (!_row_is_gpu_owned(idx))
-                        stream << _instance_transform_prev_buffer.view(idx, 1u).copy_from(
-                            _instance_transform_buffer.view(idx, 1u));
+                // One device-side ranged copy per contiguous run instead of up to two
+                // 1-row copies per moving index. The row set is the UNION of last
+                // frame's and this frame's movers (a row in both lists needs the same
+                // prev←curr copy anyway, so dedup is exact).
+                luisa::vector<uint> prevRows;
+                prevRows.reserve(_last_dirty_transform_indices.size() +
+                                 _dirty_transform_indices.size());
+                for (uint idx : _last_dirty_transform_indices) prevRows.push_back(idx);
+                for (uint idx : _dirty_transform_indices) prevRows.push_back(idx);
+                std::sort(prevRows.begin(), prevRows.end());
+                prevRows.erase(std::unique(prevRows.begin(), prevRows.end()),
+                               prevRows.end());
+                for_contiguous_runs(prevRows,
+                    [&](uint idx) { return _row_is_gpu_owned(idx); },
+                    [&](uint start, uint len) {
+                        stream << _instance_transform_prev_buffer.view(start, len)
+                                      .copy_from(_instance_transform_buffer.view(start, len));
+                    });
             }
         }
         if (many) {
             // Single full-buffer host upload — _instance_transform_cpu is
             // maintained by set_transform/animated-update paths.
-            stream << _instance_transform_buffer.copy_from(_instance_transform_cpu.data());
+            stream << _instance_transform_buffer.view(0u, static_cast<uint>(n))
+                          .copy_from(_instance_transform_cpu.data());
         } else {
-            for (uint idx : _dirty_transform_indices) {
-                stream << _instance_transform_buffer.view(idx, 1u).copy_from(
-                    &_instance_transform_cpu[idx]);
-            }
+            // Sort (push order → ascending; idempotent when already sorted) and
+            // coalesce into contiguous ranged host uploads — contiguous movers
+            // (orbit rigs, mover rows) collapse to one staging command per run.
+            // Dirty rows are never GPU-owned (set_instance_transform rejects those
+            // rows), so no skip predicate is needed.
+            std::sort(_dirty_transform_indices.begin(), _dirty_transform_indices.end());
+            _dirty_transform_indices.erase(
+                std::unique(_dirty_transform_indices.begin(),
+                            _dirty_transform_indices.end()),
+                _dirty_transform_indices.end());
+            for_contiguous_runs(_dirty_transform_indices,
+                [](uint) { return false; },
+                [&](uint start, uint len) {
+                    stream << _instance_transform_buffer.view(start, len)
+                                  .copy_from(&_instance_transform_cpu[start]);
+                });
         }
         _last_dirty_transform_indices = _dirty_transform_indices;
         _dirty_transform_indices.clear();
@@ -1418,7 +1751,9 @@ void Geometry::upload_dirty_transforms(Stream &stream) noexcept {
                         stream << _instance_transform_prev_buffer.view(idx, 1u).copy_from(
                             _instance_transform_buffer.view(idx, 1u));
             } else {
-                stream << _instance_transform_buffer.copy_to(_instance_transform_prev_buffer);
+                const auto settled = static_cast<uint>(_instance_transform_cpu.size());
+                stream << _instance_transform_buffer.view(0u, settled)
+                              .copy_to(_instance_transform_prev_buffer.view(0u, settled));
             }
         }
         _transform_prev_stale = false;
@@ -1429,4 +1764,4 @@ void Geometry::upload_dirty_transforms(Stream &stream) noexcept {
 // Note: Hit processing methods are defined inline in Geometry.h as they
 // use LuisaCompute DSL constructs that require JIT compilation.
 
-} // namespace newtype::scene
+}

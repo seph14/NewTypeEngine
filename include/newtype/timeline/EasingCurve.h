@@ -27,4 +27,4 @@ private:
     } mData;
 };
 
-} // namespace newtype::timeline
+}

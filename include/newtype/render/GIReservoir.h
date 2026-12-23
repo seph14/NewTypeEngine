@@ -32,14 +32,13 @@ struct alignas(8) GIReservoir {
     uint  packed_normal;
 
     uint  packed_radiance;
-    //float rx, ry, rz;
     float weight_sum;
     float target_pdf;
     uint  packed_meta;
 };
 static_assert(sizeof(GIReservoir) == 32u);
 
-} // namespace newtype::render
+}
 
 //==============================================================================
 // CPU-side Helpers (not in LUISA_STRUCT block)
@@ -51,7 +50,7 @@ namespace newtype::render {
     return {r.px, r.py, r.pz};
 }
 
-} // namespace newtype::render
+}
 
 //==============================================================================
 // DSL Struct Registration
@@ -59,7 +58,6 @@ namespace newtype::render {
 
 LUISA_STRUCT(newtype::render::GIReservoir,
     px, py, pz, packed_normal, packed_radiance, weight_sum, target_pdf, packed_meta) {
-    //px, py, pz, packed_normal, rx,ry,rz, weight_sum, target_pdf, packed_meta) {
 
     //-----------------------------------------------------------------------
     // Read accessors (const)
@@ -75,9 +73,8 @@ LUISA_STRUCT(newtype::render::GIReservoir,
         return (packed_meta >> 16u) & 0x3Fu;
     }
 
-    /// Frames since visibility was last confirmed (0..3). GI vis_age reuse was
-    /// removed (shade always re-traces), so the field is bookkeeping only —
-    /// bit 24 was carved out for cache_hit.
+    /// Frames since visibility was last confirmed (0..3). Bookkeeping only
+    /// (shade always re-traces); bit 24 is used by cache_hit.
     [[nodiscard]] auto vis_age() const noexcept {
         return (packed_meta >> 22u) & 0x3u;
     }
@@ -85,7 +82,7 @@ LUISA_STRUCT(newtype::render::GIReservoir,
     /// 1 = the stored sample's radiance came from a SHARC cache hit at x2.
     /// Estimator-domain tag: such reservoirs skip temporal/spatial reuse —
     /// merging cache-sourced and NEE-sourced reservoirs inflates W through
-    /// the fresh-vs-winner p_hat ratio (plan §9.2).
+    /// the fresh-vs-winner p_hat ratio.
     [[nodiscard]] auto cache_hit() const noexcept {
         return (packed_meta >> 24u) & 1u;
     }
@@ -100,7 +97,6 @@ LUISA_STRUCT(newtype::render::GIReservoir,
         return (packed_meta >> 26u) & 0x3Fu;
     }
 
-    /// Valid if at least one candidate was considered.
     [[nodiscard]] auto is_valid() const noexcept {
         return M() > 0u;
     }
@@ -110,15 +106,14 @@ LUISA_STRUCT(newtype::render::GIReservoir,
         return luisa::compute::make_float3(px, py, pz);
     }
 
-    /// x2 shading normal — decodes from oct32.
+    /// x2 shading normal.
     [[nodiscard]] auto nrm() const noexcept {
         return newtype::render::oct32_decode(packed_normal);
     }
 
-    /// Cached radiance at x2 — decodes from LogLuv.
+    /// Cached radiance at x2.
     [[nodiscard]] auto rad() const noexcept {
         return newtype::render::logluv_decode(packed_radiance);
-        //return make_float3(rx,ry,rz);
     }
 
     /// Reservoir weight (post-finalize RTXDI form). weight_sum is stored after
@@ -163,9 +158,6 @@ LUISA_STRUCT(newtype::render::GIReservoir,
 
     void set_rad(::luisa::compute::Float3 rgb) noexcept {
         packed_radiance = newtype::render::logluv_encode(rgb);
-        //rx = rgb.x;
-        //ry = rgb.y;
-        //rz = rgb.z;
     }
 };
 
@@ -186,4 +178,4 @@ inline void finalize_gi(Var<GIReservoir>& r, Float num, Float denom) noexcept {
                        r.weight_sum * num / max(denom, 1e-10f));
 }
 
-} // namespace newtype::render
+}

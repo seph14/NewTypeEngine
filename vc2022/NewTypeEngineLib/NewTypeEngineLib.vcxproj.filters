@@ -159,6 +159,9 @@
     <ClCompile Include="..\..\src\newtype\feature\Gizmo.cpp">
       <Filter>Source Files\newtype\feature</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\src\newtype\feature\Manipulator.cpp">
+      <Filter>Source Files\newtype\feature</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\src\newtype\feature\MotionBlurFeature.cpp">
       <Filter>Source Files\newtype\feature</Filter>
     </ClCompile>
@@ -243,6 +246,9 @@
     <ClCompile Include="..\..\src\newtype\scene\Shape.cpp">
       <Filter>Source Files\newtype\scene</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\src\newtype\scene\TetCageGeometry.cpp">
+      <Filter>Source Files\newtype\scene</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\src\newtype\scene\Transform.cpp">
       <Filter>Source Files\newtype\scene</Filter>
     </ClCompile>
@@ -270,7 +276,13 @@
     <ClCompile Include="..\..\src\newtype\timeline\PathHelper.cpp">
       <Filter>Source Files\newtype\timeline</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\src\newtype\timeline\PropertyBinding.cpp">
+      <Filter>Source Files\newtype\timeline</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\src\newtype\timeline\Timeline.cpp">
+      <Filter>Source Files\newtype\timeline</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\src\newtype\timeline\TimelineBinder.cpp">
       <Filter>Source Files\newtype\timeline</Filter>
     </ClCompile>
     <ClCompile Include="..\..\src\newtype\ngx\NgxContext.cpp">
@@ -356,6 +368,9 @@
     <ClInclude Include="..\..\include\newtype\core\FrameContext.h">
       <Filter>Header Files\newtype\core</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\include\newtype\core\GpuGraveyard.h">
+      <Filter>Header Files\newtype\core</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\include\newtype\core\IFeature.h">
       <Filter>Header Files\newtype\core</Filter>
     </ClInclude>
@@ -390,6 +405,9 @@
       <Filter>Header Files\newtype\feature</Filter>
     </ClInclude>
     <ClInclude Include="..\..\include\newtype\feature\Gizmo.h">
+      <Filter>Header Files\newtype\feature</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\include\newtype\feature\Manipulator.h">
       <Filter>Header Files\newtype\feature</Filter>
     </ClInclude>
     <ClInclude Include="..\..\include\newtype\feature\MotionBlurFeature.h">
@@ -542,6 +560,9 @@
     <ClInclude Include="..\..\include\newtype\scene\Shape.h">
       <Filter>Header Files\newtype\scene</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\include\newtype\scene\TetCageGeometry.h">
+      <Filter>Header Files\newtype\scene</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\include\newtype\scene\Transform.h">
       <Filter>Header Files\newtype\scene</Filter>
     </ClInclude>
@@ -569,7 +590,13 @@
     <ClInclude Include="..\..\include\newtype\timeline\PathHelper.h">
       <Filter>Header Files\newtype\timeline</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\include\newtype\timeline\PropertyBinding.h">
+      <Filter>Header Files\newtype\timeline</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\include\newtype\timeline\Timeline.h">
+      <Filter>Header Files\newtype\timeline</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\include\newtype\timeline\TimelineBinder.h">
       <Filter>Header Files\newtype\timeline</Filter>
     </ClInclude>
     <ClInclude Include="..\..\include\newtype\ngx\NgxContext.h">

@@ -30,4 +30,4 @@ void bezier_table(ImVec2 P[], ImVec2 results[]) {
 float BezierValue(float dt01, float P[]);
 int  Bezier(const char* label, float P[5]);
 
-} // namespace ImGui
+}

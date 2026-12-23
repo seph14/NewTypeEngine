@@ -1,6 +1,7 @@
 ﻿#include "newtype/render/PassGI.h"
 #include "newtype/core/FrameContext.h"
 #include "newtype/core/Renderer.h"
+#include "newtype/core/GpuGraveyard.h"
 #include "newtype/util/Rng.h"
 #include "newtype/render/Shading.h"
 #include "newtype/render/ProceduralTrace.h"
@@ -14,6 +15,7 @@
 #include <luisa/dsl/sugar.h>
 #include <luisa/runtime/rtx/accel.h>
 #include <luisa/runtime/rtx/mesh.h>
+#include "newtype/render/EngineBindlessSlots.h"
 
 namespace newtype::core {
 	using namespace luisa;
@@ -25,28 +27,28 @@ namespace newtype::core {
 	                     bool checkerboard, bool transparentShadowCasters) {
 		_checkerboard = checkerboard;
 		_transparentShadowCasters = transparentShadowCasters;
-		compileImpl(device, resolver, /*resolverOnly=*/false);
+		compileImpl(device, resolver, false);
 	}
 
 	void PassGI::recompileCallables(luisa::compute::Device& device, const SurfaceResolverPoly& resolver,
 	                                bool transparentShadowCasters) {
 		_transparentShadowCasters = transparentShadowCasters;
-		compileImpl(device, resolver, /*resolverOnly=*/true);
+		compileImpl(device, resolver, true);
 	}
 
 	void PassGI::compileImpl(luisa::compute::Device& device, const SurfaceResolverPoly& resolver, bool resolverOnly) {
-		using Vertex = MeshShape::GpuVertex; // A2 active GPU layout
+		using Vertex = MeshShape::GpuVertex;
 		using Triangle = luisa::compute::Triangle;
 
-		// Bake the compile-time specialization snapshot: these are the exact
-		// values the former UInt kernel args (oneBounce/giScale/
-		// hasTransparentShadowCasters/sharcQueryOn) would have carried this
-		// frame, so the specialized shaders are bit-identical to the
-		// runtime-arg form. Flips are detected by specializationChanged() at
-		// the render-thread safe point and recompile through recompileCallables.
+		// Bake the compile-time specialization snapshot: these constants are the
+		// exact oneBounce/giScale/hasTransparentShadowCasters/sharcQueryOn values
+		// for this frame, so the specialized shaders are bit-identical to the
+		// runtime-arg form. Flips are detected by specializationChanged() at the
+		// render-thread safe point and recompile through recompileCallables.
 		_bakedOneBounce = _giOneBounce ? 1u : 0u;
 		_bakedGiScale = _giHalfRes ? 2u : 1u;
 		_bakedTransparentShadowCasters = _transparentShadowCasters ? 1u : 0u;
+		_bakedGiTier3 = _giTier3BiasCorrectionEnabled ? 1u : 0u;
 		_bakedSharcQueryOn = desiredSharcQueryOn();
 
 	        //==========================================================================
@@ -84,16 +86,27 @@ namespace newtype::core {
 	            ImageUInt  gbuf_vis,
 	            ImageFloat gbuf_bary_motion,
 	            ImageUInt  seed_image,
+	            // Resolvers evaluate at the current frame time (same contract as shade).
+	            UInt       frame_count,
 	            AccelVar   accel,
 	            Var<util::CameraData> camera,
-	            Var<SceneGeometryResources> scene,
+	            BindlessVar engine_bindless,   // engine invariant slots
+	            BufferVar<LightSampler::TriangleLight> triangle_lights,
+            BufferVar<luisa::uint4> instance_buffer,
+            BufferVar<luisa::float4x4> instance_transform_buffer,
+            BufferVar<newtype::render::MaterialData> material_buffer,
+	            Var<SceneGeometryParams> scene_params,
+	            ImageFloat gbuf_ray_cone,
 	            BindlessVar vertex_bindless,
 	            BindlessVar tex_bindless,
-	            Var<LightSamplingResources> lights,
-	            Var<EnvLightResources> env,
+	            Var<LightSamplingParams> light_params,
+	            Var<EnvLightParams> env_params,
+#if GI_INITIAL_ENV_CANDIDATES
+	            ImageFloat envmap,
 	            Float      env_exposure_val,
-	            BufferVar<render::PresampledCandidate> presample_env_tiles,
+	            BufferVar<render::PresampledEnvCandidate> presample_env_tiles,
 	            UInt       presample_env_total_entries,
+#endif
 	            UInt       cbField,
 	            ImageFloat glass_throughput,
 	            UInt       giSuppressAwayFromLight,
@@ -103,35 +116,55 @@ namespace newtype::core {
 	                BindlessVar proc_bindless
 		    #endif
 #if NT_ENABLE_SHARC
-	                ,
-	                BufferVar<SharcParams> sharc_params,
-	                BufferVar<SharcKeyHost> sharc_entries,
-	                BufferVar<render::SharcPackedData> sharc_resolved,
-	                BufferVar<luisa::uint> sharc_query_stats
+                ,
+                BufferVar<SharcParams> sharc_params,
+                BufferVar<SharcKeyHost> sharc_entries,
+                BufferVar<render::SharcPackedData> sharc_resolved,
+                BufferVar<luisa::uint> sharc_query_stats
 	    #endif
-	            ) noexcept {
+            ) noexcept {
 	            set_name("GI_Initial");
-	            set_block_size(16u, 16u, 1u);
+#if GI_INITIAL_ENV_CANDIDATES
+                Float   env_integral         = env_params.env_integral;
+#endif
+	                Float   env_integral_excl    = env_params.env_integral_excl;
+	                UInt    sun_stream_on        = env_params.sun_stream_on;
+	                Float3  sun_dir_local        = env_params.sun_dir_local;
+	                Float   sun_cos_radius       = env_params.sun_cos_radius;
+	                Float   sun_inv_omega        = env_params.sun_inv_omega;
+#if GI_INITIAL_ENV_CANDIDATES
+	                UInt    env_width            = env_params.env_width;
+	                UInt    env_height           = env_params.env_height;
+	                Float3x3 env_rotation        = env_params.env_rotation;
+#endif
+	                auto triangle_vertices    = newtype::render::engine_buffer<newtype::render::LightSampler::TriangleVertexData>(engine_bindless, newtype::render::kSlot_TriangleVertices);
+	                auto alias_table          = newtype::render::engine_buffer<newtype::render::AliasEntry>(engine_bindless, newtype::render::kSlot_AliasTable);
+	                UInt emissive_count       = light_params.emissive_count;
+	                Float total_power_inv     = light_params.total_power_inv;
+	                Float emissive_count_inv  = light_params.emissive_count_inv;
+                // LC array semantics are slot-population-sensitive: the engine-slot
+                // array keeps every slot populated (no holes).
+	                Float tex_lod_bias                  = scene_params.tex_lod_bias;
+	            set_block_size(8u, 8u, 1u);  // P32b: swept winner
 	            auto p = params.read(0u);
 
-	            // Compile-time-specialized flags (former UInt args 17/18/21 +
-	            // sharcQueryOn; baked by compileImpl — see the snapshot block
-	            // there). C++ consts so the DSL embeds literals and DXC folds
-	            // the dead branch away; sharcQueryOn stays a DSL const because
+	            // Compile-time-specialized flags, baked by compileImpl — see the
+	            // snapshot block there. C++ consts so the DSL embeds literals and DXC
+	            // folds the dead branch away; sharcQueryOn stays a DSL const because
 	            // it is forwarded as a callable argument.
-	            const uint oneBounce = _bakedOneBounce;                    // 1=skip 2nd bounce
-	            const uint giScale = _bakedGiScale;                        // 1=full, 2=half-res
-	            const uint hasTransparentShadowCasters = _bakedTransparentShadowCasters; // 0=any-hit fast path
+	            const uint oneBounce = _bakedOneBounce;
+	            const uint giScale = _bakedGiScale;
+	            const uint hasTransparentShadowCasters = _bakedTransparentShadowCasters;
 #if NT_ENABLE_SHARC
-	            const UInt sharcQueryOn = _bakedSharcQueryOn;              // 1=query at x2
+	            const UInt sharcQueryOn = _bakedSharcQueryOn;
 #endif
 
 #if NT_ENABLE_SHARC
-	            // SHARC query bindings (plan §7 Phase 2). Grid params come
-	            // from the same staging buffer as Update/Resolve — mismatched
-	            // params would compute keys that never hit. Read-only view:
-	            // the query never touches accumulation or locks. Captured by
-	            // gi_bounce alongside the other scene resources.
+	            // SHARC query bindings. Grid params come from the same staging
+	            // buffer as Update/Resolve — mismatched params would compute keys
+	            // that never hit. Read-only view: the query never touches
+	            // accumulation or locks. Captured by gi_bounce alongside the other
+	            // scene resources.
 	            auto sharc_p = sharc_params.read(0u);
 	            SharcGridParams sharc_grid{camera->position, kSharcGridLogarithmBase,
 	                                       sharc_p.sceneScale, sharc_p.levelBias};
@@ -144,28 +177,17 @@ namespace newtype::core {
 	                std::move(sharc_entries), std::move(sharc_resolved), sharc_p.capacity};
 #endif
 
-	            // GI bounce callable: trace ray -> reconstruct hit -> NEE
-	            // Captures all scene/light resources from enclosing kernel scope.
-	            // query_launch_roughness / query_allowed drive the Phase-2 SHARC
-	            // query: the x2 hit (first GI segment only) may terminate on the
-	            // cache instead of running NEE. The caller reads result.cache_status
-	            // (tri-state: 0 none / 1 hit / 2 attempted-miss) to skip the x2->x3
-	            // trace on hit and to feed the SHARC panel's hit-rate counters.
-#if NT_ENABLE_SHARC
-            Callable gi_bounce = [&](Float3 origin, Float3 dir, Float3 wo, UInt seed,
-                                     Bool receiver_is_proc, UInt receiver_id,
-                                     Float query_launch_roughness, UInt query_allowed) noexcept {
-#else
-            Callable gi_bounce = [&](Float3 origin, Float3 dir, Float3 wo, UInt seed,
-                                     Bool receiver_is_proc, UInt receiver_id) noexcept {
-#endif
+	            // Resolve + SHARC query + NEE run at kernel-body scope (gi_shade_hit
+	            // below): SurfaceData cannot cross the Callable boundary, and one
+	            // resolve serves both the NEE and the caller's x2->x3 scatter. The
+	            // payload's rad_*/cache_status stay at their 0 inits for gi_shade_hit
+	            // to fill; seed returns unadvanced (gi_shade_hit's NEE arm advances
+	            // it).
+	            Callable gi_bounce = [&](Float3 origin, Float3 dir, UInt seed,
+	                                     Bool receiver_is_proc, UInt receiver_id
+	                                     ) noexcept {
 	                Var<GIBounceResult> result;
-	                result.px = 0.0f; result.py = 0.0f; result.pz = 0.0f;
-	                result.nx = 0.0f; result.ny = 0.0f; result.nz = 0.0f;
-	                result.tx = 1.0f; result.ty = 0.0f; result.tz = 0.0f;
-	                result.tw = 1.0f;
 	                result.rad_x = 0.0f; result.rad_y = 0.0f; result.rad_z = 0.0f;
-	                result.wi_x = dir.x; result.wi_y = dir.y; result.wi_z = dir.z;
 	                result.hit_inst = 0u; result.hit_inst_data_y = 0u; result.hit_prim = 0u;
 	                result.hit_bary_u = 0.0f; result.hit_bary_v = 0.0f;
 	                result.hit_t = 0.0f;
@@ -201,67 +223,98 @@ $if(!hit->miss() & !self_hit) {
 // Mesh-only build: single index space — receiver_id is the TLAS instance.
 $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 #endif
-	                    UInt hit_inst = hit.inst;
-	                    UInt hit_prim = hit.prim;        // mesh: triangle idx; proc: AABB idx (= resolver inst_id)
-	                    Float hit_t = hit.committed_ray_t;
+		                    UInt hit_inst = hit.inst;
+		                    UInt hit_prim = hit.prim;        // mesh: triangle idx; proc: AABB idx (= resolver inst_id)
+		                    Float hit_t = hit.committed_ray_t;
 
-	                    Float3 pos;
-	                    Float3 ns;
-	                    Float3 tangent;
-	                    Float  tangent_w;
-	                    Float2 hit_bary;                 // mesh: hit.bary; proc: hit.local_bary
-	                    UInt   hit_material_layers;      // mesh: hit_inst_data.y; proc: proc.material_layers
-	                    UInt4  hit_inst_data;            // mesh-only; shared between vertex interp + x2_surface resolve
+		                    // P14d: pos/ns leave the payload. pos is the committed ray
+		                    // point (reconstructed from origin/dir/hit_t by
+		                    // gi_shade_hit); ns is re-resolved from the same vertices
+		                    // by gi_shade_hit's surface resolve. The triangle + three
+		                    // vertex reads and the world transform go with them —
+		                    // hit identity (inst/layers/prim/bary/t) is all the
+		                    // resolver needs.
+		                    Float2 hit_bary;
+		                    UInt   hit_material_layers;
 #if NT_ENABLE_PROCEDURAL
-	                    UInt hit_local_tri = def(0u);    // proc only; 0 for mesh
-	                    Bool hit_is_proc   = hit.is_procedural;
+		                    UInt hit_local_tri = def(0u);
+		                    Bool hit_is_proc   = hit.is_procedural;
 
-	                    // Procedural convention (matches glass PSR - PipelineInit.cpp:1861-1867):
-	                    // hit_inst is the TLAS slot shared across every proc AABB (out of range for
-	                    // instance_buffer); hit_prim is the AABB index = inst_id for the proc resolver.
-	                    $if(hit_is_proc) {
-	                        hit_bary         = hit.local_bary;
-	                        hit_local_tri    = hit.local_tri;
-	                        Var<scene::ProcInstanceData> proc =
-	                            proc_bindless.buffer<scene::ProcInstanceData>(render::kSlot_ProcInstances).read(hit_prim);
-	                        hit_material_layers = proc.material_layers;
-	                        pos = ray->origin() + ray->direction() * hit_t;
-	                        UInt packed_proc_prim = (1u << 29u) | hit_local_tri;
-	                        // Dispatcher handles type 1/2/3/0 + kProcDoubleSided face-normal override
-	                        // (Shading.h:1273-1299). Replaces the inline type-switch that missed the
-	                        // double-sided branch and indexed proc buffers at the wrong slot.
-	                        ns = reconstruct_procedural_normal(
-	                            proc_bindless, hit_prim, packed_proc_prim, pos, hit_bary);
-	                        tangent = compute::make_float3(1.0f, 0.0f, 0.0f);
-	                        tangent_w = 1.0f;
-	                    } $else {
+		                    // Procedural convention (matches glass PSR - PipelineInit.cpp:1861-1867):
+		                    // hit_inst is the TLAS slot shared across every proc AABB (out of range for
+		                    // instance_buffer); hit_prim is the AABB index = inst_id for the proc resolver.
+		                    $if(hit_is_proc) {
+		                        hit_bary         = hit.local_bary;
+		                        hit_local_tri    = hit.local_tri;
+		                        Var<scene::ProcInstanceData> proc =
+		                            proc_bindless.buffer<scene::ProcInstanceData>(render::kSlot_ProcInstances).read(hit_prim);
+		                        hit_material_layers = proc.material_layers;
+		                    } $else {
 #endif
-	                        hit_inst_data      = scene.instance_buffer.read(hit_inst);
-	                        hit_bary           = hit.bary;
-	                        hit_material_layers = hit_inst_data.y;
-	                        auto tri = vertex_bindless.buffer<Triangle>(hit_inst_data.w).read(hit_prim);
-	                        auto v0 = vertex_bindless.buffer<Vertex>(hit_inst_data.z).read(tri.i0);
-	                        auto v1 = vertex_bindless.buffer<Vertex>(hit_inst_data.z).read(tri.i1);
-	                        auto v2 = vertex_bindless.buffer<Vertex>(hit_inst_data.z).read(tri.i2);
-	                        Float b2 = 1.0f - hit_bary.x - hit_bary.y;
-	                        pos = v0->position() * b2 + v1->position() * hit_bary.x + v2->position() * hit_bary.y;
-	                        ns = normalize(v0->normal() * b2 + v1->normal() * hit_bary.x + v2->normal() * hit_bary.y);
-	                        Float4 t_raw = v0->tangent() * b2 + v1->tangent() * hit_bary.x + v2->tangent() * hit_bary.y;
-	                        tangent = normalize(t_raw.xyz());
-	                        tangent_w = t_raw.w;
+		                        UInt4 hit_inst_data = instance_buffer.read(hit_inst);
+		                        hit_bary           = hit.bary;
+		                        hit_material_layers = hit_inst_data.y;
 #if NT_ENABLE_PROCEDURAL
-	                    };
+		                    };
 #endif
 
-	                    Var<MaterialData> mat = scene.material_buffer.read(Expr{ hit_material_layers & 0xFFu });
-	                    //Bool is_unlit = mat.type == 12u;
+		                // Resolve + SHARC query + NEE run at kernel-body scope (gi_shade_hit
+		                // below): the payload's rad_*/cache_status stay at their 0 inits for
+		                // the caller's gi_shade_hit call to fill; seed is returned unadvanced
+		                // and advanced by gi_shade_hit's NEE arm.
+		                    result.hit_inst = hit_inst;
+		                    result.hit_inst_data_y = hit_material_layers;
+		                    result.hit_prim = hit_prim;
+		                    result.hit_bary_u = hit_bary.x;
+		                    result.hit_bary_v = hit_bary.y;
+		                    result.hit_t = hit_t;
+		                    result.seed = seed;
+#if NT_ENABLE_PROCEDURAL
+	                    // Bit-pack: bit 0 = valid, bit 1 = is_procedural, bits 2-31 = local_tri.
+	                    result.valid = 1u | (ite(hit_is_proc, 1u, 0u) << 1u) | (hit_local_tri << 2u);
+#else
+	                    result.valid = 1u;
+#endif
+	                };
 
-	                    // Resolve x2 surface (textures + polymorphic dispatch) — NEE consumers
-	                    // below route through x2_* locals so dynamic albedo textures and custom
-	                    // callables appear in GI bounces. NOTE: mesh-only path; procedural x2
-	                    // hits are unhandled (NT_ENABLE_PROCEDURAL=0 currently). See
-	                    // docs/gi-bounce-shading.md "Out of scope".
-	                    SurfaceData x2_surface;
+	                return result;
+	            };
+	            // Resolve + SHARC query + NEE for one gi_bounce hit, hoisted to
+	            // kernel-body scope: SurfaceData cannot cross the Callable boundary,
+	            // and one resolve here serves both the NEE and the caller's x2->x3
+	            // scatter. Values, RNG order and latch semantics are bit-identical to
+	            // a per-call resolve; the bounce payload's rad_*/cache_status/seed
+	            // are written back at the tail exactly where the Callable filled
+	            // them.
+	            auto gi_shade_hit = [&](
+	                    Var<GIBounceResult> &bounce,
+	                    SurfaceData &x2_surface,
+	                    Var<MaterialData> &mat,
+	                    UInt seed,
+	                    Float3 wo,
+	                    Float3 ray_origin,
+	                    Float3 ray_dir,
+	                    Float query_launch_roughness,
+	                    UInt query_allowed
+	            #if NT_ENABLE_RAYCONES
+	                    , Float in_cone_width, Float cone_angle
+	            #endif
+	            ) noexcept {
+	                // P14d: the payload carries hit identity only — pos is the
+	                // committed ray point (origin + dir * t), not a vertex
+	                // interpolation, and the normal comes from the resolve below.
+	                UInt   hit_prim     = bounce.hit_prim;
+	                Float2 hit_bary     = make_float2(bounce.hit_bary_u, bounce.hit_bary_v);
+	                Float  hit_t        = bounce.hit_t;
+	                Float3 pos          = ray_origin + ray_dir * hit_t;
+	                UInt   hit_inst     = bounce.hit_inst;
+	                Bool   hit_is_proc  = bounce->is_procedural();
+	                UInt   hit_local_tri = bounce->local_tri();
+	                    // Resolve x2 surface (textures + polymorphic dispatch) — NEE
+	                    // consumers below route through x2_* locals so dynamic albedo
+	                    // textures and custom callables appear in GI bounces. NOTE: mesh-only
+	                    // path; procedural x2 hits are unhandled (NT_ENABLE_PROCEDURAL=0
+	                    // currently).
 #if NT_ENABLE_PROCEDURAL
 	                    $if(hit_is_proc) {
 	                        UInt packed_prim = (1u << 29u) | hit_local_tri;
@@ -269,17 +322,26 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                            resolver, proc_bindless, tex_bindless,
 	                            hit_prim, packed_prim,
 	                            pos, wo,
-	                            scene.material_buffer,
+	                            material_buffer,
 	                            hit_bary,
-	                            0.0f, make_float2(0.0f), 0u, 0u);
+	                            cast<Float>(frame_count), make_float2(0.0f), 0u, 0u
+#if NT_ENABLE_RAYCONES
+	                            , cone_apply_lod_bias(cone_propagate(in_cone_width, cone_angle, hit_t), tex_lod_bias)
+#endif
+	                            );
 	                    } $else {
 #endif
+	                        UInt4 hit_inst_data = instance_buffer.read(hit_inst);
 	                        x2_surface = resolve_surface_from_instance(
 	                            resolver, vertex_bindless, tex_bindless,
 	                            hit_inst_data, hit_prim, hit_bary,
-	                            scene.material_buffer, wo,
-	                            scene.instance_transform_buffer.read(hit_inst),
-	                            0.0f, make_float2(0.0f), 0u, 0u, hit_inst);
+	                            material_buffer, wo,
+	                            instance_transform_buffer.read(hit_inst),
+	                            cast<Float>(frame_count), make_float2(0.0f), 0u, 0u, hit_inst
+#if NT_ENABLE_RAYCONES
+	                            , cone_apply_lod_bias(cone_propagate(in_cone_width, cone_angle, hit_t), tex_lod_bias)
+#endif
+	                            );
 #if NT_ENABLE_PROCEDURAL
 	                    };
 #endif
@@ -288,34 +350,32 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                    Float  x2_metallic  = x2_surface.metallic;
 	                    Float  x2_ior       = x2_surface.ior;
 	                    UInt   x2_mat_type  = x2_surface.bsdf_type;
-	                    // Complex-IOR fields for FrComplex dispatch in NEE/p_hat.
 	                    Float3 x2_conductor_eta = x2_surface.attenuation;
 	                    Float3 x2_conductor_k   = x2_surface.conductor_k;
 
-	                    // Emissive-x2 exclusion (DI/GI double-count guard — see
-	                    // docs/gi_temporal_dynamic_receiver_plan.md addendum):
-	                    // this pipeline sums DI and GI with no RTXDI FinalShading
-	                    // MIS between them, so a GI reservoir sampling the emitter
-	                    // counts the direct path twice. With the SHARC query the
-	                    // cached emission (~emission magnitude) also dominates
-	                    // p_hat and hijacks reservoir accumulation (the xform
-	                    // highlight flip). DI owns emitter visibility — an
-	                    // emissive x2 is never selected; the receiver falls
+	                    // Emissive-x2 exclusion (DI/GI double-count guard): this pipeline
+	                    // sums DI and GI with no RTXDI FinalShading MIS between them, so a GI
+	                    // reservoir sampling the emitter counts the direct path twice. With
+	                    // the SHARC query the cached emission (~emission magnitude) also
+	                    // dominates p_hat and hijacks reservoir accumulation. DI owns emitter
+	                    // visibility — an emissive x2 is never selected; the receiver falls
 	                    // through to bounce samples / history fill.
 	                    Bool   x2_emissive   = x2_mat_type == 5u;
 
-	                    // NEE: multi-candidate RIS at x2 (ReSTIR-GI Gap #3 fix).
-	                    // Stream kGiInitialCandidateCount triangle candidates + kGiInitialEnvCandidateCount env
-	                    // candidates. Each evaluates an unshadowed MC estimate; RIS picks a winner. Only the
-	                    // winner traces one shadow ray (same RT budget as the prior single-light NEE).
-	                    // The returned radiance is the RIS-unbiased estimator of L_direct(x2):
+	                    // NEE: multi-candidate RIS at x2.
+	                    // Stream kGiInitialCandidateCount triangle candidates +
+	                    // kGiInitialEnvCandidateCount env candidates. Each evaluates an
+	                    // unshadowed MC estimate; RIS picks a winner. Only the winner traces
+	                    // one shadow ray (same RT budget as the prior single-light NEE). The
+	                    // returned radiance is the RIS-unbiased estimator of L_direct(x2):
 	                    //   radiance = (w_sum / M) * (MC_sel / p_hat_sel) * visibility
-	                    // which lowers variance ~1/M on low-roughness metal GI without adding bias.
+	                    // which lowers variance ~1/M on low-roughness metal GI without
+	                    // adding bias.
 	                    Float3 radiance = def(make_float3(0.0f));
 #if NT_ENABLE_SHARC
-	                    // Phase-2 query latches: visible at the result fill below.
-	                    // sharc_queried distinguishes "attempted and missed" (2)
-	                    // from "never attempted" (0) for the hit-rate counters.
+	                    // Query latches: visible at the result fill below.
+	                    // sharc_queried distinguishes "attempted and missed" (2) from
+	                    // "never attempted" (0) for the hit-rate counters.
 	                    Bool sharc_hit = def(false);
 	                    Bool sharc_queried = def(false);
 #endif
@@ -323,26 +383,21 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                        radiance = x2_albedo;
 	                    } $else {
 #if NT_ENABLE_SHARC
-	                        // ======== SHARC query (plan §7 Phase 2) ========
-	                        // An eligible x2 terminates on the cache instead of
-	                        // running NEE (+ the caller skips the x2->x3 trace —
-	                        // the cached value already carries the converged
-	                        // multi-bounce tail). Gates: segment length and x1
-	                        // lobe footprint vs the x2 voxel (sharc_query_eligible),
-	                        // x2 not delta (glass x2 zeroes NEE today and the cache
-	                        // stores no delta transport), x2 not emissive (the
-	                        // cached emission would re-enter GI as a double-counted
-	                        // direct path and dominate p_hat), x2 not unlit (exact
-	                        // emission beats the cached estimate — handled by the
-	                        // outer unlit branch), x2 lobe diffuse-enough
-	                        // (roughness at/above the update-path floor and not
-	                        // a conductor — without SH encoding a record is a
-	                        // direction-averaged value, so a glossy/metal x2
-	                        // would receive highlight-bleeding radiance: the
-	                        // xform gold-record channel, moon top-half),
-	                        // not procedural (the update path
-	                        // inserts no proc entries). Query miss => existing
-	                        // NEE path runs untouched.
+	                        // ======== SHARC query ========
+	                        // An eligible x2 terminates on the cache instead of running NEE (+
+	                        // the caller skips the x2->x3 trace — the cached value already
+	                        // carries the converged multi-bounce tail). Gates: segment length
+	                        // and x1 lobe footprint vs the x2 voxel (sharc_query_eligible), x2
+	                        // not delta (glass x2 zeroes NEE today and the cache stores no delta
+	                        // transport), x2 not emissive (the cached emission would re-enter GI
+	                        // as a double-counted direct path and dominate p_hat), x2 not unlit
+	                        // (exact emission beats the cached estimate — handled by the outer
+	                        // unlit branch), x2 lobe diffuse-enough (roughness at/above the
+	                        // update-path floor and not a conductor — without SH encoding a
+	                        // record is a direction-averaged value, so a glossy/metal x2 would
+	                        // receive highlight-bleeding radiance), not procedural (the update
+	                        // path inserts no proc entries). Query miss => existing NEE path
+	                        // runs untouched.
 	                        $if(query_allowed != 0u) {
                             Bool sharc_proc_ok = def(true);
 #if NT_ENABLE_PROCEDURAL
@@ -350,11 +405,24 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 #endif
                             UInt x2_level = sharc_get_level<SharcEngineLayout>(
                                 x2_surface.position, sharc_grid);
+#if NT_ENABLE_RAYCONES
+                            // RTXPT parity (PathTracerSHaRC.hlsli:280-281):
+                            // gate on the LIVE cone footprint at x2 instead of
+                            // the roughness heuristic — the propagated width is
+                            // the actual low-pass the query will image through.
+                            Bool sharc_eligible = sharc_query_cone_eligible(
+                                hit_t, cone_propagate(in_cone_width, cone_angle, hit_t),
+                                x2_level, sharc_grid)
+                                & (x2_mat_type != 3u) & (!x2_emissive) & sharc_proc_ok
+                                & (x2_roughness >= sharc_query_x2_roughness_min)
+                                & (x2_metallic < 0.5f);
+#else
                             Bool sharc_eligible = sharc_query_eligible(
                                 hit_t, query_launch_roughness, x2_level, sharc_grid)
                                 & (x2_mat_type != 3u) & (!x2_emissive) & sharc_proc_ok
                                 & (x2_roughness >= sharc_query_x2_roughness_min)
                                 & (x2_metallic < 0.5f);
+#endif
                             $if(sharc_eligible) {
                                 Float3 sharc_cached = def(make_float3(0.0f));
                                 sharc_queried = def(true);
@@ -366,35 +434,25 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
                         };
                         $if(!sharc_hit) {
 #endif
-	                        // RIS state (inner to this bounce; not propagated to the GI reservoir)
 	                        Float ris_w_sum   = def(0.0f);
 	                        UInt  ris_M       = def(0u);
 	                        Float3 sel_MC     = def(make_float3(0.0f));
 	                        Float  sel_p_hat  = def(0.0f);
                         Float3 sel_dir    = def(make_float3(0.0f, 1.0f, 0.0f));
-                        Float  sel_dist   = def(0.0f);  // 0 = env (infinite), >0 = triangle
+                        Float  sel_dist   = def(0.0f);
 
-                        // Hoisted NEE BSDF (bit-identical to the legacy scalar
-                        // overloads): the field list mirrors their internal
-                        // construction verbatim — bsdf_type pinned to 0, layered
-                        // params zeroed, dummy tangent frame. The glass gate stays
-                        // external (x2_mat_type at the call sites) because the
-                        // const& overloads gate on the pinned bsdf_type instead.
-                        // Built once per bounce instead of once per candidate.
-                        MaterialBSDF x2_nee_bsdf = make_material_bsdf(
-                            x2_albedo, x2_roughness, x2_metallic, x2_ior,
-                            0.f, 0.f,
-                            0.f, 0.5f,
-                            0.f, 1.3f, 0.f,
-                            0.f, 0.f,
-                            luisa::compute::make_float3(1.f, 0.f, 0.f), 1.f,
-                            x2_conductor_eta, x2_conductor_k,
-                            ns);
-	                    
-	                        // ======== Triangle candidates (alias-table power-weighted) ========
-	                        // Streams closed for emissive x2: radiance stays 0 => p_hat 0
+                        // x2-NEE evaluates the RESOLVED surface's BSDF — composed coat/fuzz,
+                        // every Disney-style parameter, the real tangent frame, MS-GGX
+                        // invariants, bsdf_type propagated. Contract: every entry-point
+                        // normal below (cos_x2, evaluate ns args, shadow-ray origin) binds
+                        // x2_surface.ns — the resolver flipped it against THIS wo, so entry
+                        // normal == construction normal (BSDF.h).
+                        Float3 x2_nee_ns = x2_surface.ns;
+
+
+	                        // Emissive-x2 exclusion: closed stream — radiance stays 0 => p_hat 0
 	                        // => the sample is never selected at x1 (no shadow ray either).
-	                        $if(lights.emissive_count > 0u & !x2_emissive) {
+	                        $if(emissive_count > 0u & !x2_emissive) {
 	                            $for(c, kGiInitialCandidateCount) {
 	                                UInt cseed = util::xxhash32(make_uint2(seed, c * 2654435761u + 1u));
 	                                Float u_select = util::uniform_uint_to_float(cseed);
@@ -402,14 +460,14 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                Float u_tri_x = util::uniform_uint_to_float(cseed);
 	                                cseed = util::lcg_ui(cseed);
 	                                Float u_tri_y = util::uniform_uint_to_float(cseed);
-	                                Float u_scaled = u_select * cast<float>(lights.emissive_count);
+	                                Float u_scaled = u_select * cast<float>(emissive_count);
 	                                UInt idx = cast<uint>(u_scaled);
-	                                idx = min(idx, lights.emissive_count - 1u);
-	                                Var<AliasEntry> entry = lights.alias_table.read(idx);
+	                                idx = min(idx, emissive_count - 1u);
+	                                Var<AliasEntry> entry = alias_table.read(idx);
 	                                UInt light_idx = ite(u_scaled - cast<float>(idx) < entry.pdf,
 	                                    entry.triangle_index, entry.alias_index);
-	                                light_idx = min(light_idx, lights.emissive_count - 1u);
-	                                auto verts = lights.triangle_vertices.read(light_idx);
+	                                light_idx = min(light_idx, emissive_count - 1u);
+	                                auto verts = triangle_vertices.read(light_idx);
 	                                Float su = sqrt(u_tri_x);
 	                                Float2 bary_light = make_float2(1.0f - su, u_tri_y * su);
 	                                Float3 light_point = bary_light.x * verts.v0
@@ -418,28 +476,37 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                Float3 to_light = light_point - pos;
 	                                Float light_dist = luisa::compute::length(to_light);
 	                                Float3 light_dir = to_light * (1.0f / light_dist);
-	                                Float cos_x2 = luisa::compute::max(0.0f, luisa::compute::dot(ns, light_dir));
-	                                // Reject back-facing and too-close lights before RIS (preserves the
-	                                // original 0.05f min-distance guard against firefly-grade radiance)
+	                                Float cos_x2 = luisa::compute::max(0.0f, luisa::compute::dot(x2_nee_ns, light_dir));
+	                                // Reject back-facing and too-close lights before RIS (0.05f
+	                                // min-distance guard against firefly-grade radiance)
 	                                $if(cos_x2 > 0.0f & Expr{ light_dist > 0.05f }) {
-                                    auto tri_light = lights.triangle_lights.read(light_idx);
+                                    auto tri_light = triangle_lights.read(light_idx);
                                     Float source_pdf;
 	                                    if constexpr (kUniformLightSampling) {
-	                                        source_pdf = lights.emissive_count_inv / tri_light.area;
+	                                        source_pdf = emissive_count_inv / tri_light.area;
 	                                    } else {
 	                                        source_pdf = tri_light.pdf / tri_light.area;
 	                                    }
 	                                    source_pdf = luisa::compute::max(source_pdf, 1e-10f);
-	                                    // Pre-derive geometry terms the lean helper skips.
+	                                    // Hidden lights carry pdf == 0: the 1e-10 floor alone
+	                                    // made MC = direct/1e-10 capture the RIS round.
+	                                    $if(source_pdf > 0.0f & tri_light.pdf > 0.0f & tri_light.area > 0.0f) {
 	                                    Float3 light_normal = tri_light->normal();
 	                                    Float cos_light = max(0.0f, dot(light_normal, -light_dir));
 	                                    Float dist_sq = light_dist * light_dist;
                                     Float3 direct = def(make_float3(0.0f));
                                     $if(x2_mat_type != 3u) {
+                                        // Construction at the point of use: the BSDF's only consumers are
+                                        // the evaluate calls behind this exact gate, so gate-closed hits
+                                        // (glass/emissive/back-facing/too-close x2) never pay the composed
+                                        // construction. Side-effect-free materialization;
+                                        // kGiInitialCandidateCount==1 keeps this at most one construction
+                                        // per x2 hit.
+                                        MaterialBSDF x2_nee_bsdf = x2_surface.make_bsdf();
                                         direct = evaluate_direct_illuminance_with_geometry(
                                             x2_nee_bsdf,
                                             tri_light->emission(), light_dir, dist_sq, cos_x2, cos_light,
-                                            ns, wo);
+                                            x2_nee_ns, wo);
                                     };
 	                                    Float3 MC = direct / source_pdf;
 	                                    Float p_hat_c = luminance(MC);
@@ -455,27 +522,29 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                            sel_dist = light_dist;
 	                                        };
 	                                    };
+	                                    };  // pdf > 0 gate
 	                                };
 	                            };
 	                        };
 	                    
+#if GI_INITIAL_ENV_CANDIDATES
 	                        // ======== Env candidates (from PassDI presampled env tiles) ========
-	                        $if(Expr{ env.env_integral > 0.0f } & Expr{ presample_env_total_entries > 0u }
+	                        $if(Expr{ env_integral > 0.0f } & Expr{ presample_env_total_entries > 0u }
 	                            & !x2_emissive) {
 	                            $for(ec, kGiInitialEnvCandidateCount) {
 	                                UInt eseed = util::xxhash32(make_uint3(seed, ec + 0xabcdefu, 0x1234u));
 	                                UInt entry_idx = eseed % presample_env_total_entries;
-	                                auto pc = presample_env_tiles.read(entry_idx);
-	                                Float3 env_dir = uv_to_direction(pc.bary_u, pc.bary_v,
-	                                    env.env_width, env.env_height, env.env_rotation);
-	                                Float3 env_rad = eval_envmap_from_uv(pc.bary_u, pc.bary_v,
-	                                    env.envmap, env.env_width, env.env_height, env_exposure_val);
-	                                Float cos_x2 = luisa::compute::max(0.0f, luisa::compute::dot(ns, env_dir));
+                                auto pc = presample_env_tiles.read(entry_idx);
+                                // P20b: direction and raw texel ride the pool entry.
+                                Float3 env_dir = pc.dir;
+                                Float3 env_rad = pc.radiance * env_exposure_val;
+	                                Float cos_x2 = luisa::compute::max(0.0f, luisa::compute::dot(x2_nee_ns, env_dir));
 	                                $if(cos_x2 > 0.0f) {
                                     Float3 contrib = def(make_float3(0.0f));
                                     $if(x2_mat_type != 3u) {
+                                        MaterialBSDF x2_nee_bsdf = x2_surface.make_bsdf();
                                         contrib = evaluate_env_contribution(
-                                            x2_nee_bsdf, env_rad, env_dir, ns, wo);
+                                            x2_nee_bsdf, env_rad, env_dir, x2_nee_ns, wo);
                                     };
 	                                    // MC estimate: contrib / env_pdf_solid_angle = contrib * inv_source_pdf
 	                                    Float3 MC = contrib * pc.inv_source_pdf;
@@ -489,20 +558,20 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                            sel_MC = MC;
 	                                            sel_p_hat = p_hat_c;
 	                                            sel_dir = env_dir;
-	                                            sel_dist = 0.0f;  // marker: env (infinite distance)
+	                                            sel_dist = 0.0f;
 	                                        };
 	                                    };
 	                                };
 	                            };
 	                        };
-	                    
+
+#endif //GI_INITIAL_ENV_CANDIDATES	                    
 	                        // ======== Resolve RIS winner: trace one shadow ray ========
                                 $if(ris_M > 0u & Expr{ sel_p_hat > 1e-8f }) {
                                     Float s_offset = max(0.001f * hit_t, 1e-4f);
-                                    // sel_dist == 0 marks an env winner; tmax = infinity (1e10f) for env shadow
                                     Float shadow_tmax = ite(sel_dist > 0.0f, sel_dist - s_offset, 1e10f);
                                     auto shadow_ray = make_ray(
-                                        pos + ns * s_offset + sel_dir * (0.25f * s_offset),
+                                        pos + x2_nee_ns * s_offset + sel_dir * (0.25f * s_offset),
                                         sel_dir, s_offset, shadow_tmax);
 	                            Bool visible = def(true);
 	                            if (hasTransparentShadowCasters == 0u) {
@@ -530,13 +599,13 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                        Var<scene::ProcInstanceData> s_proc = proc_bindless
 	                                            .buffer<scene::ProcInstanceData>(render::kSlot_ProcInstances)
 	                                            .read(shadow_hit.prim);
-	                                        Var<MaterialData> s_mat = scene.material_buffer.read(
+	                                        Var<MaterialData> s_mat = material_buffer.read(
 	                                            Expr{ s_proc.material_layers & 0xFFu });
 	                                        visible = (s_mat.type == 5u);
 	                                    } $else {
 #endif
-	                                        UInt4 s_inst_data = scene.instance_buffer.read(shadow_hit.inst);
-	                                        Var<MaterialData> s_mat = scene.material_buffer.read(Expr{ s_inst_data.y & 0xFFu });
+	                                        UInt4 s_inst_data = instance_buffer.read(shadow_hit.inst);
+	                                        Var<MaterialData> s_mat = material_buffer.read(Expr{ s_inst_data.y & 0xFFu });
 	                                        visible = (s_mat.type == 5u) |
 	                                            is_alpha_cutout(s_mat, vertex_bindless, tex_bindless, s_inst_data, shadow_hit.prim, shadow_hit.bary);
 #if NT_ENABLE_PROCEDURAL
@@ -551,38 +620,18 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                        };
 	                    
 #if NT_ENABLE_SHARC
-	                        }; // !sharc_hit — NEE ran only on query miss/off
+	                        };
 #endif
 
-	                        // Advance seed so the next call (second bounce) gets decorrelated randomness.
-	                        // Per-call LCG step; per-candidate decorrelation is handled via xxhash32 above.
 	                        seed = util::lcg_ui(seed);
 	                    };
-	                    result.px = pos.x; result.py = pos.y; result.pz = pos.z;
-	                    result.nx = ns.x; result.ny = ns.y; result.nz = ns.z;
-	                    result.tx = tangent.x; result.ty = tangent.y; result.tz = tangent.z;
-	                    result.tw = tangent_w;
-	                    result.rad_x = radiance.x; result.rad_y = radiance.y; result.rad_z = radiance.z;
-#if NT_ENABLE_SHARC
-	                    result.cache_status = ite(sharc_queried, ite(sharc_hit, 1u, 2u), 0u);
-#endif
-	                    result.hit_inst = hit_inst;
-	                    result.hit_inst_data_y = hit_material_layers;
-	                    result.hit_prim = hit_prim;
-	                    result.hit_bary_u = hit_bary.x;
-	                    result.hit_bary_v = hit_bary.y;
-	                    result.hit_t = hit_t;
-	                    result.seed = seed;
-#if NT_ENABLE_PROCEDURAL
-	                    // Bit-pack: bit 0 = valid, bit 1 = is_procedural, bits 2-31 = local_tri.
-	                    result.valid = 1u | (ite(hit_is_proc, 1u, 0u) << 1u) | (hit_local_tri << 2u);
-#else
-	                    result.valid = 1u;
-#endif
-	                };
-
-	                return result;
+	                bounce.rad_x = radiance.x; bounce.rad_y = radiance.y; bounce.rad_z = radiance.z;
+	            #if NT_ENABLE_SHARC
+	                bounce.cache_status = ite(sharc_queried, ite(sharc_hit, 1u, 2u), 0u);
+	            #endif
+	                bounce.seed = seed;
 	            };
+
 
 	            UInt2 rsv       = dispatch_id().xy();
 	            UInt2 rsv_res   = dispatch_size().xy();
@@ -599,7 +648,7 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                } else {
 	                    coord = make_uint2(rsv.x << 1u, rsv.y);
 	                    coord.x = coord.x + ((coord.y + cbField) & 1u);
-	                    resolution = make_uint2(rsv_res.x * 2u, rsv_res.y);
+	                    resolution = make_uint2(min(rsv_res.x * 2u, gbuf_vis.size().x), rsv_res.y);
 	                    pixel_index = rsv.y * rsv_res.x + rsv.x;
 	                }
 	                $if(rsv.x >= rsv_res.x | rsv.y >= rsv_res.y) { $return(); };
@@ -610,37 +659,40 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                $if(coord.x >= resolution.x | coord.y >= resolution.y) { $return(); };
 	            }
 
-	            // Map half-res coord to full-res G-buffer coord (identity when giScale==1)
 	            UInt fullres_w = resolution.x * giScale;
 	            UInt fullres_h = resolution.y * giScale;
 	            UInt2 gbuf_coord = min(make_uint2(coord.x * giScale + giScale / 2u, coord.y * giScale + giScale / 2u),
 	                                   make_uint2(fullres_w - 1u, fullres_h - 1u));
 
-	            // Init GI reservoir to invalid
 	            Var<GIReservoir> gi_r;
 	            gi_r.px = 0.0f; gi_r.py = 0.0f; gi_r.pz = 0.0f;
 	            gi_r.packed_normal   = 0u;
 	            gi_r.packed_radiance = 0u;
-				//gi_r.rx = 0.f; gi_r.ry = 0.f; gi_r.rz = 0.f;
 				gi_r.weight_sum = 0.0f;
 	            gi_r.target_pdf = 0.0f;
 	            gi_r.packed_meta = 0u;
+#if NT_ENABLE_SHARC
+	            // P23e: per-thread SHARC hit-rate accumulators — the two global
+	            // atomics per bounce collapse into one warp-level flush at the
+	            // kernel tail (integer sums, identical totals).
+	            UInt sharc_hits   = def(0u);
+	            UInt sharc_misses = def(0u);
+#endif
 
 	            UInt4  vis = gbuf_vis.read(gbuf_coord);
 	            UInt   inst_id = vis.x;
 	            Bool   is_point = ((vis.y >> 30u) & 1u) > 0u;
 	            Bool   is_procedural_gi = ((vis.y >> 29u) & 1u) > 0u;
 
-	            // Glass pixels get GI initial (1 fresh sample/frame) but skip temporal
-	            // and spatial reuse to prevent weight accumulation blowout.
-	            // Point pixels skip GI entirely. Procedural pixels now participate.
+	            // Glass pixels get GI initial (1 fresh sample/frame) but skip
+	            // temporal and spatial reuse to prevent weight accumulation blowout.
+	            // Point pixels skip GI entirely.
 	            $if(inst_id != ~0u & !is_point) {
 	                UInt   prim_id = vis.y & 0x3FFFFFFFu;
 	                Bool   is_glass = (vis.y >> 31u) > 0u;
 	                Float  depth = gbuf_depth.read(gbuf_coord).x;
 	                Float2 bary = gbuf_bary_motion.read(gbuf_coord).xy();
 
-	                // Reconstruct x1 (primary surface hit)
 	                auto   ray = camera->generate_ray(Expr{
 	                    (make_float2(gbuf_coord) + 0.5f) / make_float2(Expr{make_uint2(fullres_w, fullres_h)}) * 2.0f - 1.0f
 	                });
@@ -648,11 +700,9 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                // (from PSR's stored inst/prim/bary) instead of the virtual depth
 	                // projection onto the camera ray -- avoids BRDF rays originating
 	                // from a displaced position that can hit the glass sphere.
-	                // Receiver material layers. Procedural receivers index the
-	                // proc instance buffer instead (inst_id is an AABB index
-	                // there — out of range for the mesh instance buffer, so the
-	                // unconditional read returned garbage that gated `material`
-	                // below on an unrelated mesh's data).
+	                // Receiver material layers. Procedural receivers index the proc
+	                // instance buffer instead (inst_id is an AABB index there — out
+	                // of range for the mesh instance buffer).
 	                UInt4 inst_data = def(make_uint4(0u));
 	                UInt receiver_material_layers = def(0u);
 #if NT_ENABLE_PROCEDURAL
@@ -662,16 +712,17 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                        .read(inst_id).material_layers;
 	                } $else {
 #endif
-	                    inst_data = scene.instance_buffer.read(inst_id);
+	                    inst_data = instance_buffer.read(inst_id);
 	                    receiver_material_layers = inst_data.y;
 #if NT_ENABLE_PROCEDURAL
 	                };
 #endif
 	                Float3 wo = -normalize(ray->direction());
 
-	                // Resolve surface: procedural builds from material directly,
-	                // mesh uses bindless vertex interpolation + texture sampling.
 	                Float2 screen_uv = (make_float2(gbuf_coord) + 0.5f) / make_float2(resolution);
+#if NT_ENABLE_RAYCONES
+	                Float2 x1_cone = gbuf_ray_cone.read(gbuf_coord).xy();
+#endif
 	                SurfaceData surface;
 #if NT_ENABLE_PROCEDURAL
 	                $if(is_procedural_gi) {
@@ -688,17 +739,25 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                        resolver, proc_bindless, tex_bindless,
 	                        inst_id, prim_id,
 	                        ray->origin() + ray->direction() * depth, wo,
-	                        scene.material_buffer,
+	                        material_buffer,
 	                        bary,
-	                        0.0f, screen_uv, resolution.x, resolution.y);
+	                        cast<Float>(frame_count), screen_uv, resolution.x, resolution.y
+	                        #if NT_ENABLE_RAYCONES
+	                        , cone_apply_lod_bias(x1_cone.x, tex_lod_bias)
+	                        #endif
+	                        );
 	                } $else {
 #endif
 	                surface = resolve_surface_from_instance(
 	                    resolver, vertex_bindless, tex_bindless,
 	                    inst_data, prim_id, bary,
-	                    scene.material_buffer, wo,
-	                    scene.instance_transform_buffer.read(inst_id),
-	                    0.0f, screen_uv, resolution.x, resolution.y, inst_id);
+	                    material_buffer, wo,
+	                    instance_transform_buffer.read(inst_id),
+	                    cast<Float>(frame_count), screen_uv, resolution.x, resolution.y, inst_id
+	                    #if NT_ENABLE_RAYCONES
+	                    , cone_apply_lod_bias(x1_cone.x, tex_lod_bias)
+	                    #endif
+	                    );
 #if NT_ENABLE_PROCEDURAL
                 };
 #endif
@@ -719,12 +778,9 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
                     surface.position,
                     ray->origin() + ray->direction() * depth);
 
-	                // DEBUG leak test: optionally skip GI on surfaces facing away from first light.
-	                // Used to test if cabinet-back-face-like surfaces (dark, no direct light) are
-	                // the source of the bright-scene speck via some leak path.
 	                Bool skip_gi_debug = def(false);
-	                $if(giSuppressAwayFromLight != 0u & lights.emissive_count > 0u) {
-	                    auto first_light_verts = lights.triangle_vertices.read(0u);
+	                $if(giSuppressAwayFromLight != 0u & emissive_count > 0u) {
+	                    auto first_light_verts = triangle_vertices.read(0u);
 	                    Float3 light_centroid = (first_light_verts.v0 + first_light_verts.v1 + first_light_verts.v2) * (1.0f / 3.0f);
 	                    Float3 to_light = light_centroid - world_pos;
 	                    Float  light_dist = luisa::compute::length(to_light);
@@ -733,14 +789,16 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                    skip_gi_debug = facing_light < giSuppressAwayFromLightThresh;
 	                };
 
-	                // Glass attenuation (computed once, shared by all initial samples)
-	                Float glass_att_gi = ite(is_glass, luminance(glass_throughput.read(gbuf_coord).xyz()), 1.0f);
+                // Glass attenuation, computed once and shared by all initial samples
+                // (glass pixels DO run GI initial).
+                Float glass_att_gi = def(1.0f);
+                $if(is_glass) {
+                    glass_att_gi = luminance(glass_throughput.read(gbuf_coord).xyz());
+                };
 
-	                // Only trace BRDF ray for non-delta, non-pure-unlit materials
-	                // Glass pixels: RIS-combine multiple initial samples (P4).
-	                // Non-glass: single sample (no extra cost).
-	                // Unlit+GI (meta>=0.5) participates as Lambertian diffuse.
-		                auto material = scene.material_buffer.read(Expr{ receiver_material_layers & 0xFFu });
+	                // Unlit+GI (meta>=0.5) participates as Lambertian diffuse; only
+	                // delta glass skips the BRDF ray.
+		                auto material = material_buffer.read(Expr{ receiver_material_layers & 0xFFu });
 	                $if(surface.bsdf_type != 3u
 	                    & !(surface.bsdf_type == 12u & material.meta < 0.5f)
                     & !skip_gi_debug) {
@@ -759,7 +817,6 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                    // rationale as the DI/GI spatial loops: a constant trip count
 	                    // lets DXC unroll this ~600-line kernel body 2x.
 	                    $for(sample_idx, 0u, sample_count) {
-	                        // Per-sample seed: offset by sample_idx to decorrelate
 	                        UInt seed = util::xxhash32(make_uint3(base_seed, coord.x + sample_idx * 1337u, coord.y));
 	                        UInt brdf_seed = util::xxhash32(make_uint3(seed, coord.x, coord.y + sample_idx * 31u));
 	                        UInt coord_hash = util::xxhash32(make_uint2(coord.x + sample_idx * 17u, coord.y));
@@ -775,43 +832,57 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 
 	                        $if(brdf_pdf > 1e-6f & Expr{ dot(wi, surface.ns) } > 1e-4f) {
                                     Float offset = max(0.001f * depth, 1e-4f);
-                                    // Self-rejection receiver identity: procedural
-                                    // receivers identify by AABB index (inst_id),
-                                    // mesh receivers by TLAS instance index.
-                                    auto bounce1 = gi_bounce(world_pos + surface.ns * offset, wi, -wi, seed,
-                                        is_procedural_gi, inst_id
-#if NT_ENABLE_SHARC
-                                        , surface.roughness, sharcQueryOn
+#if NT_ENABLE_RAYCONES
+                                    // Non-delta scatter at x1: grow the cone angle by the BSDF-pdf
+                                    // heuristic (RTXPT 0.3 factor; the >1e-6 pdf gate above means a
+                                    // real lobe was sampled).
+                                    Float cone_ang_b1 = min(
+                                        x1_cone.y + cone_growth_by_scatter_pdf(brdf_pdf),
+                                        6.28318530718f);
+                                    // Firefly-threshold decay after the x1 scatter (RTXPT
+                                    // ComputeNewScatterFireflyFilterK): tight lobes and deeper
+                                    // paths clamp harder than the flat giMaxRadiance.
+                                    Float firefly_k1 = cone_firefly_filter_k(1.0f, brdf_pdf);
 #endif
-                                    );
-#if NT_ENABLE_SHARC
-                                    // Query diagnostics (SHARC panel hit rate): one
-                                    // atomic per attempted lookup. Status 0 (query
-                                    // off / gates rejected / invalid hit) skips the
-                                    // atomics entirely, so the query-off A/B path
-                                    // measures nothing but the query itself.
-                                    $if(bounce1.cache_status == 1u) {
-                                        sharc_query_stats.atomic(0u).fetch_add(1u);
-                                    } $elif(bounce1.cache_status == 2u) {
-                                        sharc_query_stats.atomic(1u).fetch_add(1u);
-                                    };
-#endif
+                                    Float3 x1_ray_o = world_pos + surface.ns * offset;
+                                    auto bounce1 = gi_bounce(x1_ray_o, wi, seed,
+                                        is_procedural_gi, inst_id);
 
 	                            $if((bounce1.valid & 1u) != 0u) {
-	                                Float3 x2_pos = bounce1->pos();
-	                                Float3 x2_ns = bounce1->nrm();
-	                                Float3 x2_tangent = bounce1->tangent();
-	                                Float  x2_tangent_w = bounce1.tw;
-	                                Float3 x2_radiance = bounce1->rad();
-	                                Var<MaterialData> x2_material = scene.material_buffer.read(Expr{ bounce1.hit_inst_data_y & 0xFFu });
+	                                // P14d: pos reconstructed from the committed ray; the
+	                                // normal comes from the resolve (x2_surface_gi below).
+	                                Float3 x2_pos = x1_ray_o + wi * bounce1.hit_t;
+	                                Var<MaterialData> x2_material = material_buffer.read(Expr{ bounce1.hit_inst_data_y & 0xFFu });
 	                                Bool x2_is_unlit = x2_material.type == 12u;
 
+	                                SurfaceData x2_surface_gi;
+	                                gi_shade_hit(bounce1, x2_surface_gi, x2_material, seed, -wi,
+	                                    x1_ray_o, wi,
+	                                    surface.roughness,
+#if NT_ENABLE_SHARC
+	                                    sharcQueryOn
+#else
+	                                    0u
+#endif
+#if NT_ENABLE_RAYCONES
+	                                    , x1_cone.x, cone_ang_b1
+#endif
+	                                    );
+	                                Float3 x2_radiance = bounce1->rad();
+#if NT_ENABLE_SHARC
+	                                // SHARC panel hit-rate counters (P23e: accumulated per thread;
+	                                // one warp-level flush at the kernel tail).
+	                                $if(bounce1.cache_status == 1u) {
+	                                    sharc_hits += 1u;
+	                                } $elif(bounce1.cache_status == 2u) {
+	                                    sharc_misses += 1u;
+	                                };
+#endif
+
                                 // ======== Second bounce: x2 -> x3 ========
-                                // Skipped when x2 terminated on the SHARC cache
-                                // (Phase 2): the cached radiance already includes
-                                // the converged higher-order bounces. Also skipped
-                                // for emissive x2 (double-count guard above — no
-                                // bounce off the emitter's degenerate BSDF).
+                                // Skipped when x2 terminated on the SHARC cache (the cached value
+                                // already carries the converged multi-bounce tail) and for emissive
+                                // x2 (no bounce off the emitter's degenerate BSDF).
                                 if (oneBounce == 0u) {
                                     // ($if is a macro — the flag guard must wrap
                                     // whole statements, not sit in the condition.)
@@ -829,75 +900,95 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                        Float2 u_brdf2 = make_float2(
 	                                            util::uniform_uint_to_float(pcg2.x),
 	                                            util::uniform_uint_to_float(pcg2.y));
-	                                        // Resolve x2 surface, branching on bounce1.is_procedural()
-	                                        // (mesh path was previously flat-field; proc path is new).
-	                                        SurfaceData x2_surface_b2;
-#if NT_ENABLE_PROCEDURAL
-	                                        $if(bounce1->is_procedural()) {
-	                                            UInt packed_prim_b2 = (1u << 29u) | bounce1->local_tri();
-	                                            x2_surface_b2 = resolve_procedural_surface_textured(
-	                                                resolver, proc_bindless, tex_bindless,
-	                                                bounce1.hit_prim, packed_prim_b2,
-	                                                x2_pos, -wi,
-	                                                scene.material_buffer,
-	                                                make_float2(bounce1.hit_bary_u, bounce1.hit_bary_v),
-	                                                0.0f, make_float2(0.0f), 0u, 0u);
-	                                        } $else {
-#endif
-	                                            UInt4 x2_inst_data_b2 = scene.instance_buffer.read(bounce1.hit_inst);
-	                                            x2_surface_b2 = resolve_surface_from_instance(
-	                                                resolver, vertex_bindless, tex_bindless,
-	                                                x2_inst_data_b2, bounce1.hit_prim,
-	                                                make_float2(bounce1.hit_bary_u, bounce1.hit_bary_v),
-	                                                scene.material_buffer, -wi,
-	                                                scene.instance_transform_buffer.read(bounce1.hit_inst),
-	                                                0.0f, make_float2(0.0f), 0u, 0u, bounce1.hit_inst);
-#if NT_ENABLE_PROCEDURAL
-	                                        };
-#endif
+	                                        SurfaceData &x2_surface_b2 = x2_surface_gi;
 	                                        MaterialBSDF bsdf_x2 = x2_surface_b2.make_bsdf();
 	                                        Float brdf_pdf_x2 = def(0.0f);
 	                                        Float3 x2_wo = -wi;
-	                                        Float3 wi_x2 = bsdf_x2.sample(x2_wo, x2_ns, u_brdf2, brdf_pdf_x2);
-	                                        Float cos_wi_x2 = dot(wi_x2, x2_ns);
+	                                        // The spec frame follows the CONSTRUCTION normal
+	                                        // (x2_surface_b2.ns — normal-mapped by the resolver and
+	                                        // unconditionally flipped against wo), satisfying the make_bsdf()
+	                                        // normal contract (BSDF.h: entry-point normal == construction
+	                                        // normal). The bounce payload's raw interpolated vertex normal
+	                                        // (x2_ns) diverges from it on every normal-mapped and back-facing
+	                                        // x2 hit, which fed the spec lobe a frame the view was never built
+	                                        // with. References: RTXDI RAB_Surface.hlsli — RAB_GetSurfaceNormal
+	                                        // (shading normal drives BSDF evaluation) :65-75,
+	                                        // WorldToTangent/TangentToWorld (ONB from the same shading normal)
+	                                        // :166-188, geoNormal used only as a shadow/leak guard :230; RTXPT
+	                                        // PathTracerSurfaceBridgeDonut.hlsli :360-371 + ShadingData.hlsli
+	                                        // :184/:225-226 (frame from the resolved normal-mapped/flipped N).
+	                                        // P14d: the payload normal (raw interpolated) is gone — the
+	                                        // cos gate, ray origin and reservoir normal all take the
+	                                        // resolved frame (ns) / face normal (geo_ns), unifying what
+	                                        // the old comment called an accepted frame mismatch.
+	                                        Float3 wi_x2 = bsdf_x2.sample(x2_wo, x2_surface_b2.ns, u_brdf2, brdf_pdf_x2);
+	                                        Float cos_wi_x2 = dot(wi_x2, x2_surface_gi.ns);
 	                                        $if(brdf_pdf_x2 > 1e-6f & Expr{ cos_wi_x2 } > 1e-4f) {
+#if NT_ENABLE_RAYCONES
+                                            Float cone_w_x2 = cone_propagate(x1_cone.x, cone_ang_b1, bounce1.hit_t);
+                                            Float cone_ang_b2 = min(
+                                                cone_ang_b1 + cone_growth_by_scatter_pdf(brdf_pdf_x2),
+                                                6.28318530718f);
+#endif
+                                            Float cos_x2 = luisa::compute::max(0.0f, cos_wi_x2);
+                                            // Construction normal here too (see the sample() comment above) —
+                                            // evaluate in the frame the view was built with. Hoisted above
+                                            // the x2->x3 trace (P14c): every input is a pre-trace value, so
+                                            // the evaluate overlaps the trace's memory latency.
+                                            Float3 throughput_x2 = bsdf_x2.evaluate(x2_wo, wi_x2, x2_surface_b2.ns) * cos_x2 / brdf_pdf_x2;
                                             Float x2_off = max(0.001f * bounce1.hit_t, 1e-4f);
-                                            // x2 receiver identity in its own index space:
-                                            // AABB index for procedural x2, TLAS index for mesh x2.
-                                            auto bounce2 = gi_bounce(x2_pos + x2_ns * x2_off, wi_x2, -wi_x2, bounce1.seed,
+                                            Float3 x2_ray_o = x2_pos + x2_surface_gi.ns * x2_off;
+                                            auto bounce2 = gi_bounce(x2_ray_o, wi_x2, bounce1.seed,
                                                 bounce1->is_procedural(),
                                                 ite(bounce1->is_procedural(), bounce1.hit_prim, bounce1.hit_inst)
-#if NT_ENABLE_SHARC
-                                                // No cache query at x3 (Phase-2 scope: the x2 hook
-                                                // already carries the multi-bounce tail on hit).
-                                                , x2_surface_b2.roughness, 0u
-#endif
                                             );
 	                                            $if((bounce2.valid & 1u) != 0u) {
+	                                                // No cache query at x3: the x2 hook already carries the multi-bounce
+	                                                // tail on hit — query_allowed = 0u.
+	                                                Var<MaterialData> x3_material = material_buffer.read(Expr{ bounce2.hit_inst_data_y & 0xFFu });
+	                                                SurfaceData x3_surface_gi;
+	                                                gi_shade_hit(bounce2, x3_surface_gi, x3_material, bounce1.seed, -wi_x2,
+	                                                    x2_ray_o, wi_x2,
+	                                                    x2_surface_b2.roughness, 0u
+#if NT_ENABLE_RAYCONES
+	                                                    , cone_w_x2, cone_ang_b2
+#endif
+	                                                    );
 	                                                Float3 x3_radiance = bounce2->rad();
-	                                                Float cos_x2 = luisa::compute::max(0.0f, cos_wi_x2);
-	                                                Float3 throughput_x2 = bsdf_x2.evaluate(x2_wo, wi_x2, x2_ns) * cos_x2 / brdf_pdf_x2;
+#if NT_ENABLE_RAYCONES
+	                                                // x3 content is two scatters deep — clamp at the
+	                                                // twice-decayed threshold (RTXPT applies the filter
+	                                                // per accumulating path segment).
+	                                                Float firefly_k2 = cone_firefly_filter_k(firefly_k1, brdf_pdf_x2);
+	                                                Float x3_rad_lum = luminance(x3_radiance);
+	                                                x3_radiance = ite(x3_rad_lum > p.giMaxRadiance * firefly_k2,
+	                                                    x3_radiance * (p.giMaxRadiance * firefly_k2 / x3_rad_lum),
+	                                                    x3_radiance);
+#endif
 	                                                x2_radiance = x2_radiance + throughput_x2 * x3_radiance;
 	                                            };
 	                                        };
 	                                    };
 	                                };
 
-	                                // Clamp radiance to prevent firefly contamination
-	                                Float x2_rad_lum = luminance(x2_radiance);
-	                                x2_radiance = ite(x2_rad_lum > p.giMaxRadiance,
-	                                    x2_radiance * (p.giMaxRadiance / x2_rad_lum), x2_radiance);
+                                // RTXPT decays the firefly threshold per accumulating path segment —
+                                // x3 is two scatters deep, so clamp at the twice-decayed threshold.
+                                Float gi_firefly_threshold = p.giMaxRadiance
+#if NT_ENABLE_RAYCONES
+                                    * firefly_k1
+#endif
+                                    ;
+                                Float x2_rad_lum = luminance(x2_radiance);
+                                x2_radiance = ite(x2_rad_lum > gi_firefly_threshold,
+                                    x2_radiance * (gi_firefly_threshold / x2_rad_lum), x2_radiance);
 
-	                                // Compute p_hat at x1 for this sample
 	                                Float p_hat = gi_evaluate_p_hat(
                                     bsdf_mis,
                                     wo, wi, surface.ns,
                                     x2_radiance);
 
-	                                // Apply glass attenuation
 	                                p_hat = p_hat * glass_att_gi;
 
-	                                // RIS stream accumulation
 	                                Float w = p_hat / brdf_pdf;
 	                                ris_w_sum = ris_w_sum + w;
 	                                ris_M = ris_M + 1u;
@@ -909,7 +1000,11 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
                                         // every w is zero (grazing/backfacing candidates).
                                         $if((ris_M == 1u) | (ris_u * ris_w_sum < w)) {
                                             sel_pos = x2_pos;
-                                            sel_nrm = x2_ns;
+                                            // P14d: face normal from the resolve — double-sided x2
+                                            // hits now carry the (flipped) geometric normal instead of
+                                            // the raw interpolated vertex normal the payload used to
+                                            // carry.
+                                            sel_nrm = x2_surface_gi.geo_ns;
                                             sel_rad = x2_radiance;
                                             sel_target_pdf = p_hat;
 #if NT_ENABLE_SHARC
@@ -921,75 +1016,28 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 
 	                        };
 
-	                    // Create reservoir from RIS-selected candidate.
-                    // Trace shadow ray (x1 -> x2) to filter occluded samples
-                    // upfront. Without this filter, occluded GI samples
-                    // propagate through temporal/spatial reuse and produce
-                    // noise patterns before shade rejects them. Visible
-                    // samples get visibility=1, vis_age=0; the shade pass
-                    // can skip the shadow trace when motion is below
-                    // threshold (RTXDI-style reuse).
+	                    // Occlusion filter: without it, occluded GI samples propagate
+	                    // through temporal/spatial reuse and produce noise patterns before
+	                    // shade rejects them. Visible samples get visibility=1, vis_age=0;
+	                    // the shade pass can skip the shadow trace when motion is below
+	                    // threshold (RTXDI-style reuse).
 	                    // RTXDI parity: reservoir validity is M != 0 (GI/Reservoir.hlsli
 	                    // RTXDI_IsValidGIReservoir). Do NOT invalidate on tiny target_pdf —
 	                    // grazing-angle/backfacing candidates then zero whole pixel
-	                    // neighborhoods (hard invalid boundary in viz mode 9) instead of
-	                    // staying valid with weight_sum = 0. init_denom clamps the divide.
-	                    $if(ris_M > 0u) {
-	                        Float3 gi_to_sample = sel_pos - world_pos;
-	                        Float  gi_dist      = luisa::compute::length(gi_to_sample);
-	                        Float3 gi_dir       = gi_to_sample * (1.0f / max(gi_dist, 1e-6f));
-	                            Float  gi_off = max(0.001f * depth, 1e-4f);
-			                        auto   gi_shadow    = make_ray(
-                                        world_pos + surface.ns * gi_off + gi_dir * (0.25f * gi_off),
-		                                gi_dir, gi_off, gi_dist - gi_off);
-	                        Bool gi_vis = def(true);
-	                        if (hasTransparentShadowCasters == 0u) {
-	                            // Opaque scene: any-hit occlusion is exact and skips the
-	                            // closest-hit traversal + blocker material resolve below.
-	                            gi_vis = !render::trace_occluded(accel, gi_shadow
-#if NT_ENABLE_PROCEDURAL
-	                                , proc_bindless
-#endif
-	                            );
-	                        } else {
-	                            auto   gi_sh_hit    = render::trace_closest(accel, gi_shadow
-#if NT_ENABLE_PROCEDURAL
-	                                , proc_bindless
-#endif
-	                            );
-	                            $if(!gi_sh_hit->miss()) {
-#if NT_ENABLE_PROCEDURAL
-	                                // Procedural blocker: inst is the shared proc TLAS
-	                                // slot (out of range for instance_buffer) —
-	                                // classify via the AABB's own material layers.
-	                                // Emissive passes; no alpha-cutout on procedural.
-	                                $if(gi_sh_hit.is_procedural) {
-	                                    Var<scene::ProcInstanceData> gs_proc = proc_bindless
-	                                        .buffer<scene::ProcInstanceData>(render::kSlot_ProcInstances)
-	                                        .read(gi_sh_hit.prim);
-	                                    Var<MaterialData> gs_mat = scene.material_buffer.read(
-	                                        Expr{ gs_proc.material_layers & 0xFFu });
-	                                    gi_vis = (get_effective_bsdf_type(gs_mat) == 5u);
-	                                } $else {
-#endif
-	                                UInt4  gs_inst_data = scene.instance_buffer.read(gi_sh_hit.inst);
-	                                Var<MaterialData> gs_mat = scene.material_buffer.read(
-	                                    Expr{ gs_inst_data.y & 0xFFu });
-	                                // Effective type: custom blendable callables with
-	                                // bsdf_type_override=3 must classify as glass here,
-	                                // matching the shade shadow walk (existing
-	                                // inconsistency — raw type made them occluders).
-	                                UInt gs_eff = get_effective_bsdf_type(gs_mat);
-	                                Bool gs_tp = (gs_eff == 3u | gs_eff == 5u | gs_eff == 11u);
-	                                Bool gs_cutout = is_alpha_cutout(
-	                                    gs_mat, vertex_bindless, tex_bindless,
-	                                    gs_inst_data, gi_sh_hit.prim, gi_sh_hit.bary);
-	                                gi_vis = gs_tp | gs_cutout;
-#if NT_ENABLE_PROCEDURAL
-	                                };
-#endif
-	                            };
-	                        }
+	                    // neighborhoods instead of staying valid with weight_sum = 0.
+	                    // init_denom clamps the divide.
+		                    $if(ris_M > 0u) {
+		                        // P14b (PERF-02): no occlusion retrace. sel_pos is this
+	                        // receiver's own winning bounce candidate (latched at the
+	                        // ris_M==1 / StreamSampleAndAccumulateWeight arm above),
+	                        // reached by an already-committed closest-hit traversal
+	                        // along the same direction — the segment cannot
+	                        // legitimately be blocked, and the transparent-caster
+	                        // classifier passed glass/emissive/cutout anyway. The old
+	                        // retrace could only reject through receiver
+	                        // self-intersection at its offset origin (grazing
+	                        // samples); it consumed a traversal per valid GI sample.
+	                        Bool gi_vis = true;
 	
 	                        $if(gi_vis) {
 	                            gi_r.px = sel_pos.x; gi_r.py = sel_pos.y; gi_r.pz = sel_pos.z;
@@ -1006,8 +1054,8 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
                             gi_r->set_age(0u);
                             gi_r->set_visibility(1u);
                             gi_r->set_vis_age(0u);
-                            // SHARC estimator-domain tag: reuse passes exclude
-                            // cache-sourced reservoirs (plan §9.2).
+                            // SHARC estimator-domain tag: reuse passes exclude cache-sourced
+                            // reservoirs.
                             gi_r->set_cache_hit(ite(sel_cache_hit, 1u, 0u));
 	                            gi_r->set_roughness(cast<UInt>(luisa::compute::saturate(surface.roughness) * 63.0f + 0.5f));
 	                        };
@@ -1018,6 +1066,24 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	            };
 
 	            gi_reservoir_buffer.write(pixel_index, gi_r);
+#if NT_ENABLE_SHARC
+	            // P23e: flush the per-thread SHARC hit-rate counters once per
+	            // warp. warp_active_sum covers exactly the lanes that ran the
+	            // walk (bounds-guarded lanes returned above, before the
+	            // accumulators exist); warp_is_first_active_lane elects one lane
+	            // per warp to issue the adds in uniform control flow.
+	            // Integer sums — the panel totals are unchanged.
+	            UInt sharc_hits_w = warp_active_sum(sharc_hits);
+	            UInt sharc_miss_w = warp_active_sum(sharc_misses);
+	            $if(warp_is_first_active_lane()) {
+	                $if(sharc_hits_w != 0u) {
+	                    sharc_query_stats.atomic(0u).fetch_add(sharc_hits_w);
+	                };
+	                $if(sharc_miss_w != 0u) {
+	                    sharc_query_stats.atomic(1u).fetch_add(sharc_miss_w);
+	                };
+	            };
+#endif
 	        });
 
 	        if (!resolverOnly) {
@@ -1028,7 +1094,8 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	            BufferVar<GIReservoir> output_full,
 	            BufferVar<GIReservoir> input_half,
 	            UInt       half_width,
-	            UInt       half_height
+	            UInt       half_height,
+	            UInt       full_width
 	            ) noexcept {
 	            set_name("GI_Upsample");
 	            set_block_size(16u, 16u, 1u);
@@ -1038,9 +1105,8 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	            UInt2 resolution;
 	            UInt pixel_index;
 	            if (_checkerboard) {
-	                // Half-res dispatch: convert to full-res pixel position
 	                coord = make_uint2(rsv.x << 1u, rsv.y);
-	                resolution = make_uint2(rsv_res.x * 2u, rsv_res.y);
+	                resolution = make_uint2(min(rsv_res.x * 2u, full_width), rsv_res.y);
 	                pixel_index = rsv.y * rsv_res.x + rsv.x;
 	                $if(rsv.x >= rsv_res.x | rsv.y >= rsv_res.y) { $return(); };
 	            } else {
@@ -1062,7 +1128,6 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	            } $else {
 	                result.px = 0.0f; result.py = 0.0f; result.pz = 0.0f;
 	                result.packed_normal   = 0u;
-					//result.rx = 0.f; result.ry = 0.f; result.rz = 0.f;
 	                result.packed_radiance = 0u;
 	                result.weight_sum = 0.0f;
 	                result.target_pdf = 0.0f;
@@ -1071,7 +1136,7 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 
 	            output_full.write(pixel_index, result);
 	        });
-	        } // end resolverOnly gate (Upsample)
+	        }
 
 	        //==========================================================================
 	        // GI Temporal Reuse kernel (merge current with previous frame, Jacobian)
@@ -1079,43 +1144,54 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	        _giTemporalReuseShader = device.compile<2>([&](
 	            BufferVar<GIParams> params,
 	            BufferVar<GIReservoir> gi_reservoir_buffer,
+	            BufferVar<GIReservoir> gi_initial_snapshot,
 	            BufferVar<GIReservoir> gi_reservoir_prev,
 	            ImageFloat gbuf_depth,
 	            ImageUInt  gbuf_vis,
 	            ImageFloat gbuf_bary_motion,
 	            UInt       frame_count,
 	            Var<util::CameraData> camera,
-	            Var<SceneGeometryResources> scene,
+	            BindlessVar engine_bindless,   // M27 P2a: engine invariant slots
+            BufferVar<luisa::uint4> instance_buffer,
+            BufferVar<luisa::float4x4> instance_transform_buffer,
+            BufferVar<newtype::render::MaterialData> material_buffer,
+	            Var<SceneGeometryParams> scene_params,
+	            ImageFloat gbuf_ray_cone,
 	            BindlessVar vertex_bindless,
 	            BindlessVar tex_bindless,
 	            UInt       cbField,
 	            ImageFloat glass_throughput,
-	            ImageFloat gbuf_depth_prev,
-	            ImageUInt  gbuf_vis_prev,
-	            ImageFloat denoise_normal_prev,
-	            UInt       tier3BiasCorrectionEnabled
+            ImageFloat gbuf_depth_prev,
+            ImageUInt  gbuf_vis_prev,
+            ImageFloat denoise_normal_prev
 #if NT_ENABLE_PROCEDURAL
-		        ,
-		        BindlessVar proc_bindless
+	        ,
+	        BindlessVar proc_bindless
 		    #endif
 	            ) noexcept {
             set_name("GI_Temporal");
-            set_block_size(16u, 16u, 1u);
+                // LC array semantics are slot-population-sensitive: the engine-slot
+                // array stays fully populated (no holes); prev stays slot 2
+                // (temporal kernels).
+                auto instance_transform_prev_buffer = newtype::render::engine_buffer<luisa::float4x4>(engine_bindless, newtype::render::kSlot_InstanceTransformPrev);
+                auto sim_key_buffer                 = newtype::render::engine_buffer<luisa::float3>(engine_bindless, newtype::render::kSlot_SimKeyBuffer);
+                Float tex_lod_bias                  = scene_params.tex_lod_bias;
+            set_block_size(8u, 8u, 1u);  // P32b: swept winner
             auto p = params.read(0u);
 
-            // Compile-time-specialized giScale (former UInt arg 16; baked
-            // by compileImpl — flips recompile via refreshSpecialization).
+            // Compile-time-specialized giScale, baked by compileImpl — flips
+            // recompile via refreshSpecialization.
             const uint  giScale   = _bakedGiScale;
             const float invGiScale = 1.0f / static_cast<float>(giScale);
             const int   giScaleI  = static_cast<int>(giScale);
+            // P23c: tier-3 bake (was a runtime kernel argument).
+            const uint tier3BiasCorrectionEnabled = _bakedGiTier3;
 	            UInt2 rsv       = dispatch_id().xy();
 	            UInt2 rsv_res   = dispatch_size().xy();
 	            UInt2 coord;
 	            UInt2 resolution;
 	            UInt  pixel_index;
 	            if (_checkerboard) {
-	                // Half-res mode (giScale > 1): dispatch is the native half-res
-	                // grid with dense packing (no checkerboard), matching initial.
 	                if (giScale > 1u) {
 	                    coord = rsv;
 	                    resolution = rsv_res;
@@ -1123,7 +1199,7 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                } else {
 	                    coord = make_uint2(rsv.x << 1u, rsv.y);
 	                    coord.x = coord.x + ((coord.y + cbField) & 1u);
-	                    resolution = make_uint2(rsv_res.x * 2u, rsv_res.y);
+	                    resolution = make_uint2(min(rsv_res.x * 2u, gbuf_vis.size().x), rsv_res.y);
 	                    pixel_index = rsv.y * rsv_res.x + rsv.x;
 	                }
 	                $if(rsv.x >= rsv_res.x | rsv.y >= rsv_res.y) { $return(); };
@@ -1150,15 +1226,25 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	            Bool   is_procedural_gi_tp = ((cur_vis.y >> 29u) & 1u) > 0u;
 
             // Skip temporal reuse for glass pixels -- glass GI accumulates
-            // incorrectly through temporal/spatial reuse (RTXDI-PT uses a dedicated
-            // GlassPass instead). GI initial provides 1 fresh sample/frame for glass.
+            // incorrectly through temporal/spatial reuse (RTXDI-PT uses a
+            // dedicated GlassPass instead). GI initial provides 1 fresh
+            // sample/frame for glass.
             // Skip point/procedural pixels -- no bindless vertex data.
-            // SHARC cache-hit reservoirs skip too (same pattern): their radiance
-            // is the converged cache estimate, and merging it with the NEE stream
-            // inflates W by the fresh-vs-winner p_hat ratio every merge
-            // (docs/gi_temporal_dynamic_receiver_plan.md §9.2). The initial
-            // reservoir stays in this in-place buffer untouched.
-            Var<GIReservoir> current_early = gi_reservoir_buffer.read(pixel_index);
+            // SHARC cache-hit reservoirs skip too (same pattern): their
+            // radiance is the converged cache estimate, and merging it with the
+            // NEE stream inflates W by the fresh-vs-winner p_hat ratio every
+            // merge. The initial reservoir stays in this in-place buffer
+            // untouched.
+            // P23d: full-res reads this frame's initial estimate from the
+            // snapshot (renderInitial writes it directly now) and the write
+            // below still lands in the working slot; half-res (giScale is
+            // compile-time baked, > 1 there) keeps the in-place read.
+            Var<GIReservoir> current_early;
+            if (giScale > 1u) {
+                current_early = gi_reservoir_buffer.read(pixel_index);
+            } else {
+                current_early = gi_initial_snapshot.read(pixel_index);
+            };
             $if(cur_inst != ~0u & !cur_is_glass & !is_point_gi
                 & (current_early->cache_hit() == 0u)) {
                 Var<GIReservoir> current = current_early;
@@ -1171,18 +1257,12 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                UInt   M_acc = current->M();
 	                Float  cur_depth = gbuf_depth.read(gbuf_coord).x;
 
-	                // Reconstruct current pixel world position
 	                Float2 ndc = (make_float2(gbuf_coord) + 0.5f) / make_float2(Expr{make_uint2(fullres_w, fullres_h)}) * 2.0f - 1.0f;
 	                auto   ray = camera->generate_ray(ndc);
 	                Float3 wo = -normalize(ray->direction());
 	                UInt   cur_prim_id = cur_vis.y & 0x3FFFFFFFu;
 	                Float4 bary_motion_t = gbuf_bary_motion.read(gbuf_coord);
 	                Float2 cur_bary = bary_motion_t.xy();
-	                // Receiver material layers: procedural receivers index the proc
-	                // instance buffer (cur_inst is an AABB index — out of range for
-	                // the mesh instance buffer). Layers feed the temporal similarity
-	                // key below; the mesh fields (.z/.w) are read only in the mesh
-	                // branch of the depth-reference block.
 	                UInt4 inst_data = def(make_uint4(0u));
 	                UInt receiver_layers_tp = def(0u);
 #if NT_ENABLE_PROCEDURAL
@@ -1192,15 +1272,12 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                        .read(cur_inst).material_layers;
 	                } $else {
 #endif
-	                    inst_data = scene.instance_buffer.read(cur_inst);
+	                    inst_data = instance_buffer.read(cur_inst);
 	                    receiver_layers_tp = inst_data.y;
 #if NT_ENABLE_PROCEDURAL
 	                };
 #endif
-	                // Gap D: hoist current pixel similarity key once per pixel for
-	                // cross-instance material-similarity lookup. Consumed when a
-	                // temporal candidate has a different instance (rare: disocclusions).
-	                Float3 cur_key_cache = scene.sim_key_buffer.read(Expr{ receiver_layers_tp & 0xFFu });
+	                Float3 cur_key_cache = sim_key_buffer.read(Expr{ receiver_layers_tp & 0xFFu });
 	                Float3 world_pos;
 #if NT_ENABLE_PROCEDURAL
 	                $if(is_procedural_gi_tp) {
@@ -1227,13 +1304,12 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 #endif
 	                Float3 obj_pos_gt = reconstruct_object_position(
 	                    vertex_bindless, inst_data.z, inst_data.w, cur_prim_id, cur_bary);
-	                Float4x4 prev_xform_gt = scene.instance_transform_prev_buffer.read(cur_inst);
+	                Float4x4 prev_xform_gt = instance_transform_prev_buffer.read(cur_inst);
 	                depth_ref_pos = (prev_xform_gt * make_float4(obj_pos_gt, 1.0f)).xyz();
 #if NT_ENABLE_PROCEDURAL
 	                };
 #endif
 
-	                // Reproject to previous frame via motion vector
 	                Float2 motion = bary_motion_t.zw();
 	                Float2 prev_uv = (ndc + motion + 1.0f) * 0.5f;
 	                // Candidate search happens in dispatch space (half-res pixels
@@ -1250,17 +1326,12 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                UInt age_seed = util::xxhash32(make_uint3(pixel_index, frame_count, 99u));
 	                Float maxAgeF = cast<Float>(p.giMaxAge) * (0.5f + 0.5f * util::uniform_uint_to_float(age_seed));
 	                UInt maxAge = cast<uint>(maxAgeF);
-	                // Primary temporal candidate: stochastic-rounded reprojection (same as original)
 	                Int2   prev_coord = make_int2(
 	                    cast<int>(luisa::compute::floor(prevFloat.x + rx)),
 	                    cast<int>(luisa::compute::floor(prevFloat.y + ry)));
 
-	                //Bool in_bounds = prev_coord.x >= 0 & prev_coord.x < cast<int>(resolution.x)
-	                //    & prev_coord.y >= 0 & prev_coord.y < cast<int>(resolution.y);
-
 	                Bool merged = def(false);
 
-	                // Bias-correction tracking (Tier 3 BASIC).
 	                UInt    input_M             = current->M();
 	                Float   input_target_pdf    = current.target_pdf;
 	                Bool    merge_happened      = def(false);
@@ -1277,10 +1348,16 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                UInt jit_start = jit_seed & 3u;
 	                Int jit_r = (_checkerboard ? 2 : 1) * giScaleI;
 
-	                // Lazy surface resolve: only computed on first valid candidate
 	                Bool surface_resolved = def(false);
                         SurfaceData surface;
                         Float glass_att_t = def(1.0f);
+
+	                // Candidate-loop invariants hoisted: current.packed_radiance's
+	                // only writer coincides with loop exit (the Tier-3 fill), and
+	                // depth_ref_pos / camera.prev_position are per-pixel.
+	                Float cur_rad_lum_h = luminance(current->rad());
+	                Float3 to_prev_cam_h = depth_ref_pos - camera.prev_position;
+	                Float expected_prev_depth = luisa::compute::length(to_prev_cam_h);
 
 	                $for(ti, 6u) {
 	                    $if(!merged) {
@@ -1297,13 +1374,20 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                            cand_coord = prev_coord + make_int2(dx * jit_r, dy * jit_r);
 	                        };
 
-	                        $if(cand_coord.x >= 0 & cand_coord.x < cast<int>(resolution.x)
+	                            // Checkerboard, giScale == 1 (the only compacted mode):
+	                            // snap the tap to the PREVIOUS frame's active pixel of
+	                            // its 2-px pair - the compacted index (x >> 1) is
+	                            // unchanged, the paired G-buffer texel moves to the
+	                            // active one. Half-res GI taps are not checkerboard-
+	                            // compacted and keep raw coordinates.
+	                            // BISECT(t1b-GI-snap): snap disabled for the crash hunt
+	                            // if (_checkerboard && giScale == 1u)
+	                            //     cand_coord.x = (cand_coord.x & ~1) | ((cand_coord.y + 3 - cast<Int>(cbField)) & 1);
+	                    $if(cand_coord.x >= 0 & cand_coord.x < cast<int>(resolution.x)
 	                           & cand_coord.y >= 0 & cand_coord.y < cast<int>(resolution.y)) {
 	                                UInt2 cand_uint = make_uint2(cast<uint>(cand_coord.x), cast<uint>(cand_coord.y));
 	                                UInt cand_pixel = cast<uint>(cand_coord.y) * resolution.x + cast<uint>(cand_coord.x);
                                 if (_checkerboard) {
-                                    // Half-res candidates use dense packing (no checkerboard);
-                                    // full-res candidates use the checkerboard-compacted index.
                                     if (giScale == 1u) {
                                         cand_pixel = cast<uint>(cand_coord.y) * rsv_res.x + (cast<uint>(cand_coord.x) >> 1u);
                                     }
@@ -1331,35 +1415,33 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
                             // skips the depth half here and the normal half below;
                             // surface compatibility is provided by the geometric
                             // Jacobian reject band, which distinguishes "same
-                            // face, few px off" (J≈1) from "different surface
-                            // toward x2" (J outside [0.1, 10]).
-                            Float prev_depth_at = gbuf_depth_prev.read(cand_gbuf).x;
-	                            UInt4  prev_vis_at  = gbuf_vis_prev.read(cand_gbuf);
-	                            // Compensate camera-z motion: prev_depth_at stores t along the
-	                            // prev-frame primary ray. depth_ref_pos carries the object's
-	                            // prev-transform reprojected position, so this also matches
-	                            // for geometry moving under a static camera.
-	                            Float3 to_prev_cam        = depth_ref_pos - camera.prev_position;
-	                            Float  expected_prev_depth = luisa::compute::length(to_prev_cam);
-	                            Float  depth_diff         = luisa::compute::abs(prev_depth_at - expected_prev_depth)
-	                                                  / max(max(prev_depth_at, expected_prev_depth), 0.01f);
+	                            // face, few px off" (J≈1) from "different surface
+	                            // toward x2" (J outside [0.1, 10]).
+	                            Float prev_depth_at = gbuf_depth_prev.read(cand_gbuf).x;
+		                            UInt4  prev_vis_at  = gbuf_vis_prev.read(cand_gbuf);
+		                            // Compensate camera-z motion: prev_depth_at stores t along the
+		                            // prev-frame primary ray. depth_ref_pos carries the object's
+		                            // prev-transform reprojected position, so this also matches for
+		                            // geometry moving under a static camera.
+		                            Float  depth_diff         = luisa::compute::abs(prev_depth_at - expected_prev_depth)
+		                                                  / max(max(prev_depth_at, expected_prev_depth), 0.01f);
 	                            Bool   same_instance = (prev_vis_at.x == cur_inst);
-	                            // Gap D: cross-instance material-similarity gate.
-	                            // Mirrors RTXDI RAB_AreMaterialsSimilar (RAB_Material.hlsli:112-128).
-	                            // Procedural instances are not in instance_buffer; skip
-	                            // material-similarity lookup when current or prev is procedural.
+	                            // Cross-instance material-similarity gate. Mirrors RTXDI
+	                            // RAB_AreMaterialsSimilar (RAB_Material.hlsli:112-128). Procedural
+	                            // instances are not in instance_buffer; skip material-similarity
+	                            // lookup when current or prev is procedural.
 	                            Bool prev_is_proc_t = ((prev_vis_at.y >> 29u) & 1u) > 0u;
 	                            $if(!same_instance & !is_procedural_gi_tp & !prev_is_proc_t & prev_vis_at.x != ~0u) {
-	                                UInt4 prev_inst_data = scene.instance_buffer.read(prev_vis_at.x);
-	                                Float3 prev_key = scene.sim_key_buffer.read(Expr{ prev_inst_data.y & 0xFFu });
+	                                UInt4 prev_inst_data = instance_buffer.read(prev_vis_at.x);
+	                                Float3 prev_key = sim_key_buffer.read(Expr{ prev_inst_data.y & 0xFFu });
 	                                same_instance = are_materials_similar_keys(
 	                                    prev_key, cur_key_cache,
 	                                    p.giMatSimRoughness, p.giMatSimF0, p.giMatSimAlbedo);
 	                            };
-                            // neighbor_ok's surface-independent half: false means the
-                            // full gate below would reject this candidate anyway.
-                            // The fallback (ti==5) is exempt from the depth half
-                            // (RTXDI parity; J band covers it — plan §3.3).
+                            // neighbor_ok's surface-independent half: false means the full
+                            // gate below would reject this candidate anyway. The fallback
+                            // (ti==5) is exempt from the depth half (RTXDI parity; J band
+                            // covers it).
                             Bool pre_ok = same_instance
                                        & ((ti == 5u) | (depth_diff < p.spatialDepthThresh));
 	                            $if(pre_ok) {
@@ -1367,15 +1449,14 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 
 	                                $if(prev_r->is_valid() & prev_r->age() < maxAge
                                     & (prev_r->cache_hit() == 0u)) {
-	                                // Radiance freshness: smooth rejection for lighting
-	                                // changes (plan §3.2). Hoisted above the surface work —
-	                                // it reads only reservoir fields, and gates before
-	                                // paying for the resolve/BSDF/normal tap. The M==0 /
-	                                // degenerate-pdf bypass stays: it is what lets
-	                                // disocclusion recovery work.
+	                                // Radiance freshness: smooth rejection for lighting changes.
+	                                // Hoisted above the surface work — it reads only reservoir fields,
+	                                // and gates before paying for the resolve/BSDF/normal tap. The M==0
+	                                // / degenerate-pdf bypass stays: it is what lets disocclusion
+	                                // recovery work.
 	                                Float3 prev_rad = prev_r->rad();
 	                                Float prev_rad_lum = luminance(prev_rad);
-	                                Float cur_rad_lum = luminance(current->rad());
+	                                Float cur_rad_lum = cur_rad_lum_h;
 	                                Float freshnessWeight = def(1.0f);
 	                                $if(current->M() > 0u & current.target_pdf > 1e-8f & prev_rad_lum > 1e-4f) {
 	                                    Float rad_ratio = prev_rad_lum / max(cur_rad_lum, 1e-6f);
@@ -1389,22 +1470,20 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                    freshnessWeight = ite(p.giFreshnessKnee <= 0.0f, 1.0f, kneeCurve);
 	                                };
 
-	                                // Geometric Jacobian (plan §3.1) — RTXDI parity with the
-	                                // spatial pass (PassGI.cpp spatial kernel, same fn):
-	                                // pure solid-angle ratio over receiver motion only, sample
-	                                // normal from the reservoir; 0 outside [0.1, 10], clamped
-	                                // to [1/3, 3] in band (GIShading.h gi_geometric_jacobian).
-	                                // depth_ref_pos is the prev-transform reprojection of the
-	                                // current hit — exactly where the primary candidate's
-	                                // reservoir was created last frame; for cardinal
-	                                // candidates it approximates the neighbor's prev receiver
-	                                // within the candidate window (bounded by the reject band).
-	                                // Anti-drift (plan §9.1): only candidate 0's origin
-	                                // receiver is exact, so only its Jacobian may exceed 1 —
-	                                // an exact-origin J product telescopes across frames and
-	                                // cannot drift. Approximate-origin candidates may reject
-	                                // or reduce, but never inflate.
-	                                Float w_jac  = def(0.0f);  // w_prev multiplier (clamped J)
+	                                // Geometric Jacobian — RTXDI parity with the spatial pass
+	                                // (PassGI.cpp spatial kernel, same fn): pure solid-angle ratio over
+	                                // receiver motion only, sample normal from the reservoir; 0 outside
+	                                // [0.1, 10], clamped to [1/3, 3] in band (GIShading.h
+	                                // gi_geometric_jacobian). depth_ref_pos is the prev-transform
+	                                // reprojection of the current hit — exactly where the primary
+	                                // candidate's reservoir was created last frame; for cardinal
+	                                // candidates it approximates the neighbor's prev receiver within
+	                                // the candidate window (bounded by the reject band).
+	                                // Anti-drift: only candidate 0's origin receiver is exact, so only
+	                                // its Jacobian may exceed 1 — an exact-origin J product telescopes
+	                                // across frames and cannot drift. Approximate-origin candidates may
+	                                // reject or reduce, but never inflate.
+	                                Float w_jac  = def(0.0f);
 	                                Bool  jac_gate = def(false);
 	                                {
 	                                    Float jacobian = gi_geometric_jacobian(
@@ -1433,24 +1512,32 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                        surface = resolve_procedural_surface_textured(
 	                                            resolver, proc_bindless, tex_bindless,
 	                                            cur_inst, cur_prim_id, world_pos, wo,
-	                                            scene.material_buffer,
+	                                            material_buffer,
 	                                            cur_bary,
-	                                            0.0f, screen_uv_gt, fullres_w, fullres_h);
+	                                            cast<Float>(frame_count), screen_uv_gt, fullres_w, fullres_h
+	                                            #if NT_ENABLE_RAYCONES
+	                                            , cone_apply_lod_bias(gbuf_ray_cone.read(gbuf_coord).x, tex_lod_bias)
+	                                            #endif
+	                                            );
 	                                    } $else {
 #endif
 	                                    surface = resolve_surface_from_instance(
 	                                        resolver, vertex_bindless, tex_bindless,
 	                                        inst_data, cur_prim_id, cur_bary,
-	                                        scene.material_buffer, wo,
-	                                        scene.instance_transform_buffer.read(cur_inst),
-	                                        0.0f, screen_uv_gt, fullres_w, fullres_h, cur_inst);
+	                                        material_buffer, wo,
+	                                        instance_transform_buffer.read(cur_inst),
+	                                        cast<Float>(frame_count), screen_uv_gt, fullres_w, fullres_h, cur_inst
+	                                        #if NT_ENABLE_RAYCONES
+	                                        , cone_apply_lod_bias(gbuf_ray_cone.read(gbuf_coord).x, tex_lod_bias)
+	                                        #endif
+	                                        );
 #if NT_ENABLE_PROCEDURAL
 	                                    };
 #endif
-	                                    // Blend-rolled-opaque reclass (see Shading.h).
-	                                    reclass_blend_rolled_opaque(surface, cur_is_glass);
-	                                    glass_att_t = ite(cur_is_glass, luminance(glass_throughput.read(gbuf_coord).xyz()), 1.0f);
-	                                    surface_resolved = def(true);
+                                            reclass_blend_rolled_opaque(surface, cur_is_glass);
+                                            // glass_att_t stays 1.0f — the outer temporal gate excludes
+                                            // cur_is_glass pixels.
+                                            surface_resolved = def(true);
 	                                };
 
                                         // BSDF view over the (now resolved) surface — the view
@@ -1460,12 +1547,11 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
                                         // the p_hat evaluate below, which dominates this block.
 	                                MaterialBSDF bsdf_mis = surface.make_bsdf();
 
-	                                // Normal test needs the resolved surface, so it runs
-	                                // after the lazy resolve; the depth/instance halves of
-	                                // the gate already ran before the reservoir read.
-	                                // The fallback (ti==5) skips the normal half too
-	                                // (RTXDI parity — plan §3.3; the J band is the
-	                                // surface-compatibility test for the fallback).
+	                                // Normal test needs the resolved surface, so it runs after the
+	                                // lazy resolve; the depth/instance halves of the gate already ran
+	                                // before the reservoir read. The fallback (ti==5) skips the normal
+	                                // half too (RTXDI parity; the J band is the surface-compatibility
+	                                // test for the fallback).
 	                                Float3 prev_ns_at   = denoise_normal_prev.read(cand_gbuf).xyz();
 	                                Float  n_dot        = luisa::compute::dot(surface.ns, prev_ns_at);
 	                                Bool   neighbor_ok  = same_instance
@@ -1474,30 +1560,33 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                Float3 to_sample = prev_r->pos() - world_pos;
 	                                Float3 wi = to_sample * rsqrt(Expr{ max(dot(to_sample, to_sample), 1e-6f) });
 
-	                                Float p_hat_new = gi_evaluate_p_hat(
-	                                    bsdf_mis,
-	                                    wo, wi, surface.ns, prev_rad);
+	                                // P23a: the roughness band needs only the reservoir's packed
+	                                // roughness and the center surface — test it (with neighbor_ok)
+	                                // BEFORE the p̂ BSDF evaluation, which taps the gates reject
+	                                // never consumed. Pure reorder: identical values.
+	                                Float prev_rough_dec = cast<Float>(prev_r->roughness()) / 63.0f;
+	                                Bool rough_ok_t = luisa::compute::abs(prev_rough_dec - surface.roughness) < p.giRoughnessInvalidationThresh;
 
-	                                p_hat_new = p_hat_new * glass_att_t;
+	                                // J band + freshness already held via early_gate.
+	                                $if(neighbor_ok & rough_ok_t) {
+	                                    Float p_hat_new = gi_evaluate_p_hat(
+	                                        bsdf_mis,
+	                                        wo, wi, surface.ns, prev_rad);
 
-                                $if(p_hat_new > 0.0f) {
-                                    Float prev_rough_dec = cast<Float>(prev_r->roughness()) / 63.0f;
-	                                    Bool rough_ok_t = luisa::compute::abs(prev_rough_dec - surface.roughness) < p.giRoughnessInvalidationThresh;
+	                                    p_hat_new = p_hat_new * glass_att_t;
 
-	                                    // J band + freshness already held via early_gate.
-	                                    $if(neighbor_ok & rough_ok_t) {
-	                                        // RTXDI combine: risWeight = targetPdf * weightSum * M
-	                                        // with the Jacobian folded into weightSum first
+	                                    $if(p_hat_new > 0.0f) {
+	                                        // RTXDI combine: risWeight = targetPdf * weightSum * M with the
+	                                        // Jacobian folded into weightSum first
 	                                        // (GI/TemporalResampling.hlsli:151-156 + Reservoir.hlsli:214).
-	                                        // prev.weight_sum is post-finalize so the formula folds in
-	                                        // domain conversion. w_jac carries the clamped geometric J
-	                                        // (capped at 1 for approximate-origin candidates — §9.1).
+	                                        // prev.weight_sum is post-finalize so the formula folds in domain
+	                                        // conversion. w_jac carries the clamped geometric J (capped at 1
+	                                        // for approximate-origin candidates).
 	                                        Float w_prev = p_hat_new * prev_r.weight_sum * cast<Float>(prev_r->M())
 	                                                     * w_jac * freshnessWeight;
 	                                        Float w_sum_merged = w_acc + w_prev;
 	                                        UInt  M_merged = current->M() + prev_r->M();
 
-	                                        // MIS bias correction
 	                                        Float w_c = current.target_pdf * cast<Float>(current->M());
 	                                        Float w_p = p_hat_new * cast<Float>(prev_r->M());
 	                                        Float mis_total = w_c + w_p;
@@ -1530,7 +1619,6 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                        current->set_age(prev_r->age() + 1u);
 	                                        merged = def(true);
 
-	                                        // Record for second-pass bias correction
 	                                        merge_happened   = def(true);
 	                                        merged_prev_won  = prev_won;
 	                                        merged_prev_M    = prev_r->M();
@@ -1544,7 +1632,6 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                    };
 	                };
 
-	                // Commit accumulators to current before finalize.
 	                current.weight_sum = w_acc;
 	                current->set_M(M_acc);
 	                $if(surface_resolved) {
@@ -1571,11 +1658,7 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                    Float3 merged_world_pos = merged_ray->origin() + merged_ray->direction() * merged_depth_at;
 	                    Float3 merged_wo = -normalize(merged_ray->direction());
 
-	                    // BASIC inverse query: resolve merged candidate surface regardless
-	                    // of geometry type (mesh or procedural).
 	                    $if(merged_inst_at != ~0u) {
-	                        // Mesh-only read; procedural merged candidates index the
-	                        // proc instance buffer instead (see the branches below).
 	                        UInt4   merged_inst_data = def(make_uint4(0u));
 	                    Float2  merged_screen_uv = (make_float2(merged_gbuf) + 0.5f) / make_float2(Expr{make_uint2(fullres_w, fullres_h)});
 	                        SurfaceData merged_surface;
@@ -1584,26 +1667,32 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                            merged_surface = resolve_procedural_surface_textured(
 	                                resolver, proc_bindless, tex_bindless,
 	                                merged_inst_at, merged_prim_at, merged_world_pos, merged_wo,
-	                                scene.material_buffer, merged_bary_at,
-	                                0.0f, merged_screen_uv, fullres_w, fullres_h);
+	                                material_buffer, merged_bary_at,
+	                                cast<Float>(frame_count), merged_screen_uv, fullres_w, fullres_h
+	                                #if NT_ENABLE_RAYCONES
+	                                , cone_apply_lod_bias(gbuf_ray_cone.read(merged_gbuf).x, tex_lod_bias)
+	                                #endif
+	                                );
 	                        }
 	                        $else {
 #endif
-	                            merged_inst_data = scene.instance_buffer.read(merged_inst_at);
+	                            merged_inst_data = instance_buffer.read(merged_inst_at);
 	                            merged_surface = resolve_surface_from_instance(
 	                                resolver, vertex_bindless, tex_bindless,
 	                                merged_inst_data, merged_prim_at, merged_bary_at,
-	                                scene.material_buffer, merged_wo,
-	                                scene.instance_transform_buffer.read(merged_inst_at),
-	                                0.0f, merged_screen_uv, fullres_w, fullres_h, merged_inst_at);
+	                                material_buffer, merged_wo,
+	                                instance_transform_buffer.read(merged_inst_at),
+	                                cast<Float>(frame_count), merged_screen_uv, fullres_w, fullres_h, merged_inst_at
+	                                #if NT_ENABLE_RAYCONES
+	                                , cone_apply_lod_bias(gbuf_ray_cone.read(merged_gbuf).x, tex_lod_bias)
+	                                #endif
+	                                );
 #if NT_ENABLE_PROCEDURAL
 	                        };
 #endif
-	                        // Blend-rolled-opaque reclass (see Shading.h) — merged glass bit.
 	                        reclass_blend_rolled_opaque(
 	                            merged_surface, Expr{ (merged_vis_at.y >> 31u) > 0u });
 
-	                        // Inverse query: winner's pdf at the merged neighbor's surface.
                         MaterialBSDF merged_bsdf = merged_surface.make_bsdf();
 	                        Float3 to_sample_m = current->pos() - merged_world_pos;
 	                        Float3 wi_m = to_sample_m * rsqrt(Expr{ max(dot(to_sample_m, to_sample_m), 1e-6f) });
@@ -1611,8 +1700,7 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
                                 merged_bsdf,
                                 merged_wo, wi_m, merged_surface.ns, current->rad());
 
-	                        // piSum = input.M * selectedTargetPdf + merged.M * ps_merged
-	                        // pi    = winner's pdf at the surface that originated it.
+	                        // pi = winner's pdf at the surface that originated it.
 	                        Float piSum = cast<Float>(input_M) * current.target_pdf
 	                            + cast<Float>(merged_prev_M) * ps_merged;
 	                        Float pi    = ite(merged_prev_won, ps_merged, current.target_pdf);
@@ -1626,8 +1714,7 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                        Bool  diverged_t = pdf_ratio_t >= p.giBiasCorrectionDivergenceThresh;
 
 	                        $if(piSum > 1e-10f & diverged_t) {
-	                            // RTXDI-faithful BASIC finalize: pi / (selectedTargetPdf * piSum).
-	                            // finalize_gi handles zero-denominator via ite guard matching RTXDI.
+	                            // RTXDI-faithful BASIC finalize; finalize_gi guards the zero denominator matching RTXDI.
 	                            finalize_gi(current, pi, current.target_pdf * piSum);
 	                            current.weight_sum = min(current.weight_sum, p.giWSumCap);  // app-specific re-cap
 	                            bias_corrected_t = def(true);
@@ -1635,13 +1722,23 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                    };
 	                };
 
-	                // OFF-mode finalize (also fallback if BASIC skipped above).
-	                $if(!bias_corrected_t) {
+                $if(!bias_corrected_t) {
 	                    finalize_gi(current, 1.0f,
-	                                cast<Float>(current->M()) * max(current.target_pdf, 1e-6f));
+                                cast<Float>(current->M()) * max(current.target_pdf, 1e-6f));
 	                };
 
 	                gi_reservoir_buffer.write(pixel_index, current);
+	            } $else {
+	                // P23d: the working slot no longer receives this frame's
+	                // initial write (renderInitial targets the snapshot in
+	                // full-res), so pixels that skip temporal fusion — sky,
+	                // glass, point primitives, SHARC cache hits — must still
+	                // carry their fresh initial estimate into the working slot
+	                // for boiling/spatial/shade. That is exactly the content
+	                // this buffer held pre-P23d (the initial pass wrote it and
+	                // the in-place flow left these pixels untouched); half-res
+	                // writes current_early's own value back.
+	                gi_reservoir_buffer.write(pixel_index, current_early);
 	            };
 	        });
 			//==========================================================================
@@ -1656,22 +1753,34 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	            ImageFloat gbuf_bary_motion,
 	            AccelVar   accel,
 	            UInt       frame_count,
-	            Var<SceneGeometryResources> scene,
+	            BindlessVar engine_bindless,   // M27 P2a: engine invariant slots
+            BufferVar<luisa::uint4> instance_buffer,
+            BufferVar<luisa::float4x4> instance_transform_buffer,
+            BufferVar<newtype::render::MaterialData> material_buffer,
+	            Var<SceneGeometryParams> scene_params,
+	            ImageFloat gbuf_ray_cone,
 	            BindlessVar vertex_bindless,
 	            BindlessVar tex_bindless,
 	            Var<util::CameraData> camera,
 	            UInt       cbField,
 	            ImageFloat glass_throughput,
-	            ImageFloat denoise_normal,
-	            UInt       tier3BiasCorrectionEnabled
+	            ImageFloat denoise_normal
 #if NT_ENABLE_PROCEDURAL
 		        ,
 		        BindlessVar proc_bindless
 		    #endif
 	            ) noexcept {
 	            set_name("GI_Spatial");
-	            set_block_size(16u, 16u, 1u);
+                // M28: instance/transform/material are direct Buffer args again (slots
+                // 0/1/3 signature-retired; the array KEEPS them populated - no holes:
+                // the LC array semantics are slot-population-sensitive, M28 P1 record);
+                // the dead prev hoist is deleted (temporal kernels only).
+	                auto sim_key_buffer                 = newtype::render::engine_buffer<luisa::float3>(engine_bindless, newtype::render::kSlot_SimKeyBuffer);
+	                Float tex_lod_bias                  = scene_params.tex_lod_bias;
+	            set_block_size(8u, 8u, 1u);  // P32b: swept winner (ordinal-slip fix)
 	            auto p = params.read(0u);
+	            // P23c: tier-3 bake (was a runtime kernel argument).
+	            const uint tier3BiasCorrectionEnabled = _bakedGiTier3;
 	            UInt2 rsv       = dispatch_id().xy();
 	            UInt2 rsv_res   = dispatch_size().xy();
 	            UInt2 coord;
@@ -1680,7 +1789,7 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	            if (_checkerboard) {
 	                coord = make_uint2(rsv.x << 1u, rsv.y);
 	                coord.x = coord.x + ((coord.y + cbField) & 1u);
-	                resolution = make_uint2(rsv_res.x * 2u, rsv_res.y);
+	                resolution = make_uint2(min(rsv_res.x * 2u, gbuf_vis.size().x), rsv_res.y);
 	                pixel_index = rsv.y * rsv_res.x + rsv.x;
 	                $if(rsv.x >= rsv_res.x | rsv.y >= rsv_res.y) { $return(); };
 	            } else {
@@ -1698,9 +1807,8 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	            Bool is_point_gi = ((vis.y >> 30u) & 1u) > 0u;
 	            Bool is_procedural_gi_sp = ((vis.y >> 29u) & 1u) > 0u;
 
-            // Skip spatial reuse for glass pixels (same reason as temporal).
-            // SHARC cache-hit reservoirs skip too (same reason as temporal —
-            // plan §9.2); the unconditional write below forwards them.
+            // Excluded pixels (glass/point/SHARC cache-hit, gates mirroring the
+            // temporal kernel) are forwarded by the unconditional write below.
             $if(inst_id != ~0u & !is_glass_sp & !is_point_gi
                 & (r->cache_hit() == 0u)) {
 	                // Save pre-merge state for post-merge visibility revert.
@@ -1710,17 +1818,12 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                Var<GIReservoir> r_pre = r;
 	                Float depth = gbuf_depth.read(coord).x;
 
-	                // Reconstruct current pixel world pos + normal
 	                auto   ray = camera->generate_ray(Expr{
 	                    (make_float2(coord) + 0.5f) / make_float2(resolution) * 2.0f - 1.0f
 	                    });
 	                Float3 wo = -normalize(ray->direction());
 	                UInt   prim_id_sp = vis.y & 0x3FFFFFFFu;
 	                Float2 bary_sp = gbuf_bary_motion.read(coord).xy();
-	                // Receiver material layers: procedural receivers index the proc
-	                // instance buffer (inst_id is an AABB index — out of range for
-	                // the mesh instance buffer). Layers feed the spatial similarity
-	                // key below and the mesh surface resolve in the $else branch.
 	                UInt4 inst_data = def(make_uint4(0u));
 	                UInt receiver_layers_sp = def(0u);
 #if NT_ENABLE_PROCEDURAL
@@ -1730,78 +1833,37 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                    .read(inst_id).material_layers;
 	                } $else {
 #endif
-	                    inst_data = scene.instance_buffer.read(inst_id);
+	                    inst_data = instance_buffer.read(inst_id);
 	                    receiver_layers_sp = inst_data.y;
 #if NT_ENABLE_PROCEDURAL
 	                };
 #endif
-	                // Gap D: hoist current pixel similarity key for cross-instance
-	                // material-similarity lookup in spatial reuse (same pattern as temporal).
-	                Float3 cur_key_cache_sp = scene.sim_key_buffer.read(Expr{ receiver_layers_sp & 0xFFu });
-	                Float3 world_pos;
+	                Float3 cur_key_cache_sp = sim_key_buffer.read(Expr{ receiver_layers_sp & 0xFFu });
+	                // P23f: the center surface resolves LAZILY at the first
+	                // gate-passing neighbor (the temporal kernel's surface_resolved
+	                // pattern) — pixels whose taps all fail skip the vertex/texture
+	                // fetches and the BSDF view entirely. world_pos is the camera-ray
+	                // equation (no fetch) and stays eager; glass_att_s is a constant
+	                // 1.0f (the outer spatial gate excludes glass pixels).
+	                Float3 world_pos = ray->origin() + ray->direction() * depth;
 	                SurfaceData surface;
-#if NT_ENABLE_PROCEDURAL
-	                $if(is_procedural_gi_sp) {
-	                    world_pos = ray->origin() + ray->direction() * depth;
-	                    // Recompute bary at unjittered pixel center for stable texture sampling.
-	                    auto gisp_ray_unjit = camera->generate_ray(Expr{
-	                        (make_float2(coord) + 0.5f) / make_float2(resolution) * 2.0f - 1.0f - camera->jitter
-	                    });
-	                    bary_sp = reconstruct_unjittered_bary_procedural(
-	                        proc_bindless, inst_id, prim_id_sp, bary_sp,
-	                        gisp_ray_unjit->origin(), gisp_ray_unjit->direction());
-	                    surface = resolve_procedural_surface_textured(
-	                        resolver, proc_bindless, tex_bindless,
-	                        inst_id, prim_id_sp, world_pos, wo,
-	                        scene.material_buffer,
-	                        bary_sp,
-	                        0.0f,
-	                        Expr{ (make_float2(coord) + 0.5f) / make_float2(resolution) },
-	                        resolution.x, resolution.y);
-	                } $else {
-#endif
-	                // is_glass_sp is excluded by the outer spatial gate, so this is
-	                // always the non-glass ray-eqn path. world_pos is the camera-ray
-	                // hit point in world space — no reconstruct_object_position needed.
-	                world_pos = ray->origin() + ray->direction() * depth;
-
-	                Float2 screen_uv_gs = (make_float2(coord) + 0.5f) / make_float2(resolution);
-	                surface = resolve_surface_from_instance(
-	                    resolver, vertex_bindless, tex_bindless,
-	                    inst_data, prim_id_sp, bary_sp,
-	                    scene.material_buffer, wo,
-	                    scene.instance_transform_buffer.read(inst_id),
-	                    0.0f, screen_uv_gs, resolution.x, resolution.y, inst_id);
-#if NT_ENABLE_PROCEDURAL
-	                };
-#endif
-
-	                // Blend-rolled-opaque reclass (see Shading.h).
-	                reclass_blend_rolled_opaque(surface, is_glass_sp);
-
-
-	                // Hoist bsdf_mis for spatial reuse p_hat (single construction per pixel)
-                        MaterialBSDF bsdf_mis = surface.make_bsdf();
-                        // Glass attenuation (hoisted before neighbor loop, gated on is_glass)
-	                Float glass_att_s = ite(is_glass_sp, luminance(glass_throughput.read(coord).xyz()), 1.0f);
+	                Bool surface_resolved = def(false);
+	                Float glass_att_s = def(1.0f);
 
 	                // Spatial reuse: try merge with K random disk neighbors
-	                // Golden-angle spiral + randomized start for well-distributed sampling
-	                // gi_spatial_count is a runtime UInt so DXC can't unroll the
-	                // loop below (same fix as DI commit 29b6cda). kGiSpatialNeighborCount
-	                // remains the compile-time MAX the runtime value must not exceed.
+	                // gi_spatial_count is a runtime UInt so DXC can't unroll the loop
+	                // below. kGiSpatialNeighborCount remains the compile-time MAX the
+	                // runtime value must not exceed.
 	                const UInt gi_spatial_count = p.giSpatialNeighborCount;
 	                UInt gi_spatial_radius = p.giSpatialRadius;
 	                constexpr float golden_angle = 2.39996322973f; // pi * (3 - sqrt(5))
 
-	                // Per-pixel per-frame random offset to break correlation
 	                UInt base_seed = util::xxhash32(make_uint2(pixel_index, frame_count));
 	                Float angle_offset = util::uniform_uint_to_float(base_seed) * 6.28318530718f;
 
-	                // Bias-correction tracking (Tier 3 BASIC).
 	                UInt    input_M_sp         = r->M();
-	                Int     selected_neighbor  = def(-1);  // -1 = input won, 0..3 = neighbor n won
-	                UInt    cached_mask        = def(0u);  // Option B: bit n set = neighbor n passed all filters + merged
+	                Int     selected_neighbor  = def(-1);
+	                UInt    cached_mask        = def(0u);
 
 	                // Initialize streaming accumulator via cross-form identity:
 	                // weight_sum_post_finalize * M * target_pdf = raw_input.
@@ -1811,17 +1873,18 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                UInt   M_acc = r->M();
 
 	                $for(n, 0u, gi_spatial_count) {
-	                    // Golden-angle rotation gives well-separated directions
 	                    Float angle = angle_offset + cast<float>(n) * golden_angle;
-	                    // Stratified radius: each neighbor covers its own ring
 	                    UInt r_seed = util::xxhash32(make_uint2(base_seed, n + 200u));
 	                    Float r_disk = sqrt(Expr{ (cast<float>(n) + util::uniform_uint_to_float(r_seed)) / cast<float>(gi_spatial_count) }) * cast<float>(gi_spatial_radius);
 
 	                    Int nc_x = cast<Int>(coord.x) + cast<Int>(r_disk * cos(angle));
 	                    Int nc_y = cast<Int>(coord.y) + cast<Int>(r_disk * sin(angle));
-
-	                    //Bool valid = nc_x >= 0 & nc_x < cast<Int>(resolution.x)
-	                    //           & nc_y >= 0 & nc_y < cast<Int>(resolution.y);
+	                    // Checkerboard: snap to the neighbour's ACTIVE pixel (same
+	                    // 2-px pair, current frame's field); bounds check below
+	                    // tests the snapped coordinate.
+	                    // BISECT(t1b-GI-snap): snap disabled for the crash hunt
+	                    // if (_checkerboard)
+	                    //     nc_x = (nc_x & ~1) | ((nc_y + cast<Int>(cbField)) & 1);
 
 	                    $if(Expr{ nc_x >= 0 & nc_x < cast<Int>(resolution.x)
 	                            & nc_y >= 0 & nc_y < cast<Int>(resolution.y) }) {
@@ -1842,15 +1905,13 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 
 	                        Bool n_is_glass = (n_vis.y >> 31u) != 0u;
 	                        Bool n_is_proc  = ((n_vis.y >> 29u) & 1u) > 0u;
-	                        // Gap D: spatial cross-instance material-similarity gate.
-	                        // Mirrors RTXDI RAB_AreMaterialsSimilar. Pools variance from
-	                        // neighbor surfaces under high-contrast lighting (carpet +
-	                        // strong local light).
+	                        // Spatial cross-instance material-similarity gate. Mirrors RTXDI
+	                        // RAB_AreMaterialsSimilar. Pools variance from neighbor surfaces
+	                        // under high-contrast lighting (carpet + strong local light).
 	                        Bool same_material = (n_vis.x == inst_id);
-	                        // Procedural current or neighbor: skip lookup (not in instance_buffer).
 	                        $if(!same_material & !is_procedural_gi_sp & !n_is_proc & n_vis.x != ~0u) {
-	                            UInt4 n_inst_data = scene.instance_buffer.read(n_vis.x);
-	                            Float3 n_key = scene.sim_key_buffer.read(Expr{ n_inst_data.y & 0xFFu });
+	                            UInt4 n_inst_data = instance_buffer.read(n_vis.x);
+	                            Float3 n_key = sim_key_buffer.read(Expr{ n_inst_data.y & 0xFFu });
 	                            same_material = are_materials_similar_keys(
 	                                n_key, cur_key_cache_sp,
 	                                p.giMatSimRoughness, p.giMatSimF0, p.giMatSimAlbedo);
@@ -1858,6 +1919,54 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                        Bool similar = same_material & (depth_diff < p.spatialDepthThresh) & (!n_is_glass);
 
 	                        $if(similar) {
+	                            // P23f: lazy center resolve at the first gate-passing tap.
+	                            $if(!surface_resolved) {
+#if NT_ENABLE_PROCEDURAL
+	                                $if(is_procedural_gi_sp) {
+	                                    // Recompute bary at unjittered pixel center for stable texture sampling.
+	                                    auto gisp_ray_unjit = camera->generate_ray(Expr{
+	                                        (make_float2(coord) + 0.5f) / make_float2(resolution) * 2.0f - 1.0f - camera->jitter
+	                                    });
+	                                    bary_sp = reconstruct_unjittered_bary_procedural(
+	                                        proc_bindless, inst_id, prim_id_sp, bary_sp,
+	                                        gisp_ray_unjit->origin(), gisp_ray_unjit->direction());
+	                                    surface = resolve_procedural_surface_textured(
+	                                        resolver, proc_bindless, tex_bindless,
+	                                        inst_id, prim_id_sp, world_pos, wo,
+	                                        material_buffer,
+	                                        bary_sp,
+	                                        cast<Float>(frame_count),
+	                                        Expr{ (make_float2(coord) + 0.5f) / make_float2(resolution) },
+	                                        resolution.x, resolution.y
+	                                        #if NT_ENABLE_RAYCONES
+	                                        , cone_apply_lod_bias(gbuf_ray_cone.read(coord).x, tex_lod_bias)
+	                                        #endif
+	                                        );
+	                                } $else {
+#endif
+	                                // is_glass_sp is excluded by the outer spatial gate, so this
+	                                // is always the non-glass ray-eqn path.
+	                                Float2 screen_uv_gs = (make_float2(coord) + 0.5f) / make_float2(resolution);
+	                                surface = resolve_surface_from_instance(
+	                                    resolver, vertex_bindless, tex_bindless,
+	                                    inst_data, prim_id_sp, bary_sp,
+	                                    material_buffer, wo,
+	                                    instance_transform_buffer.read(inst_id),
+	                                    cast<Float>(frame_count), screen_uv_gs, resolution.x, resolution.y, inst_id
+	                                    #if NT_ENABLE_RAYCONES
+	                                    , cone_apply_lod_bias(gbuf_ray_cone.read(coord).x, tex_lod_bias)
+	                                    #endif
+	                                    );
+#if NT_ENABLE_PROCEDURAL
+	                                };
+#endif
+	                                    reclass_blend_rolled_opaque(surface, is_glass_sp);
+	                                    surface_resolved = def(true);
+	                            };
+	                            // P23f: construction is free (pure expression DAG, emits no IR) —
+	                            // built per gated tap, mirroring the temporal kernel.
+	                            MaterialBSDF bsdf_mis = surface.make_bsdf();
+
 	                            Float3 n_ns = denoise_normal.read(nc_uint).xyz();
 	                            Float normal_dot = luisa::compute::dot(surface.ns, n_ns);
 
@@ -1879,7 +1988,6 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                        sp_freshness = luisa::compute::saturate(1.0f - (sp_logRatio - 1.0f) / 2.0f);
 	                                    };
 
-	                                    // Evaluate p_hat for neighbor's sample at current position
 	                                    Float3 sample_pos = nr->pos();
 	                                    Float3 sample_nrm = nr->nrm();
 	                                    Float3 sample_rad = nr_rad;
@@ -1888,46 +1996,42 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                    Float3 wi = to_sample * rsqrt(max(dot(to_sample, to_sample), 1e-6f));
 
 
-	                                    Float p_hat_new = gi_evaluate_p_hat(
-                                        bsdf_mis,
-                                        wo, wi, surface.ns, sample_rad);
+	                                    // P23a: the Jacobian and the neighbor roughness band need
+	                                    // only wi — hoist them above the p̂ BSDF evaluation; taps
+	                                    // they reject never consume p̂. Pure reorder: identical values.
+	                                    Float2 n_ndc = (make_float2(nc_uint) + 0.5f) / make_float2(resolution) * 2.0f - 1.0f;
+	                                    auto   n_ray = camera->generate_ray(n_ndc);
+	                                    Float3 n_world_pos = n_ray->origin() + n_ray->direction() * n_depth;
 
-	                                    // Apply glass attenuation (hoisted before loop)
-	                                    p_hat_new = p_hat_new * glass_att_s;
+	                                    Float jacobian = gi_geometric_jacobian(
+	                                        world_pos, n_world_pos, sample_pos, sample_nrm);
 
-	                                    $if(p_hat_new > 0.0f & sp_freshness > 0.01f) {
-	                                        // Geometric Jacobian (RTXDI-style, ReSTIR GI paper Eq.11)
-	                                        // Reconstruct neighbor world position from same-frame camera
-	                                        Float2 n_ndc = (make_float2(nc_uint) + 0.5f) / make_float2(resolution) * 2.0f - 1.0f;
-	                                        auto   n_ray = camera->generate_ray(n_ndc);
-	                                        Float3 n_world_pos = n_ray->origin() + n_ray->direction() * n_depth;
+	                                    Float n_rough_dec = cast<Float>(nr->roughness()) / 63.0f;
+	                                    Bool n_rough_ok = luisa::compute::abs(n_rough_dec - surface.roughness) < p.giRoughnessInvalidationThresh;
+	                                    $if(jacobian > 0.0f & n_rough_ok & sp_freshness > 0.01f) {
+	                                        Float p_hat_new = gi_evaluate_p_hat(
+	                                            bsdf_mis,
+	                                            wo, wi, surface.ns, sample_rad);
 
-	                                        Float jacobian = gi_geometric_jacobian(
-	                                            world_pos, n_world_pos, sample_pos, sample_nrm);
+	                                        p_hat_new = p_hat_new * glass_att_s;
 
-                                        // Pdf-ratio gate (matches the temporal kernel's
-                                        // flag-off p_hat-ratio gate; the flag-on temporal
-                                        // path uses the geometric J band alone).
-                                        // Without this, a neighbor whose selected sample has very low
-	                                        // target_pdf (high weight_sum post-finalize) dominates the merge
-	                                        // when current's surface sees the same sample at much higher pdf.
-	                                        // Result: high weight_sum propagates along seams (the "GI flushes
-	                                        // along edge seam" artifact). Temporal already has this gate;
-	                                        // spatial was missing it — the asymmetry IS the bug.
-	                                        Float pdf_ratio_s = p_hat_new / max(nr.target_pdf, 1e-6f);
-	                                        Float log_pdf_ratio_s = luisa::compute::abs(luisa::compute::log2(max(pdf_ratio_s, 1e-6f)));
-	                                        Float pdf_ratio_weight_s = luisa::compute::saturate(1.0f - log_pdf_ratio_s / 4.0f);
+	                                        $if(p_hat_new > 0.0f) {
+                                        // Pdf-ratio gate (matches the temporal kernel's flag-off
+                                        // p_hat-ratio gate; the flag-on temporal path uses the geometric J
+                                        // band alone). Without this, a neighbor whose selected sample has
+                                        // very low target_pdf (high weight_sum post-finalize) dominates the
+                                        // merge when current's surface sees the same sample at much higher
+                                        // pdf.
+	                                            Float pdf_ratio_s = p_hat_new / max(nr.target_pdf, 1e-6f);
+	                                            Float log_pdf_ratio_s = luisa::compute::abs(luisa::compute::log2(max(pdf_ratio_s, 1e-6f)));
+	                                            Float pdf_ratio_weight_s = luisa::compute::saturate(1.0f - log_pdf_ratio_s / 4.0f);
 
-	                                        Float n_rough_dec = cast<Float>(nr->roughness()) / 63.0f;
-	                                        Bool n_rough_ok = luisa::compute::abs(n_rough_dec - surface.roughness) < p.giRoughnessInvalidationThresh;
-	                                        $if(jacobian > 0.0f & n_rough_ok & pdf_ratio_weight_s > 0.01f) {
-	                                            // RTXDI combine: targetPdf (includes geometric jacobian)
-	                                            // * weightSum * M. nr.weight_sum is post-finalize.
-	                                            // Multiplied by pdf_ratio_weight_s to smoothly reject
-	                                            // BRDF-shifted merges (pdf ratio > 16 or < 1/16 → weight = 0).
-	                                            Float w_neighbor = p_hat_new * jacobian * nr.weight_sum
-	                                                         * cast<Float>(nr->M()) * sp_freshness
-	                                                         * pdf_ratio_weight_s;
+	                                            $if(pdf_ratio_weight_s > 0.01f) {
+	                                                // nr.weight_sum is post-finalize (OFF-mode finalize at write) — the
+	                                                // combine folds the domain conversion.
+	                                                Float w_neighbor = p_hat_new * jacobian * nr.weight_sum
+	                                                             * cast<Float>(nr->M()) * sp_freshness
+	                                                             * pdf_ratio_weight_s;
 	                                            Float w_sum_merged = w_acc + w_neighbor;
 
 	                                            Float threshold = w_neighbor / max(w_sum_merged, 1e-10f);
@@ -1958,20 +2062,24 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                            w_acc = min(w_sum_merged * w_scale, p.giWSumCap);
 	                                            M_acc = M_spatial_capped;
 
-	                                                // Option B: mark this neighbor for second pass.
 	                                                cached_mask = cached_mask | (1u << cast<UInt>(n));
-	                                        };
-	                                    };
+	                                            };  // P23a: pdf-ratio weight gate
+	                                        };  // P23a: p_hat > 0
+	                                    };  // P23a: jacobian + rough + freshness
 	                                };
 	                            };
 	                        };
 	                    };
 	                };
 
-	                // Commit accumulators to r before finalize.
 	                r.weight_sum = w_acc;
 	                r->set_M(M_acc);
-	                r->set_roughness(cast<UInt>(luisa::compute::saturate(surface.roughness) * 63.0f + 0.5f));
+	                // P23f: the roughness encoding is texel-identical across all three
+	                // GI kernels — skipping it for never-resolved pixels leaves the
+	                // upstream (temporal/initial) value in the reservoir, the same bytes.
+	                $if(surface_resolved) {
+	                    r->set_roughness(cast<UInt>(luisa::compute::saturate(surface.roughness) * 63.0f + 0.5f));
+	                };
 
 	                // BASIC bias correction (RTXDI-BASIC, SpatialResampling.hlsli:122-180).
 	                // 2nd-loop piSum MIS: re-resolve each merged neighbor's surface,
@@ -1983,16 +2091,12 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                $if(tier3BiasCorrectionEnabled != 0u) {
 	                    Float piSum = cast<Float>(input_M_sp) * r.target_pdf;
 	                    Float pi    = r.target_pdf;  // default: input won
-	                    // Divergence tracking across input pdf and all merged neighbor ps_n.
 	                    Float max_ps_s = r.target_pdf;
 	                    Float min_ps_s = r.target_pdf;
-	                    // Winner is read-only in this pass -- cache decoded pos/rad once.
 	                    Float3 r_pos_cached = r->pos();
 	                    Float3 r_rad_cached = r->rad();
 
 	                    $for(n, 0u, gi_spatial_count) {
-	                        // Option B: skip neighbors that did not merge in first pass.
-	                        // cached_mask bit n set implies in-bounds + similar + normal + valid + non-proc.
 	                        UInt bit_n = 1u << cast<UInt>(n);
 	                        $if((cached_mask & bit_n) != 0u) {
 	                            Float angle_n = angle_offset + cast<float>(n) * golden_angle;
@@ -2011,13 +2115,10 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 
 	                            Var<GIReservoir> nr_n = gi_reservoir_input.read(n_pixel_n);
 
-	                            // Resolve neighbor surface in current frame
 	                            Float2 n_ndc_n = (make_float2(nc_uint_n) + 0.5f) / make_float2(resolution) * 2.0f - 1.0f;
 	                            auto   n_ray_n = camera->generate_ray(n_ndc_n);
 	                            Float3 n_world_pos_n = n_ray_n->origin() + n_ray_n->direction() * n_depth_n;
 	                            Float3 n_wo_n = -normalize(n_ray_n->direction());
-	                            // Mesh-only read; procedural neighbors resolve from the
-	                            // proc instance buffers instead (branch below).
 	                            UInt4   n_inst_data_n = def(make_uint4(0u));
 	                            Float2  n_screen_uv_n = (make_float2(nc_uint_n) + 0.5f) / make_float2(resolution);
 	                            UInt    n_prim_n = n_vis_n.y & 0x3FFFFFFFu;
@@ -2030,26 +2131,32 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                                n_surface_n = resolve_procedural_surface_textured(
 	                                    resolver, proc_bindless, tex_bindless,
 	                                    n_vis_n.x, n_prim_n, n_world_pos_n, n_wo_n,
-	                                    scene.material_buffer, n_bary_n,
-	                                    0.0f, n_screen_uv_n, resolution.x, resolution.y);
+	                                    material_buffer, n_bary_n,
+	                                    cast<Float>(frame_count), n_screen_uv_n, resolution.x, resolution.y
+	                                    #if NT_ENABLE_RAYCONES
+	                                    , cone_apply_lod_bias(gbuf_ray_cone.read(nc_uint_n).x, tex_lod_bias)
+	                                    #endif
+	                                    );
 	                            }
 	                            $else {
 #endif
-	                                n_inst_data_n = scene.instance_buffer.read(n_vis_n.x);
+	                                n_inst_data_n = instance_buffer.read(n_vis_n.x);
 	                                n_surface_n = resolve_surface_from_instance(
 	                                    resolver, vertex_bindless, tex_bindless,
 	                                    n_inst_data_n, n_prim_n, n_bary_n,
-	                                    scene.material_buffer, n_wo_n,
-	                                    scene.instance_transform_buffer.read(n_vis_n.x),
-	                                    0.0f, n_screen_uv_n, resolution.x, resolution.y, n_vis_n.x);
+	                                    material_buffer, n_wo_n,
+	                                    instance_transform_buffer.read(n_vis_n.x),
+	                                    cast<Float>(frame_count), n_screen_uv_n, resolution.x, resolution.y, n_vis_n.x
+	                                    #if NT_ENABLE_RAYCONES
+	                                    , cone_apply_lod_bias(gbuf_ray_cone.read(nc_uint_n).x, tex_lod_bias)
+	                                    #endif
+	                                    );
 #if NT_ENABLE_PROCEDURAL
 	                            };
 #endif
-	                            // Blend-rolled-opaque reclass (see Shading.h) — neighbor glass bit.
 	                            reclass_blend_rolled_opaque(
 	                                n_surface_n, Expr{ (n_vis_n.y >> 31u) > 0u });
 
-	                            // Winner's pdf at this neighbor's surface
                             MaterialBSDF n_bsdf_n = n_surface_n.make_bsdf();
 	                            Float3 to_sample_n = r_pos_cached - n_world_pos_n;
 	                            Float3 wi_n = to_sample_n * rsqrt(Expr{ max(dot(to_sample_n, to_sample_n), 1e-6f) });
@@ -2066,19 +2173,17 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                        };
 	                    };
 
-	                    // Divergence gate: skip when all pdfs (input + neighbors) too similar.
 	                    Float pdf_ratio_s = max_ps_s / max(min_ps_s, 1e-6f);
 	                    Bool  diverged_s = pdf_ratio_s >= p.giBiasCorrectionDivergenceThresh;
 
 	                    $if(piSum > 1e-10f & diverged_s) {
-	                        // RTXDI-faithful BASIC finalize: pi / (selectedTargetPdf * piSum).
+	                        // RTXDI-faithful BASIC finalize; finalize_gi guards the zero denominator matching RTXDI.
 	                        finalize_gi(r, pi, r.target_pdf * piSum);
 	                        r.weight_sum = min(r.weight_sum, p.giWSumCap);  // app-specific re-cap
 	                        bias_corrected_s = def(true);
 	                    };
 	                };
 
-                // OFF-mode finalize (also fallback if BASIC skipped above).
                 $if(!bias_corrected_s) {
                     finalize_gi(r, 1.0f,
                                cast<Float>(r->M()) * max(r.target_pdf, 1e-6f));
@@ -2151,7 +2256,6 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	            Shared<uint>  shared_warp_v(8u);
 
 	            // All threads in half-res dispatch are active checkerboard pixels
-	            //Bool is_active = inBounds;
 
 	            Var<GIReservoir> r;
 	            $if(in_bounds) {
@@ -2181,7 +2285,6 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	            Float warp_total_w = warp_active_sum(contrib);
 	            UInt  warp_total_v = warp_active_sum(ite(valid, 1u, 0u));
 
-	            // Lane 0 writes per-warp result to shared memory (8 entries, 64 bytes)
 	            $if(lane_id == 0u) {
 	                shared_warp_w[warp_id] = warp_total_w;
 	                shared_warp_v[warp_id] = warp_total_v;
@@ -2203,9 +2306,6 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	            // warp_active_sum broadcasts the total to every lane directly
 	            Float avg_w = total_w / max(cast<float>(total_v), 1.0f);
 
-	            // Outlier test runs everywhere including screen edges. OOB threads
-	            // already have valid=false from the in_bounds gate above, so they
-	            // never enter this branch.
 	            Float multiplier = 10.0f / max(strength, 1e-6f) - 9.0f;
 	            Bool outlier = valid & (contrib > avg_w * multiplier);
 	            // RTXDI 3.1 fireflyReplacementFilter: when decorrelation is
@@ -2224,12 +2324,20 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                };
 	            };
 
-	            gi_reservoir_buffer.write(pixel_index, r);
+	            // P23b: r changes only under the outlier kill above — skip the
+	            // 32 B reservoir write-back for every non-outlier pixel (~59 MB
+	            // per frame at 1440p carries no information). Under
+	            // firefly_replace the reservoir is never touched; the flag
+	            // texture carries the state. The buffer already holds the values
+	            // non-outliers would write back.
+	            $if(outlier & (firefly_replace == 0u)) {
+	                gi_reservoir_buffer.write(pixel_index, r);
+	            };
 	        });
 
 	        //==========================================================================
 	        // Stagnancy Smoothing (RTXDI 3.1 RTXDI_PTComputeSmoothedDuplicationMap
-	        // adaptation; docs/rtxdi31_cgns_decorrelation_plan.md)
+	        // adaptation)
 	        //==========================================================================
 	        _stagnancySmoothShader = device.compile<2>([&](
 	            BufferVar<GIParams> params,
@@ -2258,7 +2366,7 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	            if (_checkerboard) {
 	                coord = make_uint2(rsv.x << 1u, rsv.y);
 	                coord.x = coord.x + ((coord.y + cbField) & 1u);
-	                resolution = make_uint2(rsv_res.x * 2u, rsv_res.y);
+	                resolution = make_uint2(min(rsv_res.x * 2u, gbuf_vis.size().x), rsv_res.y);
 	            } else {
 	                coord = rsv;
 	                resolution = rsv_res;
@@ -2273,8 +2381,6 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	                saturate(cast<Float>(r->age()) / max(cast<Float>(p.giMaxAge), 1.0f)),
 	                0.0f);
 
-	            // Reprojection into the previous frame via the NDC motion
-	            // vector (same convention as the GI temporal pass).
 	            Float2 ndc     = (make_float2(coord) + 0.5f) / make_float2(resolution) * 2.0f - 1.0f;
 	            Float2 motion  = gbuf_bary_motion.read(coord).zw();
 	            Float2 prev_uv = (ndc + motion + 1.0f) * 0.5f;
@@ -2305,10 +2411,9 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 
 	            Float smoothed = def(current);
 	            $if(prev_valid) {
-	                // 5x5 a-trous box (step 2) around the reprojected tap,
-	                // uniform weights, in-bounds normalized (ref
-	                // DuplicationMap.hlsli:47-107). Static taps — no dynamic
-	                // indexing, tiny body (no DXC unroll hazard).
+	                // 5x5 a-trous box (step 2) around the reprojected tap (ref
+	                // DuplicationMap.hlsli:47-107). Static taps — no dynamic indexing,
+	                // tiny body (no DXC unroll hazard).
 	                Float prev_sum    = def(0.0f);
 	                Float weight_sum  = def(0.0f);
 	            for (int dy = -2; dy <= 2; ++dy) {
@@ -2337,16 +2442,19 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	        //==========================================================================
 	        _zeroFloatImageShader = device.compile<2>([&](
 	            ImageFloat img,
-	            UInt count
+	            UInt width,
+	            UInt height
 	            ) noexcept {
 	            set_name("GI_ZeroFloatImage");
 	            set_block_size(16u, 16u, 1u);
-	            UInt idx = dispatch_id().x + dispatch_id().y * dispatch_size().x;
-	            $if(idx < count) {
+	            // Per-coordinate guard: dispatch_size().x is the backend-padded
+	            // width, so an idx<count guard on the flattened id lets pad
+	            // columns write outside the image.
+	            $if(dispatch_id().x < width & dispatch_id().y < height) {
 	                img.write(dispatch_id().xy(), make_float4(0.0f));
 	            };
 	        });
-	        } // end resolverOnly gate (BoilingFilterGI + stagnancy smoothing)
+	        }
 
 		}
 	//==========================================================================
@@ -2354,6 +2462,19 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	//==========================================================================
 
 	void PassGI::createImages(luisa::compute::Device& device, uint width, uint height) {
+		// Retire the previous generation (no-ops on first allocation): the
+		// reservoir buffers are read by the previous frame's temporal pass.
+		GpuGraveyard::instance().retire(std::move(_giResBuf[0]));
+		GpuGraveyard::instance().retire(std::move(_giResBuf[1]));
+		GpuGraveyard::instance().retire(std::move(_giResBufHalf[0]));
+		GpuGraveyard::instance().retire(std::move(_giResBufHalf[1]));
+		GpuGraveyard::instance().retire(std::move(_giReservoirBufferFull));
+		GpuGraveyard::instance().retire(std::move(_giInitialSnapshot));
+		GpuGraveyard::instance().retire(std::move(_giParamsBuf));
+		for (auto& tex : _giStagnancy)
+			GpuGraveyard::instance().retire(std::move(tex));
+		GpuGraveyard::instance().retire(std::move(_giFireflyFlag));
+
 		uint rsv_w = _checkerboard ? (width + 1u) / 2u : width;
 		uint pixel_count = rsv_w * height;
 		_giResBuf[0] = device.create_buffer<GIReservoir>(pixel_count);
@@ -2382,15 +2503,15 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 
 	void PassGI::zeroInitBuffers() {
 		// Recreated buffers contain recycled-heap bytes; is_valid()==M()>0
-		// treats garbage as a live reservoir with a wild sample position, which
-		// GI temporal/spatial and shade turn into degenerate rays (resize-TDR
-		// root cause 2026-09-16). Zeroed == M()==0 == invalid == "no history".
+		// treats garbage as a live reservoir with a wild sample position,
+		// which GI temporal/spatial and shade turn into degenerate rays.
+		// Zeroed == M()==0 == invalid == "no history".
 		if (!_giResBuf[0] || !_zeroGIReservoirShader) return;
 		auto zero = [&](luisa::compute::Buffer<GIReservoir>& buf,
 		                luisa::compute::CommandList& cl) {
 			auto count = static_cast<luisa::uint>(buf.size());
 			cl << _zeroGIReservoirShader(buf, count)
-			      .dispatch((count + 255u) / 256u);
+			      .dispatch(count);
 		};
 	auto cl = luisa::compute::CommandList::create();
 	zero(_giResBuf[0], cl);
@@ -2402,11 +2523,10 @@ $if(!hit->miss() & Expr{ hit.inst != receiver_id }) {
 	// Stagnancy pair + firefly flag: garbage reads would fabricate high
 	// decorrelation probabilities on the first frames after a resize.
 	if (_stagnancyWidth != 0u && _zeroFloatImageShader) {
-		uint count = _stagnancyWidth * _stagnancyHeight;
 		auto zero_img = [&](luisa::compute::Image<float>& img,
 		                    luisa::compute::CommandList& cl2) {
-			cl2 << _zeroFloatImageShader(img, count)
-			       .dispatch((_stagnancyWidth + 15u) / 16u, (_stagnancyHeight + 15u) / 16u);
+			cl2 << _zeroFloatImageShader(img, _stagnancyWidth, _stagnancyHeight)
+			       .dispatch(_stagnancyWidth, _stagnancyHeight);
 		};
 		zero_img(_giStagnancy[0], cl);
 		zero_img(_giStagnancy[1], cl);
@@ -2431,7 +2551,6 @@ void PassGI::release() {
 	// PassGI::_populateGiParams
 	//==========================================================================
 	void PassGI::_populateGiParams(luisa::compute::CommandList& cmdlist) noexcept {
-		// FPS-aware accumulation: overwrite _giMaxAge in place from giAccumulationTime.
 		if (_giAccumulationTimeEnabled) {
 			float fps = util::clampSmoothedFps(
 				ci::app::getWindow()->getApp()->getAverageFps());
@@ -2452,7 +2571,6 @@ void PassGI::release() {
 		_giParamsCpu.giBiasCorrectionDivergenceThresh = _giBiasCorrectionDivergenceThresh;
 		_giParamsCpu.spatialNormalThresh            = _spatialNormalThresh;
 		_giParamsCpu.spatialDepthThresh             = _spatialDepthThresh;
-		_giParamsCpu.giTier3BiasCorrectionEnabled   = _giTier3BiasCorrectionEnabled ? 1u : 0u;
 		_giParamsCpu.giSuppressAwayFromLight        = _giSuppressAwayFromLight ? 1u : 0u;
 		_giParamsCpu.giSuppressAwayFromLightThresh  = _giSuppressAwayFromLightThresh;
 		_giParamsCpu.giFreshnessKnee                = _giFreshnessKnee;
@@ -2472,42 +2590,49 @@ void PassGI::release() {
 		uint dh = _giHalfRes ? _halfHeight : ctx.height;
 		// Checkerboard halving only for full-res dispatch (half-res initial fills entire buffer)
 		if (_checkerboard && !_giHalfRes) dw = (dw + 1u) / 2u;
-		auto& buf = _giHalfRes ? halfReservoirBuffer() : _giResBuf[_giResIdx];
+		// P23d: full-res writes the snapshot directly — the temporal kernel
+		// reads it from there and shade keeps consuming it for initial-vs-
+		// final MIS; the snapshotInitial copy pass is gone. Half-res has no
+		// snapshot (MIS deferred) and keeps the in-place write.
+		auto& buf = _giHalfRes ? halfReservoirBuffer() : _giInitialSnapshot;
 		cmdlist << _giInitialShader(
 			_giParamsBuf,
 			buf,
 			ctx.gbufDepth, ctx.gbufVis, ctx.gbufBaryMotion,
 			ctx.seedImage,
+			ctx.frameCount,
 			ctx.geometry.tlas(),
 			ctx.camera,
-			SceneGeometryResources{ geom.instance_buffer(), geom.instance_transform_buffer(), geom.instance_transform_prev_buffer(), ctx.materialPool.buffer(), ctx.materialPool.simKeyBuffer() },
+			*ctx.engineBindless,
+			ls.triangle_buffer(),
+			ctx.geometry.instance_buffer(), ctx.geometry.instance_transform_buffer(), ctx.materialPool.buffer(),
+			SceneGeometryParams{ ctx.texLodBias }, ctx.gbufRayCone,
 			geom.vertex_bindless(),
 			ctx.materialPool.textures(),
-			LightSamplingResources{ ls.triangle_buffer(), ls.vertex_buffer(),
-			    ls.alias_table(), ls.emissive_triangle_count(),
-			    ls.total_power_inv(), ls.emissive_count_inv(),
-			    ls.instance_to_light_base() },
-			EnvLightResources{ ls.envmap_image(), ls.env_cdf_marginal(),
-			    ls.env_cdf_conditional(), ls.env_integral(),
-			    ls.env_width(), ls.env_height(),
-			    ls.env_rotation_matrix() },
+			LightSamplingParams{ ls.emissive_triangle_count(), ls.total_power_inv(), ls.emissive_count_inv() },
+			EnvLightParams{ ls.env_integral(), ls.env_integral_excl(),
+                ls.env_sun_stream_valid() ? 1u : 0u,
+                ls.env_sun_dir_local(), ls.env_sun_cos_radius(), ls.env_sun_inv_omega(),
+                ls.env_width(), ls.env_height(), ls.env_rotation_matrix() },
+#if GI_INITIAL_ENV_CANDIDATES
+            ls.envmap_image(),
 			ls.env_exposure(),
 			*_presampleEnvTilesPtr,
 			_presampleEnvTotalEntries,
+#endif
 			ctx.cbField,
 			ctx.glassThroughput,
 			// oneBounce/giScale/hasTransparentShadowCasters/sharcQueryOn are
-			// compile-time baked (see compileImpl) — no longer passed here.
+			// compile-time baked (see compileImpl).
 			_giSuppressAwayFromLight ? 1u : 0u,
 			_giSuppressAwayFromLightThresh
 #if NT_ENABLE_PROCEDURAL
 	        , *_procBindlessPtr
 #endif
 #if NT_ENABLE_SHARC
-			// Phase-2 query bindings (wired by Pipeline after PassSharc
-			// createResources — same lifetime assumption as the presample
-			// tiles above). Query runs only when the cache is maintained
-			// AND the A/B toggle is on.
+			// Query bindings (wired by Pipeline after PassSharc createResources
+			// — same lifetime assumption as the presample tiles above). Query
+			// runs only when the cache is maintained.
 			, *_sharcParamsPtr, *_sharcEntriesPtr, *_sharcResolvedPtr,
 			*_sharcQueryStatsPtr
 #endif
@@ -2520,26 +2645,31 @@ void PassGI::release() {
 
 	void PassGI::renderTemporal(luisa::compute::CommandList& cmdlist, const FrameContext& ctx) {
 		auto& geom = ctx.geometry;
-		// Half-res mode: temporal runs on the half-res pair (dense packing, no
-		// checkerboard) with the half-res history as prev.
 		auto& cur  = _giHalfRes ? halfReservoirBuffer()      : reservoirBuffer();
 		auto& prev = _giHalfRes ? halfReservoirPrevBuffer()  : reservoirPrevBuffer();
+		// P23d: the initial estimate now lives in the snapshot (renderInitial
+		// writes it directly, full-res). Half-res keeps the in-place path —
+		// the kernel's baked giScale arm reads cur there, so the binding is
+		// cur itself (never dereferenced for the read in that specialization).
+		auto& snap = _giHalfRes ? halfReservoirBuffer() : initialSnapshotBuffer();
 		uint dw = _giHalfRes ? _halfWidth  : (_checkerboard ? (ctx.width + 1u) / 2u : ctx.width);
 		uint dh = _giHalfRes ? _halfHeight : ctx.height;
 		cmdlist << _giTemporalReuseShader(
 			_giParamsBuf,
 			cur,
+			snap,
 			prev,
 			ctx.gbufDepth, ctx.gbufVis, ctx.gbufBaryMotion,
 			ctx.frameCount,
 			ctx.camera,
-			SceneGeometryResources{ geom.instance_buffer(), geom.instance_transform_buffer(), geom.instance_transform_prev_buffer(), ctx.materialPool.buffer(), ctx.materialPool.simKeyBuffer() },
+			*ctx.engineBindless,
+			ctx.geometry.instance_buffer(), ctx.geometry.instance_transform_buffer(), ctx.materialPool.buffer(),
+			SceneGeometryParams{ ctx.texLodBias }, ctx.gbufRayCone,
 			geom.vertex_bindless(),
 			ctx.materialPool.textures(),
 			ctx.cbField,
 			ctx.glassThroughput,
-			ctx.gbufDepthPrev, ctx.gbufVisPrev, ctx.denoiseNormalPrev,
-			_giTier3BiasCorrectionEnabled ? 1u : 0u
+			ctx.gbufDepthPrev, ctx.gbufVisPrev, ctx.denoiseNormalPrev
 			// giScale is compile-time baked (see compileImpl).
 #if NT_ENABLE_PROCEDURAL
 			, *_procBindlessPtr
@@ -2552,7 +2682,6 @@ void PassGI::release() {
 	//==========================================================================
 
 	void PassGI::renderBoiling(luisa::compute::CommandList& cmdlist, const FrameContext& ctx, float strength) {
-		// Half-res mode: boiling runs on the half-res buffer (dense packing).
 		auto& buf = _giHalfRes ? halfReservoirBuffer() : reservoirBuffer();
 		uint dw = _giHalfRes ? _halfWidth  : (_checkerboard ? (ctx.width + 1u) / 2u : ctx.width);
 		uint dh = _giHalfRes ? _halfHeight : ctx.height;
@@ -2584,12 +2713,11 @@ void PassGI::release() {
 			ctx.gbufVis,
 			ctx.gbufDepthPrev,
 			ctx.gbufVisPrev,
-			_giStagnancy[_giStagnancyIdx],   // prev smoothed (read)
-			_giStagnancy[write_idx],         // smoothed out (write)
+			_giStagnancy[_giStagnancyIdx],
+			_giStagnancy[write_idx],
 			ctx.cbField,
-			ctx.accumReset ? 1u : 0u         // history reset -> bootstrap from raw
+			hasTier(ctx.accumResetMask, AccumReset::TemporalGI) ? 1u : 0u
 		).dispatch(_stagnancyWidth, _stagnancyHeight);
-		// Rotate: stagnancyTexture() now returns the freshly written slot.
 		_giStagnancyIdx = write_idx;
 	}
 
@@ -2599,22 +2727,22 @@ void PassGI::release() {
 
 	void PassGI::renderSpatial(luisa::compute::CommandList& cmdlist, const FrameContext& ctx) {
 		auto& geom = ctx.geometry;
-		// Spatial reads from current slot, writes to the other slot (no copy needed)
 		cmdlist << _giSpatialReuseShader(
 			_giParamsBuf,
-			reservoirPrevBuffer(),          // 1: output (write to the free slot)
-			reservoirBuffer(),              // 1: input (read from current slot),
+			reservoirPrevBuffer(),
+			reservoirBuffer(),
 			ctx.gbufDepth, ctx.gbufVis, ctx.gbufBaryMotion,
 			geom.tlas(),
 			ctx.frameCount,
-			SceneGeometryResources{ geom.instance_buffer(), geom.instance_transform_buffer(), geom.instance_transform_prev_buffer(), ctx.materialPool.buffer(), ctx.materialPool.simKeyBuffer() },
+			*ctx.engineBindless,
+			ctx.geometry.instance_buffer(), ctx.geometry.instance_transform_buffer(), ctx.materialPool.buffer(),
+			SceneGeometryParams{ ctx.texLodBias }, ctx.gbufRayCone,
 			geom.vertex_bindless(),
 			ctx.materialPool.textures(),
 			ctx.camera,
 			ctx.cbField,
 			ctx.glassThroughput,
-			ctx.denoiseNormal,
-			_giTier3BiasCorrectionEnabled ? 1u : 0u
+			ctx.denoiseNormal
 #if NT_ENABLE_PROCEDURAL
 			, *_procBindlessPtr
 #endif
@@ -2633,16 +2761,6 @@ void PassGI::release() {
 	}
 
 	//==========================================================================
-	// PassGI::snapshotInitial
-	//==========================================================================
-
-	void PassGI::snapshotInitial(luisa::compute::CommandList& cmdlist) noexcept {
-		// Frozen copy of current reservoirs (post-renderInitial, pre-renderTemporal)
-		// consumed by shade shader for RTXDI-style initial-vs-final MIS.
-		cmdlist << _giInitialSnapshot.copy_from(reservoirBuffer());
-	}
-
-	//==========================================================================
 	// PassGI::renderUpsample
 	//==========================================================================
 
@@ -2653,7 +2771,8 @@ void PassGI::release() {
 			_giReservoirBufferFull,
 			halfReservoirBuffer(),
 			_halfWidth,
-			_halfHeight
+			_halfHeight,
+			width
 		).dispatch(_checkerboard ? (width + 1u) / 2u : width, height);
 	}
 

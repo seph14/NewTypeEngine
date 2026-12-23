@@ -93,13 +93,38 @@ using namespace luisa::compute;
 // Coordinate Frame Helpers (ported from LuisaRender)
 //==============================================================================
 
-/** @brief Create orthonormal basis from normal vector */
-[[nodiscard]] inline Float3x3 make_orthonormal_basis(Float3 n) noexcept {
+// The upstream branch-and-normalize frame (about 35 ALU + an rsqrt). Kept
+// under its own name for the consumers whose weighting is asymmetric in the
+// frame columns — PassSSS's axis picks weight the columns 0.5/0.25/0.25, so
+// a basis change there is not a symmetric re-labeling.
+[[nodiscard]] inline Float3x3 make_orthonormal_basis_upstream(Float3 n) noexcept {
     static Callable impl = [](Float3 normal) noexcept {
         Float3 b1 = ite(abs(normal.y) < 0.999f,
             normalize(cross(normal, luisa::make_float3(0.0f, 1.0f, 0.0f))),
             luisa::make_float3(1.0f, 0.0f, 0.0f));
         Float3 b2 = cross(normal, b1);
+        return make_float3x3(b1, b2, normal);
+    };
+    return impl(n);
+}
+
+// P27i: the Duff et al. 2017 frame ("Building an Orthonormal Basis,
+// Revisited") — 7 ALU, no cross, no normalize, no branch. copysign(1, z)
+// written as an ite so z == +/-0 both resolve (sign(z) would return 0 and
+// divide by sign + z == 0). The 13 BSDF.cpp call sites consume the frame
+// symmetrically (isotropic evaluate rows are bit-identical; sample
+// azimuths reshuffle) — gate class: accumulative statistics.
+[[nodiscard]] inline Float3x3 make_orthonormal_basis(Float3 n) noexcept {
+    static Callable impl = [](Float3 normal) noexcept {
+        Float sign = ite(normal.z >= 0.0f, 1.0f, -1.0f);
+        Float a = -1.0f / (sign + normal.z);
+        Float b = normal.x * normal.y * a;
+        Float3 b1 = make_float3(1.0f + sign * normal.x * normal.x * a,
+                                sign * b,
+                                -sign * normal.x);
+        Float3 b2 = make_float3(b,
+                                sign + normal.y * normal.y * a,
+                                -normal.y);
         return make_float3x3(b1, b2, normal);
     };
     return impl(n);
@@ -193,4 +218,4 @@ using namespace luisa::compute;
     return impl(incident, n, eta);
 }
 
-} // namespace newtype::render
+}

@@ -42,6 +42,27 @@ Float fresnel_dielectric(Expr<float> cos_theta_i, Expr<float> eta_i, Expr<float>
     return impl(cos_theta_i, eta_i, eta_t);
 }
 
+/// P27e: fresnel_dielectric specialized to what every BSDF.cpp call site
+/// satisfies — eta_i = 1 (entering from air) and an absolute cosine. Drops
+/// the entering test, the two ite-selects, the clamp and the abs; the op
+/// sequence for the surviving path is unchanged (same divides, same
+/// association), so entering values are bit-identical. The shared Callable
+/// stays for the genuinely two-sided callers (PassDI, PipelineInit, Shading).
+[[nodiscard]] inline Float fresnel_dielectric_entering_from_air(
+    Expr<float> abs_cos_theta_i, Expr<float> eta_t) noexcept {
+    static Callable impl = [](Float cos_i, Float eta_t) noexcept {
+        auto sin_i = sqrt(max(0.0f, 1.0f - sqr(cos_i)));
+        auto sin_t = 1.0f / eta_t * sin_i;
+        auto cos_t = sqrt(max(0.0f, 1.0f - sqr(sin_t)));
+
+        auto R_parl = (eta_t * cos_i - cos_t) / (eta_t * cos_i + cos_t);
+        auto R_perp = (cos_i - eta_t * cos_t) / (cos_i + eta_t * cos_t);
+
+        return ite(sin_t < 1.0f, (R_parl * R_parl + R_perp * R_perp) * 0.5f, 1.0f);
+    };
+    return impl(abs_cos_theta_i, eta_t);
+}
+
 //==============================================================================
 // GGX Microfacet Distribution
 //==============================================================================
@@ -180,75 +201,59 @@ Float3 eval_iridescence_fresnel(
 Float3 fresnel_conductor(
     Expr<float> c_i, Expr<float3> eta_in, Expr<float3> k_in) noexcept {
     static Callable impl = [](Float c_i, Float3 eta, Float3 k) noexcept {
-        Float  cos_i  = clamp(c_i, 0.0f, 1.0f);
-        Float  sin2_i = max(1.0f - sqr(cos_i), 0.0f);
+        // P27f: algebraic closed form over N = eta + i*k — the complex-step
+        // chain expanded into one |N^2 - sin^2| sqrt and the a/b sqrt pair.
+        // With P = Re(N^2), Q = Im(N^2), w = sqrt(N^2 - sin^2) = a + i*b:
+        //   R_perp = |(c - w) / (c + w)|^2
+        //   R_parl = |(N^2*c - w) / (N^2*c + w)|^2,  F = (R_perp + R_parl)/2
+        // ULP-class vs the complex form (harness rows within a few ULP).
+        Float  cos_i = clamp(c_i, 0.0f, 1.0f);
+        Float3 P = sqr(eta) - sqr(k);
+        Float3 Q = 2.0f * eta * k;
+        Float  sin2 = max(1.0f - sqr(cos_i), 0.0f);
+        Float3 A = P - sin2;
+        Float3 M = sqrt(sqr(A) + sqr(Q));
+        Float3 a = sqrt(max(0.5f * (M + A), 0.0f));
+        Float3 b = sqrt(max(0.5f * (M - A), 0.0f));
 
-        // (eta + i*k)^2 = (eta^2 - k^2) + i*2*eta*k
-        Float3 sq_re   = sqr(eta) - sqr(k);
-        Float3 sq_im   = 2.0f * eta * k;
-        Float3 sq_mag2 = sqr(sq_re) + sqr(sq_im);
+        // R_perp = |(c - a - i*b) / (c + a + i*b)|^2
+        Float3 rq_re = cos_i - a;
+        Float3 rq_im = -b;
+        Float3 dq_re = cos_i + a;
+        Float3 dq_im = b;
+        Float3 rq = (sqr(rq_re) + sqr(rq_im)) / (sqr(dq_re) + sqr(dq_im));
+        // R_parl = |((P + i*Q)*c - w) / ((P + i*Q)*c + w)|^2
+        Float3 ec_re = P * cos_i;
+        Float3 ec_im = Q * cos_i;
+        Float3 np_re = ec_re - a;
+        Float3 np_im = ec_im - b;
+        Float3 dp_re = ec_re + a;
+        Float3 dp_im = ec_im + b;
+        Float3 rp = (sqr(np_re) + sqr(np_im)) / (sqr(dp_re) + sqr(dp_im));
 
-        // sin2_t = sin2_i / (eta + i*k)^2  — complex division
-        Float3 sin2_t_re = sin2_i * sq_re / sq_mag2;
-        Float3 sin2_t_im = -sin2_i * sq_im / sq_mag2;
-
-        // cos_t = sqrt(1 - sin2_t)  — complex sqrt via magnitude/angle
-        Float3 arg_re  = 1.0f - sin2_t_re;
-        Float3 arg_im  = -sin2_t_im;
-        Float3 arg_mag = sqrt(sqr(arg_re) + sqr(arg_im));
-        Float3 ct_re   = sqrt(max(0.5f * (arg_mag + arg_re), 0.0f));
-        Float3 ct_im   = sign(arg_im) * sqrt(max(0.5f * (arg_mag - arg_re), 0.0f));
-
-        // r_parl = (eta*cos_i - cos_t) / (eta*cos_i + cos_t)
-        // (eta + i*k) * cos_i  -> Re = eta*cos_i, Im = k*cos_i  (complex!)
-        Float3 ec_re = eta * cos_i;
-        Float3 ec_im = k     * cos_i;
-        Float3 np_re = ec_re - ct_re;
-        Float3 np_im = ec_im - ct_im;
-        Float3 dp_re = ec_re + ct_re;
-        Float3 dp_im = ec_im + ct_im;
-        Float3 dp_m2 = sqr(dp_re) + sqr(dp_im);
-        Float3 rp_re = (np_re * dp_re + np_im * dp_im) / dp_m2;
-        Float3 rp_im = (np_im * dp_re - np_re * dp_im) / dp_m2;
-
-        // r_perp = (cos_i - eta*cos_t) / (cos_i + eta*cos_t)
-        // (eta + i*k) * (ct_re + i*ct_im)  -> Re = eta*ct_re - k*ct_im, Im = eta*ct_im + k*ct_re
-        Float3 kc_re = eta * ct_re - k * ct_im;
-        Float3 kc_im = eta * ct_im + k * ct_re;
-        Float3 nq_re = cos_i - kc_re;
-        Float3 nq_im = -kc_im;
-        Float3 dq_re = cos_i + kc_re;
-        Float3 dq_im = kc_im;
-        Float3 dq_m2 = sqr(dq_re) + sqr(dq_im);
-        Float3 rq_re = (nq_re * dq_re + nq_im * dq_im) / dq_m2;
-        Float3 rq_im = (nq_im * dq_re - nq_re * dq_im) / dq_m2;
-
-        // F = (|r_par|^2 + |r_perp|^2) / 2
-        return 0.5f * (sqr(rp_re) + sqr(rp_im) + sqr(rq_re) + sqr(rq_im));
+        return 0.5f * (rq + rp);
     };
     return impl(c_i, eta_in, k_in);
 }
 
 Float ggx_distribution(Expr<float3> wh, Expr<float2> alpha) noexcept {
     static Callable impl = [](Float3 wh, Float2 alpha) noexcept {
-        auto cos4_theta = sqr(sqr(wh.z));
-        auto tan2_theta = (sqr(wh.x) + sqr(wh.y)) / sqr(wh.z);
-
-        auto e = tan2_theta * (sqr(cos_phi(wh) / alpha.x) +
-                              sqr(sin_phi(wh) / alpha.y));
-        auto d = 1.0f / (pi * alpha.x * alpha.y * cos4_theta * sqr(1.0f + e));
-
-        return ite(abs(tan2_theta) > 1e30f, 0.0f, d);
+        
+        auto ax2 = sqr(alpha.x);
+        auto ay2 = sqr(alpha.y);
+        auto T = sqr(wh.z) * ax2 * ay2 + sqr(wh.x) * ay2 + sqr(wh.y) * ax2;
+        auto axy = alpha.x * alpha.y;
+        auto d = sqr(axy) * axy / (pi * sqr(T));
+        return ite(sqr(wh.z) * 1e30f < 1.0f - sqr(wh.z), 0.0f, d);
     };
     return impl(wh, alpha);
 }
 
 Float ggx_lambda(Expr<float3> w, Expr<float2> alpha) noexcept {
     static Callable impl = [](Float3 w, Float2 alpha) noexcept {
-        auto tan_theta_val = abs(tan_theta(w));
-        auto alpha2 = cos2_phi(w) * sqr(alpha.x) + sin2_phi(w) * sqr(alpha.y);
-        auto alpha2_tan2 = alpha2 * sqr(tan_theta_val);
-        return (-1.0f + sqrt(1.0f + alpha2_tan2)) * 0.5f;
+        
+        auto A = sqr(alpha.x) * sqr(w.x) + sqr(alpha.y) * sqr(w.y);
+        return (-1.0f + sqrt(1.0f + A / sqr(w.z))) * 0.5f;
     };
     return impl(w, alpha);
 }
@@ -261,9 +266,55 @@ Float ggx_G(Expr<float3> wo, Expr<float3> wi, Expr<float2> alpha) noexcept {
     return 1.0f / (1.0f + ggx_lambda(wo, alpha) + ggx_lambda(wi, alpha));
 }
 
+// ---- P27j (SM-3): isotropic GGX in the WORLD frame ----
+// The scalar-alpha lobes (Clearcoat / ThinDielectric / MicrofacetTransmission)
+// splat one alpha and never need an azimuth: D and Smith lambda collapse to
+// NoH / NoW dot products (the SheenBSDF shape), deleting the basis build and
+// the two transposed mat-vec products per evaluate/pdf. The local-frame
+// identities wh.z == NoH, w.x^2 + w.y^2 == 1 - NoW^2 hold on the unit
+// sphere; the reassociation is ULP-class, not bit-exact.
+Float ggx_lambda_iso_world(Expr<float> NoW, Expr<float> alpha) noexcept {
+    static Callable impl = [](Float NoW, Float alpha) noexcept {
+        auto a2 = sqr(alpha);
+        auto A = a2 * (1.0f - sqr(NoW));
+        return (-1.0f + sqrt(1.0f + A / sqr(NoW))) * 0.5f;
+    };
+    return impl(NoW, alpha);
+}
+
+Float ggx_G1_iso_world(Expr<float> NoW, Expr<float> alpha) noexcept {
+    return 1.0f / (1.0f + ggx_lambda_iso_world(NoW, alpha));
+}
+
+Float ggx_G_iso_world(
+    Expr<float> NoV, Expr<float> NoL, Expr<float> alpha) noexcept {
+    return 1.0f / (1.0f + ggx_lambda_iso_world(NoV, alpha)
+                       + ggx_lambda_iso_world(NoL, alpha));
+}
+
+Float ggx_distribution_iso_world(Expr<float> NoH, Expr<float> alpha) noexcept {
+    // Same op shape as ggx_distribution's splatted path (ax2 = ay2 = a2,
+    // axy = a2) with wh.x^2 + wh.y^2 folded to 1 - NoH^2; the grazing guard
+    // keeps its local-frame form.
+    static Callable impl = [](Float NoH, Float alpha) noexcept {
+        auto a2 = sqr(alpha);
+        auto T = sqr(NoH) * a2 * a2 + (1.0f - sqr(NoH)) * a2;
+        auto d = sqr(a2) * a2 / (pi * sqr(T));
+        return ite(sqr(NoH) * 1e30f < 1.0f - sqr(NoH), 0.0f, d);
+    };
+    return impl(NoH, alpha);
+}
+
+Float ggx_pdf_iso_world(
+    Expr<float> NoV, Expr<float> NoH, Expr<float> dot_wo_wh,
+    Expr<float> alpha) noexcept {
+    return ggx_distribution_iso_world(NoH, alpha)
+         * ggx_G1_iso_world(NoV, alpha)
+         * abs(dot_wo_wh) / NoV;
+}
+
 Float3 sample_ggx_wh(Expr<float3> wo, Expr<float2> alpha, Expr<float2> u) noexcept {
     static Callable impl = [](Float3 wo, Float2 alpha, Float2 u) noexcept {
-        // Transform wo to local "stretched" space
         auto wo_stretched = normalize(make_float3(
             alpha.x * wo.x, alpha.y * wo.y, wo.z));
 
@@ -283,7 +334,6 @@ Float3 sample_ggx_wh(Expr<float3> wo, Expr<float2> alpha, Expr<float2> u) noexce
             auto a = 1.0f / tan_theta;
             auto G1 = 2.0f / (1.0f + sqrt(1.0f + 1.0f / sqr(a)));
 
-            // Sample slope_x
             auto A = 2.0f * u.x / G1 - 1.0f;
             auto tmp = min(1.0f / (sqr(A) - 1.0f), 1e10f);
             auto B = tan_theta;
@@ -294,7 +344,6 @@ Float3 sample_ggx_wh(Expr<float3> wo, Expr<float2> alpha, Expr<float2> u) noexce
                 (A < 0.0f) | (slope_x_2 * tan_theta > 1.0f),
                 slope_x_1, slope_x_2);
 
-            // Sample slope_y
             auto S = ite(u.y > 0.5f, 1.0f, -1.0f);
             auto U2 = ite(u.y > 0.5f, 2.0f * (u.y - 0.5f), 2.0f * (0.5f - u.y));
             auto z = (U2 * (U2 * (U2 * 0.27385f - 0.73369f) + 0.46341f)) /
@@ -303,14 +352,20 @@ Float3 sample_ggx_wh(Expr<float3> wo, Expr<float2> alpha, Expr<float2> u) noexce
             slope = make_float2(slope_x, slope_y);
         };
 
-        // Rotate and unstretch
-        auto phi_s = atan2(wo_stretched.y, wo_stretched.x);
+        // P27d: the rotation's cos/sin are the normalized xy of
+        // wo_stretched (SM-5) — no atan2/sincos. The $else arm guarantees
+        // x^2+y^2 > 0; the ite keeps exact normal incidence (x = y = 0) on
+        // today's atan2(0,0) -> (cos 1, sin 0) pass-through.
+        Float2 wo_xy = make_float2(wo_stretched.x, wo_stretched.y);
+        Float xy_len2 = dot(wo_xy, wo_xy);
+        Float inv_r = rsqrt(xy_len2);
+        Float cos_phi = ite(xy_len2 > 0.0f, wo_xy.x * inv_r, 1.0f);
+        Float sin_phi = ite(xy_len2 > 0.0f, wo_xy.y * inv_r, 0.0f);
         slope = make_float2(
-            cos(phi_s) * slope.x - sin(phi_s) * slope.y,
-            sin(phi_s) * slope.x + cos(phi_s) * slope.y);
+            cos_phi * slope.x - sin_phi * slope.y,
+            sin_phi * slope.x + cos_phi * slope.y);
         slope = alpha * slope;
 
-        // Compute normal
         return normalize(make_float3(-slope, 1.0f));
     };
     return impl(wo, alpha, u);
@@ -336,11 +391,7 @@ struct MSFitBasis {
     Float t[kN];
 };
 
-// Chebyshev tensor fit of G(mu, r) = 1 - E, deg 6x6 over
-// u = 2*mu - 1 and v = 2*(r - 0.03)/0.97 - 1, r = sqrt(alpha).
-// Generated by tools/ms_ggx_fit.py; max abs err 0.022, mean 0.004.
-// (8x8 available in harness history at max err 0.017 — kept at 6x6 to bound
-// live temporaries in the reuse-loop kernels; fps regressed ~15% at 8x8.)
+
 constexpr float kMSChebCoeffs[7][7] = {
     { +0.1822246f, +0.2372415f, +0.0595624f, -0.0026065f, -0.0101111f, +0.0014082f, +0.0019110f },
     { +0.0874631f, +0.1648525f, +0.0658129f, -0.0170852f, -0.0050772f, -0.0037959f, +0.0024035f },
@@ -351,7 +402,7 @@ constexpr float kMSChebCoeffs[7][7] = {
     { -0.0012487f, -0.0003251f, +0.0031632f, -0.0024450f, +0.0005353f, +0.0017418f, -0.0069061f },
 };
 
-} // namespace
+}
 
 Float ggx_directional_albedo_fit(Expr<float> mu_in, Expr<float> alpha_in) noexcept {
     constexpr float kRMin = 0.03f;
@@ -396,7 +447,7 @@ Float3 schlick_f_avg(Expr<float3> F0) noexcept {
     return F0 + (1.0f - F0) * (1.0f / 21.0f);
 }
 
-#endif // NT_ENABLE_MS_GGX
+#endif
 
 //==============================================================================
 // Lambertian BSDF
@@ -413,23 +464,25 @@ Float3 LambertianBSDF::evaluate(
         albedo * inv_pi, make_float3(0.0f));
 }
 
+template<bool WantPdf>
 Float3 LambertianBSDF::sample(
     Expr<float3> wo,
     Expr<float3> normal,
     Expr<float2> u,
     Float& out_pdf) const noexcept {
 
-    // Sample cosine-weighted hemisphere in local space
     Float3 wi_local = sample_cosine_hemisphere(u);
 
-    // Make sure we sample in the same hemisphere as wo (relative to normal, not world z)
     wi_local.z *= sign(dot(wo, normal));
 
-    // Transform to world space
     Float3x3 tnb = make_orthonormal_basis(normal);
     Float3 wi = tnb * wi_local;
 
-    out_pdf = pdf(wo, wi, normal);
+    if constexpr (WantPdf) {
+        
+        out_pdf = ite(dot(wo, normal) * wi_local.z > 0.0f,
+            abs(wi_local.z) * inv_pi, 0.0f);
+    }
     return wi;
 }
 
@@ -448,27 +501,17 @@ Float LambertianBSDF::pdf(
 
 Float3 MicrofacetBSDF::evaluate(
     Expr<float3> wo,
-    Expr<float3> wi,
-    Expr<float3> normal) const noexcept {
+    Expr<float3> wi) const noexcept {
 
     Float3 result = def(make_float3(0.0f));
 
-    // Transform to local space using tangent-aware basis
-    Float3x3 tnb = make_orthonormal_basis_tangent(tangent_dir, bitangent_sign, normal);
     Float3 wo_local = transpose(tnb) * wo;
     Float3 wi_local = transpose(tnb) * wi;
 
     $if(same_hemisphere(wo_local, wi_local)) {
         Float3 wh = normalize(wo_local + wi_local);
 
-        // Fresnel term — metallic workflow:
-        //   Conductor (toggle ON + k!=0): FrComplex with (eta, k) per channel
-        //   Conductor (legacy or toggle OFF): F0 = albedo, Schlick approximation
-        //   Dielectric: F0 from IOR (scalar, monochromatic)
         Float3 F = def(make_float3(0.0f));
-        // Normal-incidence F0 of the substrate — drives the film->substrate
-        // interface in eval_iridescence_fresnel below.
-        Float3 base_f0 = def(make_float3(0.04f));
         $if(metallic > 0.5f) {
             // k != 0 is the per-material sentinel for complex-IOR mode. Legacy
             // conductors (k=0) fall through to Schlick; the FrComplex math would
@@ -478,26 +521,36 @@ Float3 MicrofacetBSDF::evaluate(
                 // Complex-IOR Fresnel — attenuation holds eta_re (overloaded storage)
                 Float cos_wh = abs_dot(wi_local, wh);
                 F = fresnel_conductor(cos_wh, conductor_eta, conductor_k);
-                // base_f0 = |(eta + ik) - 1|^2 / |(eta + ik) + 1|^2 per channel
-                base_f0 = (sqr(conductor_eta - 1.0f) + sqr(conductor_k)) /
-                          (sqr(conductor_eta + 1.0f) + sqr(conductor_k));
             }
             $else {
-                // Legacy Schlick — albedo is F0, F = albedo + (1-albedo)*(1-cos)^5
                 auto pow5 = [](auto&& v) { return sqr(sqr(v)) * v; };
                 Float3 one_minus_cos5 = make_float3(pow5(max(1.0f - abs_dot(wi_local, wh), 0.0f)));
                 F = albedo + (1.0f - albedo) * one_minus_cos5;
-                base_f0 = albedo;
             };
         }
         $else {
-            // Dielectric: exact Fresnel (scalar, applied to all channels)
-            F = make_float3(fresnel_dielectric(abs_dot(wi_local, wh), 1.0f, ior));
-            base_f0 = make_float3(sqr((ior - 1.0f) / (ior + 1.0f)));
+            F = make_float3(fresnel_dielectric_entering_from_air(abs_dot(wi_local, wh), ior));
         };
 
-        // Iridescence: replace base Fresnel with thin-film interference
         $if(iridescence > 0.0f & iridescence_thickness > 0.0f) {
+            // P27g: the substrate F0 feeds only this block — compute it here
+            // instead of on every evaluate (same expressions, same inputs;
+            // the branch predicates re-evaluate identically).
+            Float3 base_f0 = def(make_float3(0.04f));
+            $if(metallic > 0.5f) {
+                Bool use_complex = any(conductor_k != 0.0f);
+                $if(use_complex) {
+                    // base_f0 = |(eta + ik) - 1|^2 / |(eta + ik) + 1|^2 per channel
+                    base_f0 = (sqr(conductor_eta - 1.0f) + sqr(conductor_k)) /
+                              (sqr(conductor_eta + 1.0f) + sqr(conductor_k));
+                }
+                $else {
+                    base_f0 = albedo;
+                };
+            }
+            $else {
+                base_f0 = make_float3(sqr((ior - 1.0f) / (ior + 1.0f)));
+            };
             Float cos_theta_d = abs_dot(wi_local, wh);
 #if NT_ENABLE_BELCOUR_IRIDESCENCE
             // Belcour-Barla 2017 (KHR reference): substrate-aware two-interface
@@ -524,42 +577,43 @@ Float3 MicrofacetBSDF::evaluate(
     return result;
 }
 
+template<bool WantPdf>
 Float3 MicrofacetBSDF::sample(
     Expr<float3> wo,
-    Expr<float3> normal,
     Expr<float2> u,
     Float& out_pdf) const noexcept {
 
-    // Transform to local space using tangent-aware basis
-    Float3x3 tnb = make_orthonormal_basis_tangent(tangent_dir, bitangent_sign, normal);
     Float3 wo_local = transpose(tnb) * wo;
 
-    // Sample microfacet normal
     Float3 wh_local = sample_ggx_wh(wo_local, alpha, u);
     Float3 wi_local = reflect(-wo_local, wh_local);
 
-    // Transform to world space
     Float3 wi = tnb * wi_local;
 
-    out_pdf = pdf(wo, wi, normal);
+    if constexpr (WantPdf) {
+        
+        out_pdf = ite(wi_local.z * wo_local.z > 0.0f,
+            ggx_distribution(wh_local, alpha) * ggx_G1(wo_local, alpha)
+                / (4.0f * abs_cos_theta(wo_local)),
+            0.0f);
+    }
     return wi;
 }
 
 Float MicrofacetBSDF::pdf(
     Expr<float3> wo,
-    Expr<float3> wi,
-    Expr<float3> normal) const noexcept {
+    Expr<float3> wi) const noexcept {
 
-    // Transform to local space using tangent-aware basis
-    Float3x3 tnb = make_orthonormal_basis_tangent(tangent_dir, bitangent_sign, normal);
     Float3 wo_local = transpose(tnb) * wo;
     Float3 wi_local = transpose(tnb) * wi;
 
     Float p = def(0.0f);
 
     $if(same_hemisphere(wo_local, wi_local)) {
+        
         Float3 wh = normalize(wo_local + wi_local);
-        p = ggx_pdf(wo_local, wh, alpha) / (4.0f * dot(wo_local, wh));
+        p = ggx_distribution(wh, alpha) * ggx_G1(wo_local, alpha)
+            / (4.0f * abs_cos_theta(wo_local));
     };
 
     return p;
@@ -583,9 +637,16 @@ static Float charlie_lambda(Expr<float> cos_theta, Expr<float> alpha) noexcept {
         Float d = lerp(-1.97760f, -1.27393f, t);
         Float e = lerp(-4.32054f, -4.85967f, t);
         auto l = [&](Float x) noexcept { return a / (1.0f + b * pow(x, c)) + d * x + e; };
-        return ite(a_cos < 0.5f,
-                   exp(l(a_cos)),
-                   exp(2.0f * l(0.5f) - l(1.0f - a_cos)));
+        // P27c: the ite evaluated both arms (three l() calls, each a pow
+        // and a division, and two exp) for one result; $if/$else runs the
+        // taken arm only. Each domain keeps its exact expression.
+        Float lm = def(0.0f);
+        $if(a_cos < 0.5f) {
+            lm = exp(l(a_cos));
+        } $else {
+            lm = exp(2.0f * l(0.5f) - l(1.0f - a_cos));
+        };
+        return lm;
     };
     return impl(cos_theta, alpha);
 }
@@ -612,10 +673,8 @@ Float3 SheenBSDF::evaluate(
         Float sin2_h = max(1.0f - NoH * NoH, 0.0f);
         Float D = (2.0f + inv_alpha) * pow(sin2_h, inv_alpha * 0.5f) / (2.0f * pi);
 
-        // Smith shadowing with the rational-fit lambda
         Float G = 1.0f / (1.0f + charlie_lambda(NoV, alpha) + charlie_lambda(NoL, alpha));
 
-        // mix(white, albedo, sheen_tint)
         Float3 sheen_color = make_float3(1.0f) * (1.0f - sheen_tint) + albedo * sheen_tint;
         result = sheen_strength * D * G / max(4.0f * NoV * NoL, 1e-6f) * sheen_color;
     };
@@ -623,6 +682,7 @@ Float3 SheenBSDF::evaluate(
     return result;
 }
 
+template<bool WantPdf>
 Float3 SheenBSDF::sample(
     Expr<float3> wo,
     Expr<float3> normal,
@@ -637,7 +697,11 @@ Float3 SheenBSDF::sample(
     Float3x3 tnb = make_orthonormal_basis(normal);
     Float3 wi = tnb * wi_local;
 
-    out_pdf = pdf(wo, wi, normal);
+    if constexpr (WantPdf) {
+        
+        out_pdf = ite(dot(wo, normal) * wi_local.z > 0.0f,
+            abs(wi_local.z) * inv_pi, 0.0f);
+    }
     return wi;
 }
 
@@ -661,40 +725,33 @@ Float3 ClearcoatBSDF::evaluate(
 
     Float3 result = def(make_float3(0.0f));
 
-    Float3x3 tnb = make_orthonormal_basis(normal);
-    Float3 wo_local = transpose(tnb) * wo;
-    Float3 wi_local = transpose(tnb) * wi;
+    // P27j: world-frame iso path — no basis, no transposed products.
+    Float NoV = abs(dot(wo, normal));
+    Float NoL = abs(dot(wi, normal));
 
-    $if(same_hemisphere(wo_local, wi_local)) {
-        Float3 wh = normalize(wo_local + wi_local);
-        Float cos_theta_d = abs(dot(wi_local, wh));
+    $if(dot(wo, normal) * dot(wi, normal) > 0.0f) {
+        Float3 wh = normalize(wo + wi);
+        Float cos_theta_d = abs(dot(wi, wh));
 
         // Roughness from gloss: gloss=0 → roughness=0.1, gloss=1 → roughness=0.001
         Float roughness_cc = 0.1f - 0.099f * clearcoat_gloss;
-        // kMinRoughness floor via the shared path (BSDF.h): the old 1e-4 alpha
-        // floor let gloss→1 collapse the coat to a near-delta (fireflies on rare
-        // in-lobe samples, dropout elsewhere), the same failure kMinRoughness
-        // was introduced for on the main specular.
         Float2 alpha_cc = roughness_to_alpha(make_float2(roughness_cc));
 
-        // Schlick Fresnel from the coat IOR: R0 = ((n-1)/(n+1))^2.
-        // At the Disney default 1.5 this is float-exact 0.04f (0.5/2.5 rounds
-        // to 0.2f; 0.2f^2 rounds back to 0x3D23D70A == 0.04f), so legacy
-        // scenes stay bit-identical.
         Float R0 = sqr((coat_ior - 1.0f) / (coat_ior + 1.0f));
         auto pow5 = [](auto&& v) { return sqr(sqr(v)) * v; };
         Float F_cc = R0 + (1.0f - R0) * pow5(1.0f - cos_theta_d);
 
-        Float D_cc = ggx_distribution(wh, alpha_cc);
-        Float G_cc = ggx_G(wo_local, wi_local, alpha_cc);
+        Float D_cc = ggx_distribution_iso_world(dot(normal, wh), alpha_cc.x);
+        Float G_cc = ggx_G_iso_world(NoV, NoL, alpha_cc.x);
 
         result = make_float3(clearcoat_strength * F_cc * D_cc * G_cc /
-                   (4.0f * abs_cos_theta(wo_local) * abs_cos_theta(wi_local)));
+                   (4.0f * NoV * NoL));
     };
 
     return result;
 }
 
+template<bool WantPdf>
 Float3 ClearcoatBSDF::sample(
     Expr<float3> wo,
     Expr<float3> normal,
@@ -712,7 +769,7 @@ Float3 ClearcoatBSDF::sample(
     Float3 wi_local = reflect(-wo_local, wh_local);
     Float3 wi = tnb * wi_local;
 
-    out_pdf = pdf(wo, wi, normal);
+    if constexpr (WantPdf) out_pdf = pdf(wo, wi, normal);
     return wi;
 }
 
@@ -721,18 +778,19 @@ Float ClearcoatBSDF::pdf(
     Expr<float3> wi,
     Expr<float3> normal) const noexcept {
 
-    Float3x3 tnb = make_orthonormal_basis(normal);
-    Float3 wo_local = transpose(tnb) * wo;
-    Float3 wi_local = transpose(tnb) * wi;
+    // P27j: world-frame iso path.
+    Float NoV = abs(dot(wo, normal));
 
     Float p = def(0.0f);
 
-    $if(same_hemisphere(wo_local, wi_local)) {
+    $if(dot(wo, normal) * dot(wi, normal) > 0.0f) {
         Float roughness_cc = 0.1f - 0.099f * clearcoat_gloss;
         // Same kMinRoughness floor as evaluate() — keep the three call shapes identical.
         Float2 alpha_cc = roughness_to_alpha(make_float2(roughness_cc));
-        Float3 wh = normalize(wo_local + wi_local);
-        p = ggx_pdf(wo_local, wh, alpha_cc) / (4.0f * dot(wo_local, wh));
+        Float3 wh = normalize(wo + wi);
+        p = ggx_distribution_iso_world(dot(normal, wh), alpha_cc.x)
+            * ggx_G1_iso_world(NoV, alpha_cc.x)
+            / (4.0f * NoV);
     };
 
     return p;
@@ -758,7 +816,7 @@ Float3 SubsurfaceBSDF::evaluate(
     // p_trans, so the reflection lobe only carries the remaining (1 - p_trans)
     // energy. Without this, thin materials (paper) reflect ~full albedo AND
     // transmit diffuse_trans on top — total energy exceeds the albedo budget.
-    Float F = fresnel_dielectric(cos_o, 1.0f, ior);
+    Float F = fresnel_dielectric_entering_from_air(cos_o, ior);
     Float p_trans = diffuse_trans * (1.0f - F);
 
     $if(dot(wo, normal) * dot(wi, normal) > 0.0f) {
@@ -775,6 +833,7 @@ Float3 SubsurfaceBSDF::evaluate(
     return result;
 }
 
+template<bool WantPdf>
 Float3 SubsurfaceBSDF::sample(
     Expr<float3> wo,
     Expr<float3> normal,
@@ -785,30 +844,25 @@ Float3 SubsurfaceBSDF::sample(
     Float3 wo_local = transpose(tnb) * wo;
     Float cos_o = abs_cos_theta(wo_local);
 
-    Float F = fresnel_dielectric(cos_o, 1.0f, ior);
+    Float F = fresnel_dielectric_entering_from_air(cos_o, ior);
     Float p_trans = diffuse_trans * (1.0f - F);
 
     Float3 wi_local = def(make_float3(0.0f));
 
     $if(u.x < p_trans) {
-        // Transmission: cosine-weighted sample on opposite hemisphere
         Float2 u_trans = make_float2(u.x / max(p_trans, 1e-6f), u.y);
         Float3 wi_trans = sample_cosine_hemisphere(u_trans);
         wi_trans.z = -abs(wi_trans.z) * sign(cos_theta(wo_local));
         wi_local = wi_trans;
-        out_pdf = p_trans * abs_cos_theta(wi_local) * inv_pi;
+        if constexpr (WantPdf) out_pdf = p_trans * abs_cos_theta(wi_local) * inv_pi;
     }
     $else {
-        // HK reflection: cosine-weighted hemisphere sampling. The sampled
-        // integrand f * cos_i ~ cos_i / (cos_i + cos_o) is cosine-shaped, and
-        // the estimator weight f * cos / pdf is then bounded by albedo.
-        // The old uniform pdf fed a constant MIS pdf where the integrand
-        // decays — grazing fireflies on the unclamped DI path.
+        
         Float2 u_refl = make_float2((u.x - p_trans) / max(1.0f - p_trans, 1e-6f), u.y);
         Float3 wi_refl = sample_cosine_hemisphere(u_refl);
         wi_refl.z *= sign(cos_theta(wo_local));
         wi_local = wi_refl;
-        out_pdf = (1.0f - p_trans) * abs_cos_theta(wi_local) * inv_pi;
+        if constexpr (WantPdf) out_pdf = (1.0f - p_trans) * abs_cos_theta(wi_local) * inv_pi;
     };
 
     return tnb * wi_local;
@@ -820,10 +874,9 @@ Float SubsurfaceBSDF::pdf(
     Expr<float3> normal) const noexcept {
 
     Float cos_o = abs(dot(wo, normal));
-    Float F = fresnel_dielectric(cos_o, 1.0f, ior);
+    Float F = fresnel_dielectric_entering_from_air(cos_o, ior);
     Float p_trans = diffuse_trans * (1.0f - F);
 
-    // Reflection branch: cosine-weighted pdf (matches sample()).
     Float cos_i = abs(dot(wi, normal));
     return ite(dot(wo, normal) * dot(wi, normal) > 0.0f,
         (1.0f - p_trans), p_trans) * cos_i * inv_pi;
@@ -855,19 +908,23 @@ Float3 FabricDiffuseBSDF::evaluate(
     return result;
 }
 
+template<bool WantPdf>
 Float3 FabricDiffuseBSDF::sample(
     Expr<float3> wo,
     Expr<float3> normal,
     Expr<float2> u,
     Float& out_pdf) const noexcept {
 
-    // Cosine-weighted hemisphere sampling (same as Lambertian)
     Float r = sqrt(u.x);
     Float phi = 2.0f * pi * u.y;
     Float3 wi_local = make_float3(r * cos(phi), r * sin(phi), sqrt(1.0f - u.x));
     Float3x3 tnb = make_orthonormal_basis(normal);
     Float3 wi = tnb * wi_local;
-    out_pdf = pdf(wo, wi, normal);
+    if constexpr (WantPdf) {
+        
+        out_pdf = ite(dot(wo, normal) * wi_local.z > 0.0f,
+            abs(wi_local.z) * inv_pi, 0.0f);
+    }
     return wi;
 }
 
@@ -891,21 +948,21 @@ Float3 ThinDielectricBSDF::evaluate(
 
     Float3 result = def(make_float3(0.0f));
 
-    Float3x3 tnb = make_orthonormal_basis(normal);
-    Float3 wo_local = transpose(tnb) * wo;
-    Float3 wi_local = transpose(tnb) * wi;
-
-    Float cos_theta_o = abs_cos_theta(wo_local);
-    Float cos_theta_i = abs_cos_theta(wi_local);
+    // P27j: world-frame iso path — no basis, no transposed products.
+    Float cos_theta_o = abs(dot(wo, normal));
+    Float cos_theta_i = abs(dot(wi, normal));
 
     $if(cos_theta_o > 0.0f & cos_theta_i > 0.0f) {
-        // Fresnel at normal incidence (thin wall: use average angle)
-        Float3 wh = normalize(wo_local + wi_local);
-        Float cos_theta_d = abs_dot(wi_local, wh);
-        Float F = fresnel_dielectric(cos_theta_d, 1.0f, ior);
+        // Fresnel at normal incidence (thin wall: use average angle).
+        // BUG-22(b): wi == -wo makes wo + wi the zero vector and
+        // normalize() of it a NaN — build the half-vector with a guarded
+        // rsqrt instead (wh degenerates to 0, F lands at the grazing limit).
+        Float3 s = wo + wi;
+        Float3 wh = s * rsqrt(max(dot(s, s), 1e-12f));
+        Float cos_theta_d = abs_dot(wi, wh);
+        Float F = fresnel_dielectric_entering_from_air(cos_theta_d, ior);
 
-        $if(same_hemisphere(wo_local, wi_local)) {
-            // Reflection lobe
+        $if(dot(wo, normal) * dot(wi, normal) > 0.0f) {
             $if(roughness < 1e-4f) {
                 // Delta reflection: only non-zero if wi == reflect(-wo, n)
                 // In practice, for discrete evaluation this is ~0 unless wi is exactly the reflection
@@ -913,17 +970,14 @@ Float3 ThinDielectricBSDF::evaluate(
                 result = make_float3(0.0f);
             }
             $else {
-                // Rough reflection: GGX microfacet
                 Float2 alpha = roughness_to_alpha(make_float2(roughness));
-                Float D = ggx_distribution(wh, alpha);
-                Float G = ggx_G(wo_local, wi_local, alpha);
+                Float D = ggx_distribution_iso_world(dot(normal, wh), alpha.x);
+                Float G = ggx_G_iso_world(cos_theta_o, cos_theta_i, alpha.x);
                 result = make_float3(F) * D * G /
                          (4.0f * cos_theta_o * cos_theta_i);
             };
         }
         $else {
-            // Transmission lobe: diffuse transmission
-            // f_trans = (1-F) * albedo / pi
             result = (1.0f - F) * albedo * inv_pi;
         };
     };
@@ -931,6 +985,7 @@ Float3 ThinDielectricBSDF::evaluate(
     return result;
 }
 
+template<bool WantPdf>
 Float3 ThinDielectricBSDF::sample(
     Expr<float3> wo,
     Expr<float3> normal,
@@ -939,10 +994,16 @@ Float3 ThinDielectricBSDF::sample(
 
     Float3x3 tnb = make_orthonormal_basis(normal);
     Float3 wo_local = transpose(tnb) * wo;
+    // BUG-22(c): a back-face wo (thin wall hit from below) fed negative-z
+    // wo_local into the GGX half-vector sample and pushed transmitted
+    // directions into the SAME hemisphere as wo. Flip wo into the upper
+    // hemisphere for the lobe math, remember the side, and restore it on
+    // wi_local at the return.
+    Bool wo_back = wo_local.z < 0.0f;
+    wo_local.z = ite(wo_back, -wo_local.z, wo_local.z);
     Float cos_theta_o = abs_cos_theta(wo_local);
 
-    // Fresnel at normal incidence determines reflect vs transmit probability
-    Float F = fresnel_dielectric(cos_theta_o, 1.0f, ior);
+    Float F = fresnel_dielectric_entering_from_air(cos_theta_o, ior);
 
     Float3 wi_local = def(make_float3(0.0f));
     Float pdf_reflect = def(0.0f);
@@ -954,31 +1015,35 @@ Float3 ThinDielectricBSDF::sample(
 
     $if(chose_reflect) {
         $if(roughness < 1e-4f) {
-            // Delta reflection
             wi_local = make_float3(-wo_local.x, -wo_local.y, wo_local.z);
-            pdf_reflect = 1.0f;
+            if constexpr (WantPdf) pdf_reflect = 1.0f;
         }
         $else {
-            // Rough reflection: GGX sampling
             Float2 alpha = roughness_to_alpha(make_float2(roughness));
             Float3 wh_local = sample_ggx_wh(wo_local, alpha, u_remapped);
             wi_local = reflect(-wo_local, wh_local);
-            Float3 wh2 = normalize(wo_local + wi_local);
-            pdf_reflect = ggx_pdf(wo_local, wh2, alpha) / (4.0f * abs_dot(wo_local, wh2));
+            if constexpr (WantPdf) {
+                
+                pdf_reflect = ggx_distribution(wh_local, alpha) *
+                    ggx_G1(wo_local, alpha) / (4.0f * abs_cos_theta(wo_local));
+            }
         };
     }
     $else {
-        // Diffuse transmission: cosine-weighted hemisphere on the back side
         Float3 wi_trans = sample_cosine_hemisphere(u_remapped);
-        // Flip to opposite hemisphere from wo
-        wi_trans.z = -abs(wi_trans.z) * sign(cos_theta_o);
+        // BUG-22(c): transmission goes opposite the (flipped) wo — the old
+        // `* sign(cos_theta_o)` term was +1 even for back-face wo.
+        wi_trans.z = -abs(wi_trans.z);
         wi_local = wi_trans;
-        pdf_transmit = abs_cos_theta(wi_local) * inv_pi;
+        if constexpr (WantPdf) pdf_transmit = abs_cos_theta(wi_local) * inv_pi;
     };
 
-    // Combined PDF
-    out_pdf = F * pdf_reflect + (1.0f - F) * pdf_transmit;
+    if constexpr (WantPdf) out_pdf = F * pdf_reflect + (1.0f - F) * pdf_transmit;
 
+    // BUG-22(c): restore the incident side. Under the mirror flip of the
+    // local frame reflection lands back on the side wo came from and
+    // transmission on the opposite one, for either entry side.
+    wi_local.z = ite(wo_back, -wi_local.z, wi_local.z);
     return tnb * wi_local;
 }
 
@@ -987,29 +1052,31 @@ Float ThinDielectricBSDF::pdf(
     Expr<float3> wi,
     Expr<float3> normal) const noexcept {
 
-    Float3x3 tnb = make_orthonormal_basis(normal);
-    Float3 wo_local = transpose(tnb) * wo;
-    Float3 wi_local = transpose(tnb) * wi;
-
-    Float cos_theta_o = abs_cos_theta(wo_local);
-    Float F = fresnel_dielectric(cos_theta_o, 1.0f, ior);
+    // P27j: world-frame iso path.
+    Float NoV = abs(dot(wo, normal));
+    Float F = fresnel_dielectric_entering_from_air(NoV, ior);
 
     Float pdf_reflect = def(0.0f);
     Float pdf_transmit = def(0.0f);
 
-    $if(same_hemisphere(wo_local, wi_local)) {
+    $if(dot(wo, normal) * dot(wi, normal) > 0.0f) {
         $if(roughness < 1e-4f) {
             // Delta: zero PDF for non-exact directions (will never be queried in practice)
             pdf_reflect = 0.0f;
         }
         $else {
             Float2 alpha = roughness_to_alpha(make_float2(roughness));
-            Float3 wh = normalize(wo_local + wi_local);
-            pdf_reflect = ggx_pdf(wo_local, wh, alpha) / (4.0f * abs_dot(wo_local, wh));
+
+            // BUG-22(b): guarded half-vector (see ThinDielectricBSDF::evaluate)
+            Float3 s = wo + wi;
+            Float3 wh = s * rsqrt(max(dot(s, s), 1e-12f));
+            pdf_reflect = ggx_distribution_iso_world(dot(normal, wh), alpha.x)
+                * ggx_G1_iso_world(NoV, alpha.x)
+                / (4.0f * NoV);
         };
     }
     $else {
-        pdf_transmit = abs_cos_theta(wi_local) * inv_pi;
+        pdf_transmit = abs(dot(wi, normal)) * inv_pi;
     };
 
     return F * pdf_reflect + (1.0f - F) * pdf_transmit;
@@ -1019,29 +1086,7 @@ Float ThinDielectricBSDF::pdf(
 // Material BSDF (Combined)
 //==============================================================================
 
-// Standard-layout LobeList as a pure expression DAG — no local variables,
-// no stores (see plan piped-discovering-walrus.md §Per-material-type emission).
-// Slot assignments identical to the former build_lobe_list_for_layer writes;
-// the old reset-then-$if(!is_delta) pattern became per-slot ite selects of
-// the same values, so results are bit-identical:
-//   ThinDielectric (11) / Dielectric (3): single DeltaDielectric lobe, count=1
-//   Everything else (incl. bsdf_type=0 placeholder used by inline
-//   constructions in Shading.h/GIShading.h): standard layered, count=7 —
-//     slot 0: SpecularMetal    w = metallic
-//     slot 1: Diffuse          w = (1-m)*(1-st)*(1-flat)*(1-fab)
-//     slot 2: Fabric           w = (1-m)*(1-st)*(1-flat)*fab
-//     slot 3: Subsurface       w = (1-m)*(1-st)*flat
-//     slot 4: Transmission     w = (1-m)*st
-//     slot 5: Sheen (Charlie, 0.25) w = 0.25*(1-m)*sheen — sampling pool
-//             under NT_ENABLE_SHEEN_SAMPLING; budget (1-w5) off slots 1-3
-//     slot 6: Clearcoat (add.) w = 0.25*clearcoat
-// Slots 7-9 stay at the null reset defaults (pack(Diffuse,0), weight 0).
-// Sampling-pool weights (slots 0-4) sum to <= 1 by construction (the sheen
-// budget removes w5 from the diffuse family, so diffuse-family + sheen stays
-// energy-bounded even before the lobe's own G term).
-//
-// NOTE: Unlit (12) / Emissive (5) / Null (0) are NOT special-cased here —
-// they fall through to standard layered (legacy behavior, see Phase 1 plan).
+
 LobeList build_standard_lobe_list(
     Expr<float> metallic,
     Expr<float> specular_trans,
@@ -1049,7 +1094,8 @@ LobeList build_standard_lobe_list(
     Expr<float> sheen,
     Expr<float> fabric,
     Expr<float> clearcoat,
-    Expr<uint> bsdf_type) noexcept {
+    Expr<uint> bsdf_type,
+    Expr<float> spec_gate) noexcept {
     using UL = LobeType;
 
     // --- Disney canonical weights (standard-layered path) ---
@@ -1064,16 +1110,19 @@ LobeList build_standard_lobe_list(
     auto diffuse_pool_budget  = one_minus_metallic * one_minus_spec_trans * one_minus_flat
                               * one_minus_sheen;
 
-    // --- Slot 0 + count: depends on bsdf_type ---
     auto is_delta   = (bsdf_type == 11u) | (bsdf_type == 3u);
     auto tf0 = ite(is_delta,
         pack_lobe(static_cast<uint>(UL::DeltaDielectric),
                   kLobeIsReflection | kLobeIsTransmission),
         pack_lobe(static_cast<uint>(UL::SpecularMetal), kLobeIsReflection));
-    auto w0  = ite(is_delta, 1.f, metallic);
+    // Sampling-pool weight = metallic * spec_gate — NOT spec_gate alone: the
+    // product preserves the mixture exactly on open surfaces (metallic, as
+    // before) and drops closed lobes from the pool consistently with their
+    // gated eval. The eval-presence guard (spec_gate by itself) lives in
+    // evaluate/evaluate_split's slot-0 blocks — two distinct quantities,
+    // never fold them (see MaterialBSDF::spec_gate).
+    auto w0  = ite(is_delta, 1.f, metallic * spec_gate);
 
-    // --- Slots 1-6: standard-layered lobes; zero on the delta-only path
-    // (same values the old reset + $if(!is_delta) writes produced) ---
     auto not_delta = !is_delta;
     auto tf1 = pack_lobe(static_cast<uint>(UL::Diffuse), kLobeIsReflection);
     auto w1  = ite(not_delta, diffuse_pool_budget * (1.f - fabric), 0.f);
@@ -1090,7 +1139,6 @@ LobeList build_standard_lobe_list(
                          kLobeIsAdditive | kLobeIsReflection);
     auto w6  = ite(not_delta, 0.25f * clearcoat, 0.f);
 
-    // --- Slots 7-9: null reset defaults ---
     auto tf_null = pack_lobe(static_cast<uint>(UL::Diffuse), 0u);
 
     return LobeList{
@@ -1099,282 +1147,17 @@ LobeList build_standard_lobe_list(
         ite(is_delta, 1u, 7u)};
 }
 
+
 Float3 MaterialBSDF::evaluate(
     Expr<float3> wo,
     Expr<float3> wi,
     Expr<float3> normal) const noexcept {
 
     Float3 f = def(make_float3(0.f));
-
-    $if(has_composed_lobe_list) {
-        // ==============================================================
-        // Phase 2D layered path (count==9).
-        // Slot 0     : coat Clearcoat (additive)        [coat params]
-        // Slots 1-7  : base lobes (base_bsdf.lobe_list shifted by 1)
-        // Slot 8     : fuzz Sheen (additive)            [fuzz params]
-        // Base slot 1 type varies (SpecularMetal or DeltaDielectric) — dispatch on lobe_type.
-        // ==============================================================
-        using UL = LobeType;
-
-        // base_scale = (1-F12)·(1-F23): coat Fresnel transmission, attenuates
-        // base lobes. coat_F12 / coat_F23 are forwarded from resolve_surface_layered
-        // (single fresnel_dielectric per layered pixel, instead of a recompute
-        // here; F23 stays 0 for conductor bases — see resolve_surface_layered).
-        //
-        // NT_ENABLE_TWO_INTERFACE_FRESNEL drops the legacy weights[0] > 0 gate so
-        // Dielectric coats (whose slot-0 weight is coat_weight, not coat_weight *
-        // clearcoat_val) still attenuate the base. Safe because coat_F12 / coat_F23
-        // default to 0 when no coat → base_scale = 1.
-        #if NT_ENABLE_TWO_INTERFACE_FRESNEL
-        Float base_scale_cs = (1.f - coat_F12) * (1.f - coat_F23)
-                            * (1.f - lobe_list.weights[8]);
-        #else
-        Float base_scale_cs = def(1.f - lobe_list.weights[8]);
-        $if(lobe_list.weights[0] > 0.f) {
-            Float cos_theta_o_cs = max(dot(wo, normal), 0.f);
-            Float F_coat_cs = fresnel_dielectric(cos_theta_o_cs, 1.0f, coat_ior);
-            base_scale_cs = (1.f - F_coat_cs) * (1.f - lobe_list.weights[8]);
-        };
-        #endif
-
-        // Slot 0: coat. Clearcoat (coat_bsdf_type == 7) uses ClearcoatBSDF with
-        // Schlick at the coat's ior. Dielectric (coat_bsdf_type == 3) uses
-        // MicrofacetBSDF with the coat's own ior + roughness for proper
-        // F12-weighted reflection — gated by NT_ENABLE_TWO_INTERFACE_FRESNEL.
-        // strength=1.0 for Clearcoat since weights[0] already carries the product.
-        // Both evaluate at coat_normal (the coat's own normal map; = normal
-        // when the coat has none).
-        $if(lobe_list.weights[0] > 0.f) {
-            #if NT_ENABLE_TWO_INTERFACE_FRESNEL
-            $if(coat_bsdf_type == 3u) {
-                Float2 coat_alpha = roughness_to_alpha(make_float2(coat_roughness));
-                MicrofacetBSDF coat_microfacet{
-                    make_float3(1.f), coat_alpha, 0.f, coat_ior,
-                    0.f, 1.3f, 0.f,
-                    tangent_dir, bitangent_sign,
-                    attenuation_val, conductor_k_val};
-                f += lobe_list.weights[0] * coat_microfacet.evaluate(wo, wi, coat_normal);
-            } $else {
-                ClearcoatBSDF cc{1.0f, coat_clearcoat_gloss_val, coat_ior};
-                f += lobe_list.weights[0] * cc.evaluate(wo, wi, coat_normal);
-            };
-            #else
-            ClearcoatBSDF cc{1.0f, coat_clearcoat_gloss_val, coat_ior};
-            f += lobe_list.weights[0] * cc.evaluate(wo, wi, coat_normal);
-            #endif
-        };
-
-        // Slot 1: SpecularMetal OR DeltaDielectric (dispatch on lobe_type).
-        // For SpecularMetal, always evaluate with weight = base_scale (pre-refactor
-        // semantics: dielectric GGX is always present for non-metals, even when
-        // metallic=0 and weights[1]==0). lobe_list.weights[1] stays = metallic*base_scale
-        // for sampling; the eval weight is decoupled. DeltaDielectric base uses
-        // weights[1] (= base_scale, > 0) since the is_delta branch sets base slot 0
-        // weight to 1.
-        {
-            UInt t1 = lobe_type(lobe_list.type_flags[1]);
-            $if(t1 == static_cast<uint>(UL::SpecularMetal)) {
-                Float aspect = sqrt(max(1.f - anisotropic_val * 0.9f, 0.1f));
-                Float2 alpha = roughness_to_alpha(make_float2(
-                    max(roughness / aspect, 1e-4f),
-                    max(roughness * aspect, 1e-4f)));
-                // t_rot hoisted to construction time (t_rot_val, item 10).
-                MicrofacetBSDF spec{albedo, alpha, metallic, ior,
-                                    iridescence_val, iridescence_ior_val, iridescence_thickness_val,
-                                    t_rot_val, bitangent_sign,
-                                    attenuation_val, conductor_k_val};
-                Float3 spec_eval = spec.evaluate(wo, wi, normal);
-                Float spec_lum = max(dot(albedo, make_float3(0.2126f, 0.7152f, 0.0722f)), 1e-6f);
-                Float3 albedo_chroma = albedo / spec_lum;
-                Float3 spec_tint_color = (1.f - specular_tint_val) * make_float3(1.f) + specular_tint_val * albedo_chroma;
-                f += base_scale_cs * spec_eval * spec_tint_color;
-#if NT_ENABLE_MS_GGX
-                // Kulla-Conty f_ms — invariants hoisted to resolve_surface;
-                // only the E_i fit is per-call. See docs/ms_ggx_compensation.md.
-                $if(dot(ms_f_avg, ms_f_avg) > 0.f) {
-                    Float E_i_ms = ggx_directional_albedo_fit(
-                        abs(dot(wi, normal)), sqrt(alpha.x * alpha.y));
-                    f += base_scale_cs * ms_f_avg * ((1.f - ms_e_o) * (1.f - E_i_ms)
-                                                     / (pi * max(1.f - ms_e_avg, 1e-3f)));
-                };
-#endif
-            }
-            $elif(t1 == static_cast<uint>(UL::DeltaDielectric)) {
-                $if(lobe_list.weights[1] > 0.f) {
-                    Float3 slot1_eval = def(make_float3(0.f));
-                    $if(bsdf_type == 11u) {
-                        ThinDielectricBSDF thin{albedo, roughness, ior};
-                        slot1_eval = thin.evaluate(wo, wi, normal);
-                    }
-                    $else {
-                        DielectricBSDF di{attenuation_val, roughness, ior};
-                        Float3 di_eval = di.evaluate(wo, wi, normal);
-                        Bool is_tx = dot(wo, normal) * dot(wi, normal) < 0.0f;
-                        slot1_eval = ite(is_tx, di_eval * specular_trans_val, di_eval);
-                    };
-                    f += lobe_list.weights[1] * slot1_eval;
-                };
-            };
-        };
-
-        // Slot 2: Diffuse
-        $if(lobe_list.weights[2] > 0.f) {
-            LambertianBSDF diffuse{albedo};
-            f += lobe_list.weights[2] * diffuse.evaluate(wo, wi, normal);
-        };
-
-        // Slot 3: Fabric
-        $if(lobe_list.weights[3] > 0.f) {
-            FabricDiffuseBSDF fabric{albedo};
-            f += lobe_list.weights[3] * fabric.evaluate(wo, wi, normal);
-        };
-
-        // Slot 4: Subsurface
-        $if(lobe_list.weights[4] > 0.f) {
-            Float3 sss_tx_color = albedo * exp(-attenuation_val / max(attenuation_distance_val, 1e-4f));
-            SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color,
-                                ite(flatness_val > 0.f, diffuse_trans_val, 0.f), ior};
-            f += lobe_list.weights[4] * sss.evaluate(wo, wi, normal);
-        };
-
-        // Slot 5: Transmission
-        $if(lobe_list.weights[5] > 0.f) {
-            MicrofacetTransmissionBSDF tx{
-                attenuation_val,
-                roughness_to_alpha(make_float2(roughness)),
-                1.f / ior, ior};
-            f += lobe_list.weights[5] * tx.evaluate(wo, wi, normal);
-        };
-
-        // Slot 6: Sheen (additive — base's own)
-        $if(lobe_list.weights[6] > 0.f) {
-            SheenBSDF sheen{1.0f, sheen_tint_val, albedo, roughness};
-            f += lobe_list.weights[6] * sheen.evaluate(wo, wi, normal);
-        };
-
-        // Slot 7: Clearcoat (additive — base's own). strength=1.0 for the same
-        // reason as slot 0; weights[7] = 0.25 * base.clearcoat_val (set in
-        // build_lobe_list_for_layer). IOR stays Disney's fixed 1.5 — the
-        // base's `ior` field is the base surface's, not the coat's, and no
-        // separate base-coat IOR parameter exists (coat_bsdf_type layers
-        // carry their own).
-        $if(lobe_list.weights[7] > 0.f) {
-            ClearcoatBSDF cc{1.0f, clearcoat_gloss_val, 1.5f};
-            f += lobe_list.weights[7] * cc.evaluate(wo, wi, normal);
-        };
-
-        // Slot 8: Fuzz Sheen (additive — uses fuzz params)
-        $if(lobe_list.weights[8] > 0.f) {
-            SheenBSDF sheen{1.0f, fuzz_sheen_tint_val, fuzz_albedo, fuzz_sheen_roughness_val};
-            f += lobe_list.weights[8] * sheen.evaluate(wo, wi, normal);
-        };
-    }
-    $else {
-        // ==============================================================
-        // Phase 1 slot-specialized path (single-layer).
-        // ==============================================================
-        // --- Delta dielectric path (count==1, slot 0 only) ---
-        $if(lobe_list.count == 1u) {
-            Float w0 = lobe_list.weights[0];
-            $if(w0 > 0.f) {
-                Float3 slot0_eval = def(make_float3(0.f));
-                $if(bsdf_type == 11u) {
-                    ThinDielectricBSDF thin{albedo, roughness, ior};
-                    slot0_eval = thin.evaluate(wo, wi, normal);
-                }
-                $else {
-                    DielectricBSDF di{attenuation_val, roughness, ior};
-                    Float3 di_eval = di.evaluate(wo, wi, normal);
-                    Bool is_tx = dot(wo, normal) * dot(wi, normal) < 0.0f;
-                    slot0_eval = ite(is_tx, di_eval * specular_trans_val, di_eval);
-                };
-                f = w0 * slot0_eval;
-            };
-        }
-        // --- Standard layered path (count==7) ---
-        $else {
-            // Slot 0: SpecularMetal — always evaluate with weight 1 (pre-refactor
-            // semantics). MicrofacetBSDF internally dispatches on `metallic`:
-            // metallic<0.5 → dielectric GGX (F0 from ior), metallic>=0.5 → conductor.
-            // For non-metals (metallic==0, weights[0]==0) this restores the
-            // dielectric specular reflection that the slot-weight-gated path was
-            // skipping. lobe_list.weights[0] (= metallic) is still used by sample()/pdf()
-            // for the sampling-pool threshold; eval weight is decoupled.
-            {
-                Float aspect = sqrt(max(1.f - anisotropic_val * 0.9f, 0.1f));
-                Float2 alpha = roughness_to_alpha(make_float2(
-                    max(roughness / aspect, 1e-4f),
-                    max(roughness * aspect, 1e-4f)));
-                // t_rot hoisted to construction time (t_rot_val, item 10).
-                MicrofacetBSDF spec{albedo, alpha, metallic, ior,
-                                    iridescence_val, iridescence_ior_val, iridescence_thickness_val,
-                                    t_rot_val, bitangent_sign,
-                                    attenuation_val, conductor_k_val};
-                Float3 spec_eval = spec.evaluate(wo, wi, normal);
-                Float spec_lum = max(dot(albedo, make_float3(0.2126f, 0.7152f, 0.0722f)), 1e-6f);
-                Float3 albedo_chroma = albedo / spec_lum;
-                Float3 spec_tint_color = (1.f - specular_tint_val) * make_float3(1.f) + specular_tint_val * albedo_chroma;
-                f += spec_eval * spec_tint_color;
-#if NT_ENABLE_MS_GGX
-                // Kulla-Conty f_ms — invariants hoisted to resolve_surface;
-                // only the E_i fit is per-call. See docs/ms_ggx_compensation.md.
-                $if(dot(ms_f_avg, ms_f_avg) > 0.f) {
-                    Float E_i_ms = ggx_directional_albedo_fit(
-                        abs(dot(wi, normal)), sqrt(alpha.x * alpha.y));
-                    f += ms_f_avg * ((1.f - ms_e_o) * (1.f - E_i_ms)
-                                     / (pi * max(1.f - ms_e_avg, 1e-3f)));
-                };
-#endif
-            };
-
-            // Slot 1: Diffuse
-            $if(lobe_list.weights[1] > 0.f) {
-                LambertianBSDF diffuse{albedo};
-                f += lobe_list.weights[1] * diffuse.evaluate(wo, wi, normal);
-            };
-
-            // Slot 2: Fabric
-            $if(lobe_list.weights[2] > 0.f) {
-                FabricDiffuseBSDF fabric{albedo};
-                f += lobe_list.weights[2] * fabric.evaluate(wo, wi, normal);
-            };
-
-            // Slot 3: Subsurface
-            $if(lobe_list.weights[3] > 0.f) {
-                Float3 sss_tx_color = albedo * exp(-attenuation_val / max(attenuation_distance_val, 1e-4f));
-                SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color,
-                                    ite(flatness_val > 0.f, diffuse_trans_val, 0.f), ior};
-                f += lobe_list.weights[3] * sss.evaluate(wo, wi, normal);
-            };
-
-            // Slot 4: Transmission (Phase 2B — MicrofacetTransmissionBSDF)
-            $if(lobe_list.weights[4] > 0.f) {
-                MicrofacetTransmissionBSDF tx{
-                    attenuation_val,
-                    roughness_to_alpha(make_float2(roughness)),
-                    1.f / ior, ior};
-                f += lobe_list.weights[4] * tx.evaluate(wo, wi, normal);
-            };
-
-            // Slot 5: Sheen (additive)
-            $if(lobe_list.weights[5] > 0.f) {
-                SheenBSDF sheen{1.0f, sheen_tint_val, albedo, roughness};
-                f += lobe_list.weights[5] * sheen.evaluate(wo, wi, normal);
-            };
-
-            // Slot 6: Clearcoat (additive). strength=1.0 — weights[6] already
-            // carries 0.25 * clearcoat_val from build_lobe_list_for_layer.
-            $if(lobe_list.weights[6] > 0.f) {
-                ClearcoatBSDF cc{1.0f, clearcoat_gloss_val, 1.5f};
-                f += lobe_list.weights[6] * cc.evaluate(wo, wi, normal);
-            };
-        };
-    };
+    evaluate_split(wo, wi, normal, f, f);
     return f;
 }
 
-// (dispatch_lobe_evaluate_split removed in Option A slot-specialized refactor.
-//  Per-slot routing now inlined directly in MaterialBSDF::evaluate_split.)
 
 void MaterialBSDF::evaluate_split(
     Expr<float3> wo,
@@ -1386,86 +1169,48 @@ void MaterialBSDF::evaluate_split(
     out_specular = def(make_float3(0.f));
 
     $if(has_composed_lobe_list) {
-        // ==============================================================
-        // Phase 2D layered path. Routing:
-        //   slot 0 (coat Clearcoat)           → out_specular
-        //   slot 1 (SpecularMetal|DeltaDielectric) → specular / split
-        //   slot 2 Diffuse                    → out_diffuse
-        //   slot 3 Fabric                     → out_diffuse
-        //   slot 4 Subsurface                 → out_diffuse
-        //   slot 5 Transmission               → out_diffuse
-        //   slot 6 Sheen (base additive)      → out_specular
-        //   slot 7 Clearcoat (base additive)  → out_specular
-        //   slot 8 Fuzz Sheen                 → out_specular
-        // ==============================================================
         using UL = LobeType;
 
         // base_scale = (1-F12)·(1-F23): forwarded from resolve_surface_layered.
-        // NT_ENABLE_TWO_INTERFACE_FRESNEL drops the coat_clearcoat_val > 0 gate so
-        // Dielectric coats (which don't set clearcoat_val) still attenuate the base.
-        // Safe because coat_F12 / coat_F23 default to 0 → base_scale = 1 when no coat.
-        #if NT_ENABLE_TWO_INTERFACE_FRESNEL
+        // Dielectric coats (which don't set clearcoat_val) attenuate the base too;
+        // coat_F12 / coat_F23 default to 0 → base_scale = 1 when no coat.
         Float base_scale_es = (1.f - coat_F12) * (1.f - coat_F23)
                             * (1.f - lobe_list.weights[8]);
-        #else
-        Float base_scale_es = def(1.f - lobe_list.weights[8]);
-        $if(coat_clearcoat_val > 0.f) {
-            Float cos_theta_o_es = max(dot(wo, normal), 0.f);
-            Float F_coat_es = fresnel_dielectric(cos_theta_o_es, 1.0f, coat_ior);
-            base_scale_es = (1.f - F_coat_es) * (1.f - lobe_list.weights[8]);
-        };
-        #endif
 
-        // Slot 0: coat → specular. Dielectric coat uses MicrofacetBSDF (gated by
-        // NT_ENABLE_TWO_INTERFACE_FRESNEL); Clearcoat uses ClearcoatBSDF.
-        // Evaluated at coat_normal (the coat's own normal map; = normal when
-        // the coat has none).
+        
         $if(lobe_list.weights[0] > 0.f) {
-            #if NT_ENABLE_TWO_INTERFACE_FRESNEL
             $if(coat_bsdf_type == 3u) {
                 Float2 coat_alpha = roughness_to_alpha(make_float2(coat_roughness));
+                
                 MicrofacetBSDF coat_microfacet{
                     make_float3(1.f), coat_alpha, 0.f, coat_ior,
                     0.f, 1.3f, 0.f,
-                    tangent_dir, bitangent_sign,
+                    coat_tnb_val,
                     attenuation_val, conductor_k_val};
-                out_specular += lobe_list.weights[0] * coat_microfacet.evaluate(wo, wi, coat_normal);
+                out_specular += lobe_list.weights[0] * coat_microfacet.evaluate(wo, wi);
             } $else {
                 ClearcoatBSDF cc{1.0f, coat_clearcoat_gloss_val, coat_ior};
                 out_specular += lobe_list.weights[0] * cc.evaluate(wo, wi, coat_normal);
             };
-            #else
-            ClearcoatBSDF cc{1.0f, coat_clearcoat_gloss_val, coat_ior};
-            out_specular += lobe_list.weights[0] * cc.evaluate(wo, wi, coat_normal);
-            #endif
         };
 
-        // Slot 1: SpecularMetal → specular, DeltaDielectric → split.
-        // SpecularMetal always evaluated with weight = base_scale (pre-refactor
-        // semantics: dielectric GGX always present for non-metals).
+        
         {
             UInt t1 = lobe_type(lobe_list.type_flags[1]);
-            $if(t1 == static_cast<uint>(UL::SpecularMetal)) {
-                Float aspect = sqrt(max(1.f - anisotropic_val * 0.9f, 0.1f));
-                Float2 alpha = roughness_to_alpha(make_float2(
-                    max(roughness / aspect, 1e-4f),
-                    max(roughness * aspect, 1e-4f)));
-                // t_rot hoisted to construction time (t_rot_val, item 10).
-                MicrofacetBSDF spec{albedo, alpha, metallic, ior,
+            $if(t1 == static_cast<uint>(UL::SpecularMetal) & (spec_gate > 0.f)) {
+                
+                MicrofacetBSDF spec{albedo, alpha_val, metallic, ior,
                                     iridescence_val, iridescence_ior_val, iridescence_thickness_val,
-                                    t_rot_val, bitangent_sign,
+                                    tnb_val,
                                     attenuation_val, conductor_k_val};
-                Float3 spec_eval = spec.evaluate(wo, wi, normal);
-                Float spec_lum = max(dot(albedo, make_float3(0.2126f, 0.7152f, 0.0722f)), 1e-6f);
-                Float3 albedo_chroma = albedo / spec_lum;
-                Float3 spec_tint_color = (1.f - specular_tint_val) * make_float3(1.f) + specular_tint_val * albedo_chroma;
-                out_specular += base_scale_es * spec_eval * spec_tint_color;
+                Float3 spec_eval = spec.evaluate(wo, wi);
+                out_specular += base_scale_es * spec_eval * spec_tint_color_val;
 #if NT_ENABLE_MS_GGX
                 // Kulla-Conty f_ms — invariants hoisted to resolve_surface;
                 // only the E_i fit is per-call. See docs/ms_ggx_compensation.md.
                 $if(dot(ms_f_avg, ms_f_avg) > 0.f) {
                     Float E_i_ms = ggx_directional_albedo_fit(
-                        abs(dot(wi, normal)), sqrt(alpha.x * alpha.y));
+                        abs(dot(wi, normal)), sqrt(alpha_val.x * alpha_val.y));
                     out_specular += base_scale_es * ms_f_avg * ((1.f - ms_e_o) * (1.f - E_i_ms)
                                                                 / (pi * max(1.f - ms_e_avg, 1e-3f)));
                 };
@@ -1490,27 +1235,22 @@ void MaterialBSDF::evaluate_split(
             };
         };
 
-        // Slot 2: Diffuse → diffuse
         $if(lobe_list.weights[2] > 0.f) {
             LambertianBSDF diffuse{albedo};
             out_diffuse += lobe_list.weights[2] * diffuse.evaluate(wo, wi, normal);
         };
 
-        // Slot 3: Fabric → diffuse
         $if(lobe_list.weights[3] > 0.f) {
             FabricDiffuseBSDF fabric{albedo};
             out_diffuse += lobe_list.weights[3] * fabric.evaluate(wo, wi, normal);
         };
 
-        // Slot 4: Subsurface → diffuse
         $if(lobe_list.weights[4] > 0.f) {
-            Float3 sss_tx_color = albedo * exp(-attenuation_val / max(attenuation_distance_val, 1e-4f));
-            SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color,
+            SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color_val,
                                 ite(flatness_val > 0.f, diffuse_trans_val, 0.f), ior};
             out_diffuse += lobe_list.weights[4] * sss.evaluate(wo, wi, normal);
         };
 
-        // Slot 5: Transmission → diffuse
         $if(lobe_list.weights[5] > 0.f) {
             MicrofacetTransmissionBSDF tx{
                 attenuation_val,
@@ -1519,33 +1259,25 @@ void MaterialBSDF::evaluate_split(
             out_diffuse += lobe_list.weights[5] * tx.evaluate(wo, wi, normal);
         };
 
-        // Slot 6: Sheen (base additive) → specular. The sheen lobe is
-        // mix(white, albedo, tint) — not albedo-proportional, so it must not
-        // be divided by the diffuse demod factor (green/magenta amplification
-        // on saturated fabrics); the spec channel has no albedo demod.
+        
         $if(lobe_list.weights[6] > 0.f) {
             SheenBSDF sheen{1.0f, sheen_tint_val, albedo, roughness};
             out_specular += lobe_list.weights[6] * sheen.evaluate(wo, wi, normal);
         };
 
-        // Slot 7: Clearcoat (base additive) → specular. strength=1.0.
         $if(lobe_list.weights[7] > 0.f) {
             ClearcoatBSDF cc{1.0f, clearcoat_gloss_val, 1.5f};
             out_specular += lobe_list.weights[7] * cc.evaluate(wo, wi, normal);
         };
 
-        // Slot 8: Fuzz Sheen → specular (see slot 6: white-dominant lobe,
-        // not albedo-proportional)
+        
         $if(lobe_list.weights[8] > 0.f) {
             SheenBSDF sheen{1.0f, fuzz_sheen_tint_val, fuzz_albedo, fuzz_sheen_roughness_val};
             out_specular += lobe_list.weights[8] * sheen.evaluate(wo, wi, normal);
         };
     }
     $else {
-        // ==============================================================
-        // Phase 1 slot-specialized path (single-layer).
-        // ==============================================================
-        // --- Delta dielectric path (count==1) ---
+        
         $if(lobe_list.count == 1u) {
             Float w0 = lobe_list.weights[0];
             $if(w0 > 0.f) {
@@ -1564,59 +1296,44 @@ void MaterialBSDF::evaluate_split(
                 };
             };
         }
-        // --- Standard layered path ---
         $else {
-            // Slot 0: SpecularMetal → specular channel. Always evaluated with
-            // weight 1 (pre-refactor semantics — dielectric GGX always present
-            // for non-metals, even when metallic==0 and weights[0]==0).
-            {
-                Float aspect = sqrt(max(1.f - anisotropic_val * 0.9f, 0.1f));
-                Float2 alpha = roughness_to_alpha(make_float2(
-                    max(roughness / aspect, 1e-4f),
-                    max(roughness * aspect, 1e-4f)));
-                // t_rot hoisted to construction time (t_rot_val, item 10).
-                MicrofacetBSDF spec{albedo, alpha, metallic, ior,
+            
+            $if(spec_gate > 0.f) {
+                
+                MicrofacetBSDF spec{albedo, alpha_val, metallic, ior,
                                     iridescence_val, iridescence_ior_val, iridescence_thickness_val,
-                                    t_rot_val, bitangent_sign,
+                                    tnb_val,
                                     attenuation_val, conductor_k_val};
-                Float3 spec_eval = spec.evaluate(wo, wi, normal);
-                Float spec_lum = max(dot(albedo, make_float3(0.2126f, 0.7152f, 0.0722f)), 1e-6f);
-                Float3 albedo_chroma = albedo / spec_lum;
-                Float3 spec_tint_color = (1.f - specular_tint_val) * make_float3(1.f) + specular_tint_val * albedo_chroma;
-                out_specular += spec_eval * spec_tint_color;
+                Float3 spec_eval = spec.evaluate(wo, wi);
+                out_specular += spec_eval * spec_tint_color_val;
 #if NT_ENABLE_MS_GGX
                 // Kulla-Conty f_ms — invariants hoisted to resolve_surface;
                 // only the E_i fit is per-call. See docs/ms_ggx_compensation.md.
                 $if(dot(ms_f_avg, ms_f_avg) > 0.f) {
                     Float E_i_ms = ggx_directional_albedo_fit(
-                        abs(dot(wi, normal)), sqrt(alpha.x * alpha.y));
+                        abs(dot(wi, normal)), sqrt(alpha_val.x * alpha_val.y));
                     out_specular += ms_f_avg * ((1.f - ms_e_o) * (1.f - E_i_ms)
                                                 / (pi * max(1.f - ms_e_avg, 1e-3f)));
                 };
 #endif
             };
 
-            // Slot 1: Diffuse → diffuse channel
             $if(lobe_list.weights[1] > 0.f) {
                 LambertianBSDF diffuse{albedo};
                 out_diffuse += lobe_list.weights[1] * diffuse.evaluate(wo, wi, normal);
             };
 
-            // Slot 2: Fabric → diffuse channel
             $if(lobe_list.weights[2] > 0.f) {
                 FabricDiffuseBSDF fabric{albedo};
                 out_diffuse += lobe_list.weights[2] * fabric.evaluate(wo, wi, normal);
             };
 
-            // Slot 3: Subsurface → diffuse channel
             $if(lobe_list.weights[3] > 0.f) {
-                Float3 sss_tx_color = albedo * exp(-attenuation_val / max(attenuation_distance_val, 1e-4f));
-                SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color,
+                SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color_val,
                                     ite(flatness_val > 0.f, diffuse_trans_val, 0.f), ior};
                 out_diffuse += lobe_list.weights[3] * sss.evaluate(wo, wi, normal);
             };
 
-        // Slot 4: Transmission → diffuse channel (Phase 2B)
         $if(lobe_list.weights[4] > 0.f) {
             MicrofacetTransmissionBSDF tx{
                 attenuation_val,
@@ -1625,14 +1342,12 @@ void MaterialBSDF::evaluate_split(
             out_diffuse += lobe_list.weights[4] * tx.evaluate(wo, wi, normal);
         };
 
-        // Slot 5: Sheen → specular channel (white-dominant lobe, not
-        // albedo-proportional — see composed-path slot 6 comment)
+        
         $if(lobe_list.weights[5] > 0.f) {
             SheenBSDF sheen{1.0f, sheen_tint_val, albedo, roughness};
             out_specular += lobe_list.weights[5] * sheen.evaluate(wo, wi, normal);
         };
 
-        // Slot 6: Clearcoat → specular channel. strength=1.0.
         $if(lobe_list.weights[6] > 0.f) {
             ClearcoatBSDF cc{1.0f, clearcoat_gloss_val, 1.5f};
             out_specular += lobe_list.weights[6] * cc.evaluate(wo, wi, normal);
@@ -1641,8 +1356,6 @@ void MaterialBSDF::evaluate_split(
     };
 }
 
-// (dispatch_lobe_sample removed in Option A slot-specialized refactor.
-//  Per-slot sampling now inlined directly in MaterialBSDF::sample.)
 
 Float3 MaterialBSDF::sample(
     Expr<float3> wo,
@@ -1651,14 +1364,9 @@ Float3 MaterialBSDF::sample(
     Float& out_pdf) const noexcept {
     Float r = u.x;
     Float3 wi = def(make_float3(0.f));
-    Float p  = def(0.f);
 
     $if(has_composed_lobe_list) {
-        // ==============================================================
-        // Phase 2D layered path. Sampling pool = slots 1-5 (base's 0-4),
-        // plus slot 0 (coat) under NT_ENABLE_COAT_SAMPLING. Base additive
-        // (6, 7) and fuzz (8) are NOT in the pool.
-        // ==============================================================
+        
         using UL = LobeType;
 
         Float threshold = def(0.f);
@@ -1679,11 +1387,7 @@ Float3 MaterialBSDF::sample(
         // r_cmp = r (bit-identical).
         Float pool_sum = def(0.f);
 #if NT_ENABLE_COAT_SAMPLING
-        // Fresnel-gated coat pool weight: the coat lobe's directional energy at
-        // NoV is ~F12 of the slot weight, so gate the pick probability by the
-        // same factor — the single BRDF candidate then follows the energy
-        // (normal incidence → base lobes, grazing → coat). weights[0] == 0
-        // (no coat) → gate is 0. Must mirror MaterialBSDF::pdf exactly.
+        
         Float coat_pool_w = lobe_list.weights[0] * coat_F12;
         pool_sum += coat_pool_w;
 #endif
@@ -1693,7 +1397,6 @@ Float3 MaterialBSDF::sample(
         pool_sum += lobe_list.weights[4];
         pool_sum += lobe_list.weights[5];
 #if NT_ENABLE_SHEEN_SAMPLING
-        // Base's own sheen (6) + fuzz sheen (8) join the pool
         pool_sum += lobe_list.weights[6];
         pool_sum += lobe_list.weights[8];
 #endif
@@ -1702,9 +1405,7 @@ Float3 MaterialBSDF::sample(
         Float r_cmp = r;
 #endif
 
-        // Picker over pool slots
 #if NT_ENABLE_COAT_SAMPLING
-        // Slot 0: coat (Clearcoat or Dielectric) — gated weight, not weights[0]
         {
             Float w = coat_pool_w;
             threshold += w;
@@ -1756,7 +1457,6 @@ Float3 MaterialBSDF::sample(
             };
         };
 #if NT_ENABLE_SHEEN_SAMPLING
-        // Slots 6 (base's own sheen) + 8 (fuzz sheen)
         {
             Float w = lobe_list.weights[6];
             threshold += w;
@@ -1784,70 +1484,59 @@ Float3 MaterialBSDF::sample(
         Float r_offset = clamp(r_cmp - threshold_before, 0.f, weight_chosen);
         Float2 u_local = make_float2(r_offset / max(weight_chosen, 1e-6f), u.y);
 
-        // Sample dispatch
         Float lobe_pdf_sink = def(0.f);
 #if NT_ENABLE_COAT_SAMPLING
-        // Slot 0: coat — same dual dispatch as evaluate()'s slot 0, sampled
-        // about coat_normal (the coat's own normal map; = normal when none).
+        
         $if(chosen == 0u) {
-            #if NT_ENABLE_TWO_INTERFACE_FRESNEL
             $if(coat_bsdf_type == 3u) {
                 Float2 coat_alpha = roughness_to_alpha(make_float2(coat_roughness));
+                
                 MicrofacetBSDF coat_microfacet{
                     make_float3(1.f), coat_alpha, 0.f, coat_ior,
                     0.f, 1.3f, 0.f,
-                    tangent_dir, bitangent_sign,
+                    coat_tnb_val,
                     attenuation_val, conductor_k_val};
-                wi = coat_microfacet.sample(wo, coat_normal, u_local, lobe_pdf_sink);
+                wi = coat_microfacet.sample<false>(wo, u_local, lobe_pdf_sink);
             } $else {
                 ClearcoatBSDF cc{1.0f, coat_clearcoat_gloss_val, coat_ior};
-                wi = cc.sample(wo, coat_normal, u_local, lobe_pdf_sink);
+                wi = cc.sample<false>(wo, coat_normal, u_local, lobe_pdf_sink);
             };
-            #else
-            ClearcoatBSDF cc{1.0f, coat_clearcoat_gloss_val, coat_ior};
-            wi = cc.sample(wo, coat_normal, u_local, lobe_pdf_sink);
-            #endif
         };
 #endif
         $if(chosen == 1u) {
             UInt t1 = lobe_type(lobe_list.type_flags[1]);
             $if(t1 == static_cast<uint>(UL::SpecularMetal)) {
-                Float aspect = sqrt(max(1.f - anisotropic_val * 0.9f, 0.1f));
-                Float2 alpha = roughness_to_alpha(make_float2(
-                    max(roughness / aspect, 1e-4f),
-                    max(roughness * aspect, 1e-4f)));
-                // t_rot hoisted to construction time (t_rot_val, item 10).
-                MicrofacetBSDF spec{albedo, alpha, metallic, ior,
+                
+                MicrofacetBSDF spec{albedo, alpha_val, metallic, ior,
                                     iridescence_val, iridescence_ior_val, iridescence_thickness_val,
-                                    t_rot_val, bitangent_sign,
+                                    tnb_val,
                                     attenuation_val, conductor_k_val};
-                wi = spec.sample(wo, normal, u_local, lobe_pdf_sink);
+                wi = spec.sample<false>(wo, u_local, lobe_pdf_sink);
             }
             $elif(t1 == static_cast<uint>(UL::DeltaDielectric)) {
                 $if(bsdf_type == 11u) {
                     ThinDielectricBSDF thin{albedo, roughness, ior};
-                    wi = thin.sample(wo, normal, u_local, lobe_pdf_sink);
+                    wi = thin.sample<false>(wo, normal, u_local, lobe_pdf_sink);
                 }
                 $else {
                     DielectricBSDF di{attenuation_val, roughness, ior};
                     Bool discard_is_tx;
-                    wi = di.sample(wo, normal, u_local, lobe_pdf_sink, discard_is_tx);
+                    wi = di.sample<false>(wo, normal, u_local, lobe_pdf_sink, discard_is_tx);
                 };
             };
         }
         $elif(chosen == 2u) {
             LambertianBSDF diffuse{albedo};
-            wi = diffuse.sample(wo, normal, u_local, lobe_pdf_sink);
+            wi = diffuse.sample<false>(wo, normal, u_local, lobe_pdf_sink);
         }
         $elif(chosen == 3u) {
             FabricDiffuseBSDF fabric{albedo};
-            wi = fabric.sample(wo, normal, u_local, lobe_pdf_sink);
+            wi = fabric.sample<false>(wo, normal, u_local, lobe_pdf_sink);
         }
         $elif(chosen == 4u) {
-            Float3 sss_tx_color = albedo * exp(-attenuation_val / max(attenuation_distance_val, 1e-4f));
-            SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color,
+            SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color_val,
                                 ite(flatness_val > 0.f, diffuse_trans_val, 0.f), ior};
-            wi = sss.sample(wo, normal, u_local, lobe_pdf_sink);
+            wi = sss.sample<false>(wo, normal, u_local, lobe_pdf_sink);
         }
         $elif(chosen == 5u) {
             MicrofacetTransmissionBSDF tx{
@@ -1855,110 +1544,20 @@ Float3 MaterialBSDF::sample(
                 roughness_to_alpha(make_float2(roughness)),
                 1.f / ior, ior};
             Bool discard_is_tx;
-            wi = tx.sample(wo, normal, u_local, lobe_pdf_sink, discard_is_tx);
+            wi = tx.sample<false>(wo, normal, u_local, lobe_pdf_sink, discard_is_tx);
         }
 #if NT_ENABLE_SHEEN_SAMPLING
         $elif(chosen == 6u) {
             SheenBSDF sheen{1.0f, sheen_tint_val, albedo, roughness};
-            wi = sheen.sample(wo, normal, u_local, lobe_pdf_sink);
+            wi = sheen.sample<false>(wo, normal, u_local, lobe_pdf_sink);
         }
         $elif(chosen == 8u) {
             SheenBSDF sheen{1.0f, fuzz_sheen_tint_val, fuzz_albedo, fuzz_sheen_roughness_val};
-            wi = sheen.sample(wo, normal, u_local, lobe_pdf_sink);
+            wi = sheen.sample<false>(wo, normal, u_local, lobe_pdf_sink);
         }
 #endif
         ;
 
-        // Mixture PDF over pool slots
-#if NT_ENABLE_COAT_SAMPLING
-        // Slot 0: coat — keeps f (evaluate slot 0) and p consistent
-        // (evaluated at coat_normal, like evaluate/sample).
-        $if(lobe_list.weights[0] > 0.f) {
-            #if NT_ENABLE_TWO_INTERFACE_FRESNEL
-            $if(coat_bsdf_type == 3u) {
-                Float2 coat_alpha = roughness_to_alpha(make_float2(coat_roughness));
-                MicrofacetBSDF coat_microfacet{
-                    make_float3(1.f), coat_alpha, 0.f, coat_ior,
-                    0.f, 1.3f, 0.f,
-                    tangent_dir, bitangent_sign,
-                    attenuation_val, conductor_k_val};
-                p += coat_pool_w * coat_microfacet.pdf(wo, wi, coat_normal);
-            } $else {
-                ClearcoatBSDF cc{1.0f, coat_clearcoat_gloss_val, coat_ior};
-                p += coat_pool_w * cc.pdf(wo, wi, coat_normal);
-            };
-            #else
-            ClearcoatBSDF cc{1.0f, coat_clearcoat_gloss_val, coat_ior};
-            p += coat_pool_w * cc.pdf(wo, wi, coat_normal);
-            #endif
-        };
-#endif
-        $if(lobe_list.weights[1] > 0.f) {
-            UInt t1 = lobe_type(lobe_list.type_flags[1]);
-            $if(t1 == static_cast<uint>(UL::SpecularMetal)) {
-                Float aspect = sqrt(max(1.f - anisotropic_val * 0.9f, 0.1f));
-                Float2 alpha = roughness_to_alpha(make_float2(
-                    max(roughness / aspect, 1e-4f),
-                    max(roughness * aspect, 1e-4f)));
-                // t_rot hoisted to construction time (t_rot_val, item 10).
-                MicrofacetBSDF spec{albedo, alpha, metallic, ior,
-                                    iridescence_val, iridescence_ior_val, iridescence_thickness_val,
-                                    t_rot_val, bitangent_sign,
-                                    attenuation_val, conductor_k_val};
-                p += lobe_list.weights[1] * spec.pdf(wo, wi, normal);
-            }
-            $elif(t1 == static_cast<uint>(UL::DeltaDielectric)) {
-                $if(bsdf_type == 11u) {
-                    ThinDielectricBSDF thin{albedo, roughness, ior};
-                    p += lobe_list.weights[1] * thin.pdf(wo, wi, normal);
-                }
-                $else {
-                    DielectricBSDF di{attenuation_val, roughness, ior};
-                    Float di_pdf = di.pdf(wo, wi, normal);
-                    Bool is_tx = dot(wo, normal) * dot(wi, normal) < 0.0f;
-                    p += lobe_list.weights[1] * ite(is_tx, di_pdf * specular_trans_val, di_pdf);
-                };
-            };
-        };
-        $if(lobe_list.weights[2] > 0.f) {
-            LambertianBSDF diffuse{albedo};
-            p += lobe_list.weights[2] * diffuse.pdf(wo, wi, normal);
-        };
-        $if(lobe_list.weights[3] > 0.f) {
-            FabricDiffuseBSDF fabric{albedo};
-            p += lobe_list.weights[3] * fabric.pdf(wo, wi, normal);
-        };
-        $if(lobe_list.weights[4] > 0.f) {
-            Float3 sss_tx_color = albedo * exp(-attenuation_val / max(attenuation_distance_val, 1e-4f));
-            SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color,
-                                ite(flatness_val > 0.f, diffuse_trans_val, 0.f), ior};
-            p += lobe_list.weights[4] * sss.pdf(wo, wi, normal);
-        };
-        $if(lobe_list.weights[5] > 0.f) {
-            MicrofacetTransmissionBSDF tx{
-                attenuation_val,
-                roughness_to_alpha(make_float2(roughness)),
-                1.f / ior, ior};
-            p += lobe_list.weights[5] * tx.pdf(wo, wi, normal);
-        };
-#if NT_ENABLE_SHEEN_SAMPLING
-        // Slots 6 & 8: sheen (base's own + fuzz) — keeps f (evaluate slots
-        // 6/8) and p consistent
-        $if(lobe_list.weights[6] > 0.f) {
-            SheenBSDF sheen{1.0f, sheen_tint_val, albedo, roughness};
-            p += lobe_list.weights[6] * sheen.pdf(wo, wi, normal);
-        };
-        $if(lobe_list.weights[8] > 0.f) {
-            SheenBSDF sheen{1.0f, fuzz_sheen_tint_val, fuzz_albedo, fuzz_sheen_roughness_val};
-            p += lobe_list.weights[8] * sheen.pdf(wo, wi, normal);
-        };
-#endif
-#if NT_ENABLE_COAT_SAMPLING || NT_ENABLE_SHEEN_SAMPLING
-        // The picker picks slot i with probability w_i/pool_sum (r is rescaled
-        // by pool_sum), so the true sampling density is mixture/pool_sum —
-        // divide here or every f/pdf estimate is biased by 1/pool_sum.
-        p = p / max(pool_sum, 1e-6f);
-#endif
     }
     $else {
         // ==============================================================
@@ -1987,7 +1586,6 @@ Float3 MaterialBSDF::sample(
         UInt  last_chosen = def(0u);
         Bool  any_valid = def(false);
 
-        // --- Picker: slots 0-4 ---
         {
             Float w = lobe_list.weights[0];
             threshold += w;
@@ -2056,40 +1654,35 @@ Float3 MaterialBSDF::sample(
             $if(lobe_list.count == 1u) {
                 $if(bsdf_type == 11u) {
                     ThinDielectricBSDF thin{albedo, roughness, ior};
-                    wi = thin.sample(wo, normal, u_local, lobe_pdf_sink);
+                    wi = thin.sample<false>(wo, normal, u_local, lobe_pdf_sink);
                 }
                 $else {
                     DielectricBSDF di{attenuation_val, roughness, ior};
                     Bool discard_is_tx;
-                    wi = di.sample(wo, normal, u_local, lobe_pdf_sink, discard_is_tx);
+                    wi = di.sample<false>(wo, normal, u_local, lobe_pdf_sink, discard_is_tx);
                 };
             }
             $else {
-                Float aspect = sqrt(max(1.f - anisotropic_val * 0.9f, 0.1f));
-                Float2 alpha = roughness_to_alpha(make_float2(
-                    max(roughness / aspect, 1e-4f),
-                    max(roughness * aspect, 1e-4f)));
-                // t_rot hoisted to construction time (t_rot_val, item 10).
-                MicrofacetBSDF spec{albedo, alpha, metallic, ior,
+                
+                MicrofacetBSDF spec{albedo, alpha_val, metallic, ior,
                                     iridescence_val, iridescence_ior_val, iridescence_thickness_val,
-                                    t_rot_val, bitangent_sign,
+                                    tnb_val,
                                     attenuation_val, conductor_k_val};
-                wi = spec.sample(wo, normal, u_local, lobe_pdf_sink);
+                wi = spec.sample<false>(wo, u_local, lobe_pdf_sink);
             };
         }
         $elif(chosen == 1u) {
             LambertianBSDF diffuse{albedo};
-            wi = diffuse.sample(wo, normal, u_local, lobe_pdf_sink);
+            wi = diffuse.sample<false>(wo, normal, u_local, lobe_pdf_sink);
         }
         $elif(chosen == 2u) {
             FabricDiffuseBSDF fabric{albedo};
-            wi = fabric.sample(wo, normal, u_local, lobe_pdf_sink);
+            wi = fabric.sample<false>(wo, normal, u_local, lobe_pdf_sink);
         }
         $elif(chosen == 3u) {
-            Float3 sss_tx_color = albedo * exp(-attenuation_val / max(attenuation_distance_val, 1e-4f));
-            SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color,
+            SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color_val,
                                 ite(flatness_val > 0.f, diffuse_trans_val, 0.f), ior};
-            wi = sss.sample(wo, normal, u_local, lobe_pdf_sink);
+            wi = sss.sample<false>(wo, normal, u_local, lobe_pdf_sink);
         }
         $elif(chosen == 4u) {
             MicrofacetTransmissionBSDF tx{
@@ -2097,80 +1690,22 @@ Float3 MaterialBSDF::sample(
                 roughness_to_alpha(make_float2(roughness)),
                 1.f / ior, ior};
             Bool discard_is_tx;
-            wi = tx.sample(wo, normal, u_local, lobe_pdf_sink, discard_is_tx);
+            wi = tx.sample<false>(wo, normal, u_local, lobe_pdf_sink, discard_is_tx);
         }
 #if NT_ENABLE_SHEEN_SAMPLING
         $elif(chosen == 5u) {
             SheenBSDF sheen{1.0f, sheen_tint_val, albedo, roughness};
-            wi = sheen.sample(wo, normal, u_local, lobe_pdf_sink);
+            wi = sheen.sample<false>(wo, normal, u_local, lobe_pdf_sink);
         }
 #endif
         ;
 
-        // Mixture PDF
-        $if(lobe_list.weights[0] > 0.f) {
-            $if(lobe_list.count == 1u) {
-                $if(bsdf_type == 11u) {
-                    ThinDielectricBSDF thin{albedo, roughness, ior};
-                    p += lobe_list.weights[0] * thin.pdf(wo, wi, normal);
-                }
-                $else {
-                    DielectricBSDF di{attenuation_val, roughness, ior};
-                    Float di_pdf = di.pdf(wo, wi, normal);
-                    Bool is_tx = dot(wo, normal) * dot(wi, normal) < 0.0f;
-                    p += lobe_list.weights[0] * ite(is_tx, di_pdf * specular_trans_val, di_pdf);
-                };
-            }
-            $else {
-                Float aspect = sqrt(max(1.f - anisotropic_val * 0.9f, 0.1f));
-                Float2 alpha = roughness_to_alpha(make_float2(
-                    max(roughness / aspect, 1e-4f),
-                    max(roughness * aspect, 1e-4f)));
-                // t_rot hoisted to construction time (t_rot_val, item 10).
-                MicrofacetBSDF spec{albedo, alpha, metallic, ior,
-                                    iridescence_val, iridescence_ior_val, iridescence_thickness_val,
-                                    t_rot_val, bitangent_sign,
-                                    attenuation_val, conductor_k_val};
-                p += lobe_list.weights[0] * spec.pdf(wo, wi, normal);
-            };
-        };
-        $if(1u < lobe_list.count & lobe_list.weights[1] > 0.f) {
-            LambertianBSDF diffuse{albedo};
-            p += lobe_list.weights[1] * diffuse.pdf(wo, wi, normal);
-        };
-        $if(2u < lobe_list.count & lobe_list.weights[2] > 0.f) {
-            FabricDiffuseBSDF fabric{albedo};
-            p += lobe_list.weights[2] * fabric.pdf(wo, wi, normal);
-        };
-        $if(3u < lobe_list.count & lobe_list.weights[3] > 0.f) {
-            Float3 sss_tx_color = albedo * exp(-attenuation_val / max(attenuation_distance_val, 1e-4f));
-            SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color,
-                                ite(flatness_val > 0.f, diffuse_trans_val, 0.f), ior};
-            p += lobe_list.weights[3] * sss.pdf(wo, wi, normal);
-        };
-        $if(4u < lobe_list.count & lobe_list.weights[4] > 0.f) {
-            MicrofacetTransmissionBSDF tx{
-                attenuation_val,
-                roughness_to_alpha(make_float2(roughness)),
-                1.f / ior, ior};
-            p += lobe_list.weights[4] * tx.pdf(wo, wi, normal);
-        };
-#if NT_ENABLE_SHEEN_SAMPLING
-        $if(5u < lobe_list.count & lobe_list.weights[5] > 0.f) {
-            SheenBSDF sheen{1.0f, sheen_tint_val, albedo, roughness};
-            p += lobe_list.weights[5] * sheen.pdf(wo, wi, normal);
-        };
-        // True sampling density is mixture/pool_sum (r was rescaled above).
-        p = p / max(pool_sum_sl, 1e-6f);
-#endif
     };
 
-    out_pdf = p;
+    
+    out_pdf = pdf(wo, wi, normal);
     return wi;
 }
-
-// (dispatch_lobe_pdf removed in Option A slot-specialized refactor.
-//  Per-slot pdf now inlined directly in MaterialBSDF::pdf.)
 
 Float MaterialBSDF::pdf(
     Expr<float3> wo,
@@ -2179,20 +1714,19 @@ Float MaterialBSDF::pdf(
     Float p = def(0.f);
 
     $if(has_composed_lobe_list) {
-        // ==============================================================
-        // Phase 2D layered path. Sum pdf over sampling-pool slots 1-5
-        // (plus slot 0 under NT_ENABLE_COAT_SAMPLING — must mirror the
-        // mixture pdf in sample() so f/p stays consistent).
-        // ==============================================================
+        
         using UL = LobeType;
 
 #if NT_ENABLE_COAT_SAMPLING || NT_ENABLE_SHEEN_SAMPLING
-        // Same pool sum as sample()'s picker — the mixture below must be
-        // divided by it to report the true sampling density.
+        // Same pool sum as sample()'s picker pool (the one intentional
+        // remaining mirror — sample keeps its own copy for r_cmp); the
+        // mixture below must be divided by it to report the true sampling
+        // density.
         Float pool_sum = def(0.f);
 #if NT_ENABLE_COAT_SAMPLING
         // Fresnel-gated coat pool weight — MUST be the same expression as
-        // sample()'s (weights[0] * coat_F12) or f/pdf goes biased.
+        // the picker's in sample() (weights[0] * coat_F12) or the sampling
+        // density goes biased against this pdf.
         Float coat_pool_w = lobe_list.weights[0] * coat_F12;
         pool_sum += coat_pool_w;
 #endif
@@ -2207,43 +1741,33 @@ Float MaterialBSDF::pdf(
 #endif
 #endif
 
-        // Slot 0: coat (evaluated at coat_normal, like evaluate/sample)
 #if NT_ENABLE_COAT_SAMPLING
         $if(lobe_list.weights[0] > 0.f) {
-            #if NT_ENABLE_TWO_INTERFACE_FRESNEL
             $if(coat_bsdf_type == 3u) {
                 Float2 coat_alpha = roughness_to_alpha(make_float2(coat_roughness));
+                
                 MicrofacetBSDF coat_microfacet{
                     make_float3(1.f), coat_alpha, 0.f, coat_ior,
                     0.f, 1.3f, 0.f,
-                    tangent_dir, bitangent_sign,
+                    coat_tnb_val,
                     attenuation_val, conductor_k_val};
-                p += coat_pool_w * coat_microfacet.pdf(wo, wi, coat_normal);
+                p += coat_pool_w * coat_microfacet.pdf(wo, wi);
             } $else {
                 ClearcoatBSDF cc{1.0f, coat_clearcoat_gloss_val, coat_ior};
                 p += coat_pool_w * cc.pdf(wo, wi, coat_normal);
             };
-            #else
-            ClearcoatBSDF cc{1.0f, coat_clearcoat_gloss_val, coat_ior};
-            p += coat_pool_w * cc.pdf(wo, wi, coat_normal);
-            #endif
         };
 #endif
 
-        // Slot 1: SpecularMetal OR DeltaDielectric
         $if(lobe_list.weights[1] > 0.f) {
             UInt t1 = lobe_type(lobe_list.type_flags[1]);
             $if(t1 == static_cast<uint>(UL::SpecularMetal)) {
-                Float aspect = sqrt(max(1.f - anisotropic_val * 0.9f, 0.1f));
-                Float2 alpha = roughness_to_alpha(make_float2(
-                    max(roughness / aspect, 1e-4f),
-                    max(roughness * aspect, 1e-4f)));
-                // t_rot hoisted to construction time (t_rot_val, item 10).
-                MicrofacetBSDF spec{albedo, alpha, metallic, ior,
+                
+                MicrofacetBSDF spec{albedo, alpha_val, metallic, ior,
                                     iridescence_val, iridescence_ior_val, iridescence_thickness_val,
-                                    t_rot_val, bitangent_sign,
+                                    tnb_val,
                                     attenuation_val, conductor_k_val};
-                p += lobe_list.weights[1] * spec.pdf(wo, wi, normal);
+                p += lobe_list.weights[1] * spec.pdf(wo, wi);
             }
             $elif(t1 == static_cast<uint>(UL::DeltaDielectric)) {
                 $if(bsdf_type == 11u) {
@@ -2259,27 +1783,22 @@ Float MaterialBSDF::pdf(
             };
         };
 
-        // Slot 2: Diffuse
         $if(lobe_list.weights[2] > 0.f) {
             LambertianBSDF diffuse{albedo};
             p += lobe_list.weights[2] * diffuse.pdf(wo, wi, normal);
         };
 
-        // Slot 3: Fabric
         $if(lobe_list.weights[3] > 0.f) {
             FabricDiffuseBSDF fabric{albedo};
             p += lobe_list.weights[3] * fabric.pdf(wo, wi, normal);
         };
 
-        // Slot 4: Subsurface
         $if(lobe_list.weights[4] > 0.f) {
-            Float3 sss_tx_color = albedo * exp(-attenuation_val / max(attenuation_distance_val, 1e-4f));
-            SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color,
+            SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color_val,
                                 ite(flatness_val > 0.f, diffuse_trans_val, 0.f), ior};
             p += lobe_list.weights[4] * sss.pdf(wo, wi, normal);
         };
 
-        // Slot 5: Transmission
         $if(lobe_list.weights[5] > 0.f) {
             MicrofacetTransmissionBSDF tx{
                 attenuation_val,
@@ -2288,7 +1807,7 @@ Float MaterialBSDF::pdf(
             p += lobe_list.weights[5] * tx.pdf(wo, wi, normal);
         };
 #if NT_ENABLE_SHEEN_SAMPLING
-        // Slots 6 & 8: sheen (base's own + fuzz) — mirror sample()'s mixture
+        
         $if(lobe_list.weights[6] > 0.f) {
             SheenBSDF sheen{1.0f, sheen_tint_val, albedo, roughness};
             p += lobe_list.weights[6] * sheen.pdf(wo, wi, normal);
@@ -2299,7 +1818,7 @@ Float MaterialBSDF::pdf(
         };
 #endif
 #if NT_ENABLE_COAT_SAMPLING || NT_ENABLE_SHEEN_SAMPLING
-        // Mirror sample(): density is mixture/pool_sum
+        
         p = p / max(pool_sum, 1e-6f);
 #endif
     }
@@ -2308,7 +1827,8 @@ Float MaterialBSDF::pdf(
         // Phase 1 slot-specialized path (single-layer).
         // ==============================================================
 #if NT_ENABLE_SHEEN_SAMPLING
-        // Mirror sample()'s single-layer pool sum (weights 0-5).
+        // Single-layer pool sum (weights 0-5) — same expression as sample()'s
+        // picker pool copy (the one intentional remaining mirror).
         Float pool_sum_sl = def(0.f);
         pool_sum_sl += lobe_list.weights[0];
         pool_sum_sl += lobe_list.weights[1];
@@ -2317,7 +1837,6 @@ Float MaterialBSDF::pdf(
         pool_sum_sl += lobe_list.weights[4];
         pool_sum_sl += lobe_list.weights[5];
 #endif
-        // --- Delta dielectric path (count==1, slot 0 only) ---
         $if(lobe_list.count == 1u) {
             Float w0 = lobe_list.weights[0];
             $if(w0 > 0.f) {
@@ -2333,19 +1852,14 @@ Float MaterialBSDF::pdf(
                 };
             };
         }
-        // --- Standard layered path ---
         $else {
             $if(lobe_list.weights[0] > 0.f) {
-                Float aspect = sqrt(max(1.f - anisotropic_val * 0.9f, 0.1f));
-                Float2 alpha = roughness_to_alpha(make_float2(
-                    max(roughness / aspect, 1e-4f),
-                    max(roughness * aspect, 1e-4f)));
-                // t_rot hoisted to construction time (t_rot_val, item 10).
-                MicrofacetBSDF spec{albedo, alpha, metallic, ior,
+                
+                MicrofacetBSDF spec{albedo, alpha_val, metallic, ior,
                                     iridescence_val, iridescence_ior_val, iridescence_thickness_val,
-                                    t_rot_val, bitangent_sign,
+                                    tnb_val,
                                     attenuation_val, conductor_k_val};
-                p += lobe_list.weights[0] * spec.pdf(wo, wi, normal);
+                p += lobe_list.weights[0] * spec.pdf(wo, wi);
             };
 
             $if(lobe_list.weights[1] > 0.f) {
@@ -2357,8 +1871,7 @@ Float MaterialBSDF::pdf(
                 p += lobe_list.weights[2] * fabric.pdf(wo, wi, normal);
             };
             $if(lobe_list.weights[3] > 0.f) {
-                Float3 sss_tx_color = albedo * exp(-attenuation_val / max(attenuation_distance_val, 1e-4f));
-                SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color,
+                SubsurfaceBSDF sss{albedo * attenuation_val, sss_tx_color_val,
                                     ite(flatness_val > 0.f, diffuse_trans_val, 0.f), ior};
                 p += lobe_list.weights[3] * sss.pdf(wo, wi, normal);
             };
@@ -2377,7 +1890,7 @@ Float MaterialBSDF::pdf(
 #endif
         };
 #if NT_ENABLE_SHEEN_SAMPLING
-        // Mirror sample(): density is mixture/pool_sum (1 on the delta path).
+        
         p = p / max(pool_sum_sl, 1e-6f);
 #endif
     };
@@ -2395,29 +1908,26 @@ Float3 MicrofacetTransmissionBSDF::evaluate(
 
     Float3 result = def(make_float3(0.0f));
 
-    Float3x3 tnb = make_orthonormal_basis(normal);
-    Float3 wo_local = transpose(tnb) * wo;
-    Float3 wi_local = transpose(tnb) * wi;
+    // P27j: world-frame iso path — no basis, no transposed products.
+    Float NoV = abs(dot(wo, normal));
+    Float NoL = abs(dot(wi, normal));
 
-    // Transmission: wo and wi must be on opposite sides of the surface
-    $if(!same_hemisphere(wo_local, wi_local)) {
-        // Compute refracted half-vector: wh = normalize(wo + eta * wi)
-        Float3 wh = normalize(wo_local + eta * wi_local);
+    $if(!(dot(wo, normal) * dot(wi, normal) > 0.0f)) {
+        Float3 wh = normalize(wo + eta * wi);
 
-        // Ensure wh is on the same side as wo
-        wh = ite(dot(wo_local, wh) < 0.0f, -wh, wh);
+        wh = ite(dot(wo, wh) < 0.0f, -wh, wh);
 
-        Float F = fresnel_dielectric(abs_dot(wo_local, wh), 1.0f, ior);
-        Float D = ggx_distribution(wh, alpha);
-        Float G = ggx_G(wo_local, wi_local, alpha);
+        Float F = fresnel_dielectric_entering_from_air(abs_dot(wo, wh), ior);
+        Float D = ggx_distribution_iso_world(dot(normal, wh), alpha.x);
+        Float G = ggx_G_iso_world(NoV, NoL, alpha.x);
 
-        Float dot_wo_wh = dot(wo_local, wh);
-        Float dot_wi_wh = dot(wi_local, wh);
+        Float dot_wo_wh = dot(wo, wh);
+        Float dot_wi_wh = dot(wi, wh);
 
         // Walter 2007 BTDF: (1-F) * D * G * |wo.wh| * |wi.wh| / (|wo.n| * |wi.n| * (wo.wh + eta*wi.wh)^2)
         Float denom = dot_wo_wh + eta * dot_wi_wh;
         Float btdf = (1.0f - F) * D * G * abs(dot_wo_wh) * abs(dot_wi_wh) /
-                     (abs_cos_theta(wo_local) * abs_cos_theta(wi_local) * denom * denom);
+                     (NoV * NoL * denom * denom);
 
         result = albedo * btdf;
     };
@@ -2425,6 +1935,7 @@ Float3 MicrofacetTransmissionBSDF::evaluate(
     return result;
 }
 
+template<bool WantPdf>
 Float3 MicrofacetTransmissionBSDF::sample(
     Expr<float3> wo,
     Expr<float3> normal,
@@ -2435,10 +1946,11 @@ Float3 MicrofacetTransmissionBSDF::sample(
     // value-identical to the monochromatic body — eta_tx collapses to `eta`
     // and the tint stays 1. The sink is a local; no caller reads it.
     Float3 tint_sink = def(make_float3(1.0f));
-    return sample(wo, normal, u, 0.5f, 0.0f,
-                  out_pdf, out_is_transmission, tint_sink);
+    return sample<WantPdf>(wo, normal, u, 0.5f, 0.0f,
+                           out_pdf, out_is_transmission, tint_sink);
 }
 
+template<bool WantPdf>
 Float3 MicrofacetTransmissionBSDF::sample(
     Expr<float3> wo,
     Expr<float3> normal,
@@ -2474,14 +1986,22 @@ Float3 MicrofacetTransmissionBSDF::sample(
 
     // Sample microfacet normal
     Float3 wh_local = sample_ggx_wh(wo_local, alpha, u);
-    Float F = fresnel_dielectric(abs_dot(wo_local, wh_local), 1.0f, ior);
+    Float F = fresnel_dielectric_entering_from_air(abs_dot(wo_local, wh_local), ior);
 
     Float3 wi_local = def(make_float3(0.0f));
     Float pdf_reflect = def(0.0f);
     Float pdf_transmit = def(0.0f);
     Bool is_transmission = def(false);
 
-    $if(u.x < F) {
+    // BUG-22(c): u.x also drives sample_ggx_wh above, so a plain `u.x < F`
+    // correlates the lobe choice with the half-vector sample. Derive the
+    // choice from a hash of the full u pair instead — threading a third
+    // uniform through every bsdf.sample caller would shift the random
+    // stream engine-wide, so the hash keeps the signature unchanged.
+    Float u_lobe = fract(52.9829189f * fract(u.x * 0.06711056f + u.y * 0.00583715f));
+    Bool chose_reflect = u_lobe < F;
+
+    $if(chose_reflect) {
         // Reflection lobe (d-line IOR — dispersion in reflection is negligible)
         wi_local = reflect(-wo_local, wh_local);
         is_transmission = false;
@@ -2504,20 +2024,22 @@ Float3 MicrofacetTransmissionBSDF::sample(
     };
 
     // Compute PDFs for both lobes
-    Float d_wh = ggx_distribution(wh_local, alpha);
-    Float g1_wo = ggx_G1(wo_local, alpha);
-    Float pdf_wh = d_wh * g1_wo * abs_dot(wo_local, wh_local) / abs_cos_theta(wo_local);
+    if constexpr (WantPdf) {
+        Float d_wh = ggx_distribution(wh_local, alpha);
+        Float g1_wo = ggx_G1(wo_local, alpha);
+        Float pdf_wh = d_wh * g1_wo * abs_dot(wo_local, wh_local) / abs_cos_theta(wo_local);
 
-    Float pdf_r = pdf_wh / (4.0f * abs_dot(wo_local, wh_local));
+        Float pdf_r = pdf_wh / (4.0f * abs_dot(wo_local, wh_local));
 
-    // Transmission PDF: pdf_wh * |wi.wh| * eta^2 / (wo.wh + eta*wi.wh)^2
-    // (eta-Jacobian at the channel ratio — matches the direction above)
-    Float dot_wi_wh = abs_dot(wi_local, wh_local);
-    Float dot_wo_wh = abs_dot(wo_local, wh_local);
-    Float denom_t = dot_wo_wh + eta_tx * dot_wi_wh;
-    Float pdf_t = pdf_wh * dot_wi_wh * eta_tx * eta_tx / max(denom_t * denom_t, 1e-10f);
+        // Transmission PDF: pdf_wh * |wi.wh| * eta^2 / (wo.wh + eta*wi.wh)^2
+        // (eta-Jacobian at the channel ratio — matches the direction above)
+        Float dot_wi_wh = abs_dot(wi_local, wh_local);
+        Float dot_wo_wh = abs_dot(wo_local, wh_local);
+        Float denom_t = dot_wo_wh + eta_tx * dot_wi_wh;
+        Float pdf_t = pdf_wh * dot_wi_wh * eta_tx * eta_tx / max(denom_t * denom_t, 1e-10f);
 
-    out_pdf = F * pdf_r + (1.0f - F) * pdf_t;
+        out_pdf = F * pdf_r + (1.0f - F) * pdf_t;
+    }
     out_is_transmission = is_transmission;
 
 #if NT_ENABLE_DISPERSION
@@ -2539,31 +2061,34 @@ Float MicrofacetTransmissionBSDF::pdf(
     Expr<float3> wi,
     Expr<float3> normal) const noexcept {
 
-    Float3x3 tnb = make_orthonormal_basis(normal);
-    Float3 wo_local = transpose(tnb) * wo;
-    Float3 wi_local = transpose(tnb) * wi;
+    // P27j: world-frame iso path — no basis, no transposed products.
+    Float NoV = abs(dot(wo, normal));
 
     Float p = def(0.0f);
 
-    Float3 wh = normalize(wo_local + eta * wi_local);
-    wh = ite(dot(wo_local, wh) < 0.0f, -wh, wh);
+    Float3 wh = normalize(wo + eta * wi);
+    wh = ite(dot(wo, wh) < 0.0f, -wh, wh);
 
-    Float F = fresnel_dielectric(abs_dot(wo_local, wh), 1.0f, ior);
+    Float F = fresnel_dielectric_entering_from_air(abs_dot(wo, wh), ior);
 
     // Reflection PDF
     Float pdf_r = def(0.0f);
-    $if(same_hemisphere(wo_local, wi_local)) {
-        Float3 wh_r = normalize(wo_local + wi_local);
-        pdf_r = ggx_pdf(wo_local, wh_r, alpha) / (4.0f * abs_dot(wo_local, wh_r));
+    $if(dot(wo, normal) * dot(wi, normal) > 0.0f) {
+        // SM-7: |wo·wh|/(4·|wo·wh|) cancelled.
+        Float3 wh_r = normalize(wo + wi);
+        pdf_r = ggx_distribution_iso_world(dot(normal, wh_r), alpha.x)
+            * ggx_G1_iso_world(NoV, alpha.x)
+            / (4.0f * NoV);
     };
 
     // Transmission PDF
     Float pdf_t = def(0.0f);
-    $if(!same_hemisphere(wo_local, wi_local)) {
-        Float dot_wo_wh = abs_dot(wo_local, wh);
-        Float dot_wi_wh = abs_dot(wi_local, wh);
+    $if(!(dot(wo, normal) * dot(wi, normal) > 0.0f)) {
+        Float dot_wo_wh = abs_dot(wo, wh);
+        Float dot_wi_wh = abs_dot(wi, wh);
         Float denom = dot_wo_wh + eta * dot_wi_wh;
-        pdf_t = ggx_pdf(wo_local, wh, alpha) * dot_wi_wh * eta * eta / max(denom * denom, 1e-10f);
+        pdf_t = ggx_pdf_iso_world(NoV, dot(normal, wh), dot(wo, wh), alpha.x)
+            * dot_wi_wh * eta * eta / max(denom * denom, 1e-10f);
     };
 
     p = F * pdf_r + (1.0f - F) * pdf_t;
@@ -2579,23 +2104,29 @@ Float3 DielectricBSDF::evaluate(
     Expr<float3> wi,
     Expr<float3> normal) const noexcept {
 
-    // All 11 fields explicit (view members carry no defaults) — trailing
-    // values are the historical default member initializers.
+    // All 10 fields explicit (view members carry no defaults) — trailing
+    // values are the historical default member initializers. Third
+    // construction class (M10 P2 taxonomy): fixed tangent (1,0,0)/sign 1
+    // over `normal`, and the LOCAL ISOTROPIC alpha — never the view's
+    // aspect-based alpha_val or rotated tnb_val.
+    Float3x3 reflection_tnb = make_orthonormal_basis_tangent(
+        luisa::compute::make_float3(1.f, 0.f, 0.f), 1.0f, normal);
     MicrofacetBSDF reflection{
         albedo, roughness_to_alpha(make_float2(roughness)), 0.0f, ior,
         0.0f, 1.3f, 0.0f,
-        luisa::compute::make_float3(1.f, 0.f, 0.f), 1.0f,
+        reflection_tnb,
         luisa::compute::make_float3(1.f, 1.f, 1.f),
         luisa::compute::make_float3(0.f, 0.f, 0.f)};
     MicrofacetTransmissionBSDF transmission{albedo, roughness_to_alpha(make_float2(roughness)),
                                              1.0f / ior, ior};
 
-    Float3 F_eval = reflection.evaluate(wo, wi, normal);
+    Float3 F_eval = reflection.evaluate(wo, wi);
     Float3 T_eval = transmission.evaluate(wo, wi, normal);
 
     return F_eval + T_eval;
 }
 
+template<bool WantPdf>
 Float3 DielectricBSDF::sample(
     Expr<float3> wo,
     Expr<float3> normal,
@@ -2605,9 +2136,10 @@ Float3 DielectricBSDF::sample(
 
     MicrofacetTransmissionBSDF bsdf{albedo, roughness_to_alpha(make_float2(roughness)),
                                     1.0f / ior, ior};
-    return bsdf.sample(wo, normal, u, out_pdf, out_is_transmission);
+    return bsdf.sample<WantPdf>(wo, normal, u, out_pdf, out_is_transmission);
 }
 
+template<bool WantPdf>
 Float3 DielectricBSDF::sample(
     Expr<float3> wo,
     Expr<float3> normal,
@@ -2620,8 +2152,8 @@ Float3 DielectricBSDF::sample(
 
     MicrofacetTransmissionBSDF bsdf{albedo, roughness_to_alpha(make_float2(roughness)),
                                     1.0f / ior, ior};
-    return bsdf.sample(wo, normal, u, u_disp, dispersion,
-                       out_pdf, out_is_transmission, out_dispersion_tint);
+    return bsdf.sample<WantPdf>(wo, normal, u, u_disp, dispersion,
+                                out_pdf, out_is_transmission, out_dispersion_tint);
 }
 
 Float DielectricBSDF::pdf(
@@ -2634,4 +2166,4 @@ Float DielectricBSDF::pdf(
     return bsdf.pdf(wo, wi, normal);
 }
 
-} // namespace newtype::render
+}

@@ -35,7 +35,6 @@ void DoFFeature::onInit(Device& device) {
         Float coc = aperture_val * abs(depth - focus_dist) / max(depth, 1e-3f);
         Float coc_px = min(coc * max_coc, max_coc);
 
-        // Full passthrough for in-focus pixels (no blending needed)
         $if(coc_px < 0.5f) {
             output.write(coord, center);
             $return();
@@ -45,7 +44,7 @@ void DoFFeature::onInit(Device& device) {
         UInt seed = coord.x * 1973u + coord.y * 9277u + frame_count * 26699u;
         Float rot_angle = fract(sin(cast<float>(seed)) * 43758.5453f) * 6.283185f;
 
-        // Golden-angle spiral gather with per-pixel rotation
+        // Golden-angle spiral gather.
         Float3 accum = def(make_float3(0.0f));
         Float  accum_w = def(0.0f);
         constexpr float golden_angle = 2.39996322972f;
@@ -57,7 +56,6 @@ void DoFFeature::onInit(Device& device) {
             Float2 offset = make_float2(cos(angle), sin(angle)) * r;
             Float2 sample_f = make_float2(coord) + 0.5f + offset;
 
-            // Bilinear-safe integer coord
             Int2 sample_coord = make_int2(cast<int>(floor(sample_f.x)),
                                           cast<int>(floor(sample_f.y)));
             sample_coord = clamp(sample_coord, make_int2(0), make_int2(cast<int>(resolution.x) - 1,
@@ -65,7 +63,6 @@ void DoFFeature::onInit(Device& device) {
 
             Float sample_depth = gbuf_depth.read(make_uint2(sample_coord)).x;
 
-            // Depth-aware weight: soft rejection for samples at very different depth
             Float depth_ratio = sample_depth / max(depth, 1e-3f);
             Float weight = ite(depth_ratio > 0.5f & depth_ratio < 2.0f, 1.0f, 0.25f);
 
@@ -74,13 +71,11 @@ void DoFFeature::onInit(Device& device) {
             accum_w += weight;
         };
 
-        // Center sample with full weight
         accum += center.xyz();
         accum_w += 1.0f;
 
-        // Soft blend: crossfade between original and blurred based on coc_px
         Float3 blurred = accum / accum_w;
-        Float blend = saturate((coc_px - 0.5f) / 1.5f);  // smooth over 1.5px transition
+        Float blend = saturate((coc_px - 0.5f) / 1.5f);
         Float3 result = lerp(center.xyz(), blurred, blend);
 
         output.write(coord, make_float4(result, center.w));
@@ -99,12 +94,14 @@ void DoFFeature::onExecute(Stream& stream, const core::FeatureContext& ctx) {
     if (!_compiled || !enabled()) return;
     uint w = ctx.width(), h = ctx.height();
 
-    // Request temp image from pool (shared with other post features)
+    // Storage MUST match the render target exactly: copy_to is a D3D12
+    // CopyTextureRegion, only legal between identical formats — the LC-side
+    // validation only logs the mismatch without stopping the command. The
+    // source is fp16-quantized HDR, so matching storage loses nothing.
     auto& temp = ctx.pipeline.requestTempImage(
-        PixelStorage::FLOAT4, w, h, "postproc_temp");
+        ctx.renderTarget.storage(), w, h, "postproc_temp");
     auto& profiler = util::Profiler::instance();
 
-    // Ping-pong: copy renderTarget → temp, then DoF(temp → renderTarget)
     stream << ctx.renderTarget.copy_to(temp);
     profiler.set_pass("PostEffects/DoF");
     stream << _shader(ctx.renderTarget, temp, ctx.frame.gbufDepth,
@@ -146,4 +143,4 @@ void DoFFeature::drawUi() {
     }
 }
 
-} // namespace newtype::plugin
+}

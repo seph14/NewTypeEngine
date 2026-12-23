@@ -57,6 +57,21 @@ public:
     [[nodiscard]] bool hasOIT() const noexcept { return _hasOIT; }
     [[nodiscard]] bool requireOITBlit() const noexcept { return _hasOIT && _hasTransparency; }
 
+    /// Read-and-clear the per-frame "something
+    /// actually rasterized into the G-buffer" flag, set by dispatchBatch from
+    /// the features' idleThisFrame() answers. The denoiser's raster-depth
+    /// motion copy gates on this instead of hasResources() — a
+    /// registered-but-idle batch must not keep the full-res copy alive.
+    /// Read-and-clear keeps it fresh: a frame whose dispatchBatch never ran
+    /// (no feature passed shouldExecute()) consumes the previous frame's
+    /// value once and reads false from then on. The AfterGBuffer batch runs
+    /// ahead of the denoiser in the same frame, so the flag is fresh there.
+    [[nodiscard]] bool consumeDrewThisFrame() noexcept {
+        bool drew = _drewThisFrame;
+        _drewThisFrame = false;
+        return drew;
+    }
+
     /// Access the raster stream for post-transparent work (e.g., voxel grid update).
     [[nodiscard]] luisa::compute::Stream& rasterStream() noexcept { return _rasterStream; }
 
@@ -81,7 +96,6 @@ private:
 
     luisa::compute::Stream        _rasterStream;
 
-    // GPU-side sync events
     luisa::compute::TimelineEvent _computeDoneEvent;
     luisa::compute::TimelineEvent _rasterDoneEvent;
     uint64_t _timelineFrame = 0u;
@@ -97,6 +111,9 @@ private:
     > _mergeShader;
 
     luisa::uint _width = 0u, _height = 0u;
+
+    // Set by dispatchBatch each frame it runs (see consumeDrewThisFrame).
+    bool _drewThisFrame = false;
 };
 
-} // namespace newtype::feature
+}

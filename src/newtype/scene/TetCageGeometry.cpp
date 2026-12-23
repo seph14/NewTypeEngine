@@ -1,10 +1,10 @@
 //==============================================================================
 // TetCageGeometry — .tetcage loader + per-frame cage animation
-// (docs/tetrahedral-cage-prototype.md, Stage 2)
 //==============================================================================
 
 #include "newtype/scene/TetCageGeometry.h"
 #include "newtype/core/Config.h"
+#include "newtype/core/GpuGraveyard.h"
 #include "newtype/core/Pipeline.h"
 #include "newtype/core/ShaderManager.h"
 #include "newtype/scene/MeshShape.h"
@@ -26,8 +26,10 @@ using namespace luisa::compute;
 namespace {
 
 // Per-tet affine M = A · R⁻¹ from the 4 animated cage corners (R⁻¹
-// precomputed in Tet::rinv by load()). Returns false for a collapsed tet
-// (below kMinDet) — the caller keeps the previous matrix for the frame.
+// precomputed in Tet::rinv by load()). Piece vertices are rest-tet-local
+// (p_rest - r0), so the affine's translation IS a0 — no r0 reassociation.
+// Returns false for a collapsed tet (below kMinDet) — the caller keeps the
+// previous matrix for the frame.
 bool tet_affine(const TetCageGeometry::Tet &tet, const float3 a[4],
                 float4x4 &m) noexcept {
     const float3 A[3] = {a[1] - a[0], a[2] - a[0], a[3] - a[0]};
@@ -38,11 +40,10 @@ bool tet_affine(const TetCageGeometry::Tet &tet, const float3 a[4],
     const float det = dot(L0, cross(L1, L2));
     if (!std::isfinite(det) || std::abs(det) < TetCageGeometry::kMinDet)
         return false;
-    const float3 trans = a[0] - (L0 * tet.r0.x + L1 * tet.r0.y + L2 * tet.r0.z);
     m.cols[0] = make_float4(L0, 0.0f);
     m.cols[1] = make_float4(L1, 0.0f);
     m.cols[2] = make_float4(L2, 0.0f);
-    m.cols[3] = make_float4(trans, 1.0f);
+    m.cols[3] = make_float4(a[0], 1.0f);
     return true;
 }
 
@@ -52,17 +53,17 @@ bool tet_affine(const TetCageGeometry::Tet &tet, const float3 a[4],
 // inverse as columns must transpose the output — see load().)
 bool invert_edges(const float3 &e1, const float3 &e2, const float3 &e3,
                   float3 inv[3]) noexcept {
-    float3 c1 = cross(e1, e2);           // (a×b) — column 2 of the inverse
-    float det = dot(e1, cross(e2, e3));  // a·(b×c)
+    float3 c1 = cross(e1, e2);
+    float det = dot(e1, cross(e2, e3));
     // Scale the epsilon by the edge matrix's magnitude so tiny-but-well-shaped
     // tets (small voxels) do not trip the guard.
     float scale = std::max(std::max(length(e1), length(e2)), length(e3));
     if (std::abs(det) < 1e-20f * scale * scale * scale || !std::isfinite(det))
         return false;
     float invDet = 1.0f / det;
-    inv[0] = cross(e2, e3) * invDet;     // (b×c)/det
-    inv[1] = cross(e3, e1) * invDet;     // (c×a)/det
-    inv[2] = c1 * invDet;                // (a×b)/det
+    inv[0] = cross(e2, e3) * invDet;
+    inv[1] = cross(e3, e1) * invDet;
+    inv[2] = c1 * invDet;
     return true;
 }
 
@@ -78,7 +79,7 @@ float4x4 mul4(const float4x4 &a, const float4x4 &b) noexcept {
     return r;
 }
 
-} // namespace
+}
 
 //==============================================================================
 // Loading
@@ -112,11 +113,14 @@ bool TetCageGeometry::load(const std::filesystem::path &path) noexcept {
         return false;
     }
     uint32_t version = readU32();
-    if (version != 1u) {
+    if (version != 1u && version != 2u) {
         CI_LOG_E("TetCageGeometry: unsupported version " << version
             << " in " << path.string());
         return false;
     }
+    auto readU64 = [&in]() -> uint64_t {
+        uint64_t v; in.read(reinterpret_cast<char *>(&v), 8); return v;
+    };
 
     // Grid header (informational for the runtime; the affine solves only need
     // the cage vertex table). Read into locals — argument evaluation order is
@@ -133,11 +137,25 @@ bool TetCageGeometry::load(const std::filesystem::path &path) noexcept {
     uint32_t pieceTriCount = readU32();
     uint32_t frameCount = readU32();
     uint32_t flags = readU32();
-    (void)flags;
-    if (frameCount != 0u)
-        CI_LOG_W("TetCageGeometry: " << path.string() << " carries "
-            << frameCount << " baked cage frames (Stage 3 data) - ignored by "
-            "the wind-driven runtime path");
+    // v2: fps + provenance hashes, float4 tangents (flag bit 0) and
+    // rest-tet-local piece verts (flag bit 1) (plan §4.1).
+    const bool hasTangents = version >= 2u && (flags & (1u << 0)) != 0u;
+    const bool tetLocalVerts = version >= 2u && (flags & (1u << 1)) != 0u;
+    float fps = 24.f;
+    uint64_t sourceHash = 0u, settingsHash = 0u;
+    if (version >= 2u) {
+        fps = readF32();
+        sourceHash = readU64();
+        settingsHash = readU64();
+    }
+    _hasTangents = hasTangents;
+    _frameCount = (version >= 2u) ? frameCount : 0u;
+    _fps = fps;
+    (void)sourceHash; (void)settingsHash;
+    if (_frameCount != 0u)
+        CI_LOG_I("TetCageGeometry: " << path.string() << " carries "
+            << _frameCount << " baked cage keyframes at " << fps
+            << " fps (key i = source frame i; playback is Stage 3)");
 
     if (cageVertCount == 0u || tetCount == 0u || pieceTriCount == 0u) {
         CI_LOG_E("TetCageGeometry: empty cage in " << path.string());
@@ -166,19 +184,34 @@ bool TetCageGeometry::load(const std::filesystem::path &path) noexcept {
         float px = readF32(), py = readF32(), pz = readF32();
         float nx = readF32(), ny = readF32(), nz = readF32();
         float u = readF32(), vv = readF32();
-        // Tangents are not part of the .tetcage payload; the tangent property
-        // flag is cleared per piece so shaders derive the frame from normals.
+        float4 tangent(1.f, 0.f, 0.f, 1.f);
+        if (hasTangents) {
+            float tx = readF32(), ty = readF32(), tz = readF32(), tw = readF32();
+            tangent = make_float4(tx, ty, tz, tw);
+        }
         v = Vertex::encode(make_float3(px, py, pz), make_float3(nx, ny, nz),
-                           make_float4(1.f, 0.f, 0.f, 1.f), make_float2(u, vv));
+                           tangent, make_float2(u, vv));
     }
 
     _pieceTris.resize(pieceTriCount);
     for (auto &tri : _pieceTris)
         tri = Triangle{readU32(), readU32(), readU32()};
 
+    // v2 baked cage keys: frame-major float3s, key i = source frame i. The
+    // rest cage section is the REFERENCE cage — it equals key 0 only for a
+    // frame-0 reference (plan §4.1/§4.2). Playback lands with Stage 3.
+    if (_frameCount > 0u) {
+        _keyframes.resize((size_t)_frameCount * cageVertCount);
+        for (auto &v : _keyframes) {
+            float x = readF32(), y = readF32(), z = readF32();
+            v = make_float3(x, y, z);
+        }
+    }
+
     if (!in.good()) {
         CI_LOG_E("TetCageGeometry: truncated file " << path.string());
         _tets.clear(); _restCage.clear(); _pieceVerts.clear(); _pieceTris.clear();
+        _keyframes.clear(); _frameCount = 0u;
         return false;
     }
 
@@ -214,11 +247,8 @@ bool TetCageGeometry::load(const std::filesystem::path &path) noexcept {
                              _restCage[t.cage_verts[3]] - r0, inv)) {
                 t.r0 = r0;
                 // invert_edges yields the inverse's ROWS (inv[k] = row k);
-                // store transposed so rinv[j] is COLUMN j, as update() and the
-                // bake path index it (L.col(j) = A · rinv[j]). Storing the
-                // rows untransposed made every deformed affine garbage while
-                // rest pose (identity) stayed watertight — the Stage-2
-                // "shattered leaf" bug.
+                                // store transposed so rinv[j] is COLUMN j, as update() and the
+                                // bake path index it (L.col(j) = A · rinv[j]).
                 t.rinv[0] = make_float3(inv[0].x, inv[1].x, inv[2].x);
                 t.rinv[1] = make_float3(inv[0].y, inv[1].y, inv[2].y);
                 t.rinv[2] = make_float3(inv[0].z, inv[1].z, inv[2].z);
@@ -243,17 +273,37 @@ bool TetCageGeometry::load(const std::filesystem::path &path) noexcept {
     if (_pieceCount == 0u) {
         CI_LOG_E("TetCageGeometry: no usable pieces in " << path.string());
         _tets.clear(); _restCage.clear(); _pieceVerts.clear(); _pieceTris.clear();
+        _keyframes.clear(); _frameCount = 0u;
         return false;
     }
 
+    // Rest bounds in MESH rest space, before any shift (TetCageScene frames
+    // the scene with them): v1 piece verts are mesh-space; tet-local v2 verts
+    // are p_rest - r0, so the rest pose is p_local + r0 of the owning tet.
+    // Every non-tet-local file (v1 included) then shifts its piece verts into
+    // rest-tet-local space once — the solve's translation becomes a0 exactly
+    // (plan §4.2).
     _restMin = make_float3(std::numeric_limits<float>::max());
     _restMax = make_float3(std::numeric_limits<float>::lowest());
     for (const auto &t : _tets) {
         if (t.tri_count == 0u) continue;
         for (uint32_t i = 0u; i < t.vert_count; ++i) {
             float3 p = _pieceVerts[t.vert_start + i].position();
+            if (tetLocalVerts) p += t.r0;
             _restMin = min(_restMin, p);
             _restMax = max(_restMax, p);
+        }
+    }
+    if (!tetLocalVerts) {
+        for (const auto &t : _tets) {
+            if (t.tri_count == 0u) continue;
+            for (uint32_t i = 0u; i < t.vert_count; ++i) {
+                const float3 p = _pieceVerts[t.vert_start + i].position() - t.r0;
+                _pieceVerts[t.vert_start + i] = Vertex::encode(
+                    p, _pieceVerts[t.vert_start + i].normal(),
+                    _pieceVerts[t.vert_start + i].tangent(),
+                    _pieceVerts[t.vert_start + i].uv());
+            }
         }
     }
 
@@ -261,6 +311,9 @@ bool TetCageGeometry::load(const std::filesystem::path &path) noexcept {
         << " - tets " << tetCount << " (pieces " << _pieceCount << ")"
         << ", cage verts " << cageVertCount
         << ", piece tris " << pieceTriCount
+        << (version >= 2u ? ", v2" : "")
+        << (hasTangents ? " [tangents]" : "")
+        << (_frameCount != 0u ? " [keyframes]" : "")
         << ", bounds [" << _restMin.x << "," << _restMin.y << "," << _restMin.z
         << "]..[" << _restMax.x << "," << _restMax.y << "," << _restMax.z << "]");
     return true;
@@ -289,9 +342,9 @@ void TetCageGeometry::set_deform_state(uint copy,
                                        const TetCageDeformState &state) noexcept {
     if (copy >= _copyWorld.size()) return;
     if (_built) {
-        // Post-build states feed the shader; without a shader nobody consumes
-        // them (and no state buffer exists).
-        if (!_deformShader.is_set()) return;
+        // Post-build states feed the deform shader or the keyframe lerp;
+        // without either nobody consumes them (and no state buffer exists).
+        if (!animating()) return;
         _cageStateCPU[copy] = state;
         _dirtyCageStates.push_back(copy);
     } else {
@@ -305,7 +358,7 @@ void TetCageGeometry::set_deform_state_all(const TetCageDeformState &state) noex
     _cageStateCPU.resize(_copyWorld.size());
     std::fill(_cageStateCPU.begin(), _cageStateCPU.end(), state);
     if (_built) {
-        if (!_deformShader.is_set()) return;
+        if (!animating()) return;
         _dirtyCageStates.clear(); // subsumed by the whole-buffer upload
         _allStatesDirty = true;
     }
@@ -330,12 +383,14 @@ void TetCageGeometry::build(core::Pipeline &pipeline, Stream &stream,
 
     const uint cageVerts = static_cast<uint>(_restCage.size());
     const uint copies = static_cast<uint>(_copyWorld.size());
+    static const bool sForceCpuPath = std::getenv("NT_TETCAGE_CPU_PATH") != nullptr;
 
-    // Deform GPU state (only meaningful with a registered shader id). When
-    // baking, solve the current deformed pose once so it ships with the
+    // Deform GPU state (a registered shader id, or the built-in keyframe-lerp
+    // mode for a v2 file with baked keyframes — the shader keeps precedence).
+    // When baking, solve the current deformed pose once so it ships with the
     // initial instance upload (no per-frame transform writes).
     bool baked = false;
-    if (_deformShader.is_set()) {
+    if (animating()) {
         _animCage.assign(static_cast<size_t>(copies) * cageVerts, make_float3(0.f));
         _cageStateCPU.resize(copies);
         _restCageBuffer = _device.create_buffer<float3>(std::max(1u, cageVerts));
@@ -343,13 +398,28 @@ void TetCageGeometry::build(core::Pipeline &pipeline, Stream &stream,
         _cageStateBuffer = _device.create_buffer<TetCageDeformState>(std::max(1u, copies));
         stream << _restCageBuffer.copy_from(_restCage.data());
         stream << _cageStateBuffer.copy_from(_cageStateCPU.data());
+        if (!_deformShader.is_set()) {
+            // Keyframe playback: upload the baked cage keys and compile the
+            // lerp kernel BEFORE any bake_initial_pose dispatch (the bake
+            // runs through the same kernel).
+            _keyframeBuffer = _device.create_buffer<float3>(
+                static_cast<uint>(_keyframes.size()));
+            stream << _keyframeBuffer.copy_from(_keyframes.data());
+            compile_keyframe_lerp_shader(copies);
+            if (!sForceCpuPath) {
+                // The device owns the keys now; the host copy is dead weight
+                // (kept only when the CPU path wants it for inspection).
+                _keyframes.clear();
+                _keyframes.shrink_to_fit();
+            }
+        }
         if (_bakeInitialPose) {
             dispatch_deform(stream);
             baked = true;
         }
     } else if (_bakeInitialPose) {
         CI_LOG_W("TetCageGeometry: bake_initial_pose() without a deform shader"
-            " id - baking the rest pose");
+            " id or baked keyframes - baking the rest pose");
     }
 
     // One prototype per non-empty piece. Piece vertices/triangles are sliced
@@ -365,19 +435,29 @@ void TetCageGeometry::build(core::Pipeline &pipeline, Stream &stream,
         shape->set_data(
             luisa::span<const Vertex>{_pieceVerts.data() + tet.vert_start, tet.vert_count},
             luisa::span<const Triangle>{_pieceTris.data() + tet.tri_start, tet.tri_count});
-        shape->set_property_flag(PROPERTY_HAS_VERTEX_TANGENT, false);
+        // v2 files carry authored float4 tangents (clip-interpolated,
+        // renormalized by the tool); v1 files have none and keep the old
+        // derive-from-normals shading.
+        shape->set_property_flag(PROPERTY_HAS_VERTEX_TANGENT, _hasTangents);
         shape->set_double_sided(double_sided);
         protoOf[t] = pipeline.addPrototype(std::move(shape));
     }
 
-    // One TLAS instance per tet per copy, seeded with the rest-pose matrix
-    // (copy world × identity affine) — or, when bake_initial_pose() ran, with
-    // the deformed pose so no post-build transform writes happen.
+    // One TLAS instance per tet per copy, seeded with the rest-pose matrix —
+    // copy world × T(r0): piece BLAS vertices are rest-tet-local (p_rest -
+    // r0), so the rest affine is the r0 translation. Or, when
+    // bake_initial_pose() ran, the deformed pose ships with the initial
+    // upload so no post-build transform writes happen.
     _instanceIds.resize(_copyWorld.size() * tetCount, kInvalidShapeId);
     for (uint c = 0u; c < _copyWorld.size(); ++c) {
         for (uint t = 0u; t < tetCount; ++t) {
             if (_tets[t].tri_count == 0u) continue;
             float4x4 m = _copyWorld[c];
+            if (!baked) {
+                float4x4 tr = make_float4x4(1.0f);
+                tr.cols[3] = make_float4(_tets[t].r0, 1.0f);
+                m = mul4(_copyWorld[c], tr);
+            }
             if (baked) {
                 const auto &tet = _tets[t];
                 float3 a[4];
@@ -392,13 +472,11 @@ void TetCageGeometry::build(core::Pipeline &pipeline, Stream &stream,
         }
     }
 
-    // GPU solve path (docs/TLAS-instance-transform-updates.md Part 3): the
-    // per-tet affine runs on the device and the TLAS copies the registered
-    // rows from the instance-transform buffer during its build — no
-    // readback, no CPU solve, no per-instance setShapeTransform.
-    // NT_TETCAGE_CPU_PATH=1 forces the original readback path (A/B baseline).
-    static const bool sForceCpuPath = std::getenv("NT_TETCAGE_CPU_PATH") != nullptr;
-    if (_deformShader.is_set() && !sForceCpuPath) {
+    // GPU solve path: the per-tet affine runs on the device and the TLAS
+        // copies the registered rows from the instance-transform buffer during
+        // its build — no readback, no CPU solve, no per-instance
+        // setShapeTransform. NT_TETCAGE_CPU_PATH=1 forces the readback path.
+    if (animating() && !sForceCpuPath) {
         _gpuPathWanted = true;
 
         // Rest frames: one per valid tet (copy-independent half of the solve).
@@ -407,7 +485,6 @@ void TetCageGeometry::build(core::Pipeline &pipeline, Stream &stream,
         for (uint t = 0u; t < tetCount; ++t) {
             if (_tets[t].tri_count == 0u) continue;
             TetCageRestFrame fr{};
-            fr.r0 = _tets[t].r0;
             fr.rin[0] = _tets[t].rinv[0];
             fr.rin[1] = _tets[t].rinv[1];
             fr.rin[2] = _tets[t].rinv[2];
@@ -448,18 +525,18 @@ void TetCageGeometry::build(core::Pipeline &pipeline, Stream &stream,
                 const Float3 L1 = e0 * fr.rin[1].x + e1 * fr.rin[1].y + e2 * fr.rin[1].z;
                 const Float3 L2 = e0 * fr.rin[2].x + e1 * fr.rin[2].y + e2 * fr.rin[2].z;
                 const Float det = dot(L0, cross(L1, L2));
-                const Float3 trans = a0 - (L0 * fr.r0.x + L1 * fr.r0.y + L2 * fr.r0.z);
                 // prev ← old curr unconditionally (collapsed tets freeze with
                 // prev == curr, matching the CPU path's kept-matrix frame).
                 transforms_prev.write(row.tlas_row, transforms.read(row.tlas_row));
                 $if (abs(det) >= TetCageGeometry::kMinDet) {
                     Var<float4x4> cw = copy_world.read(row.copy_idx);
-                    // world = copyWorld · [L|trans] (column-major compose)
+                    // world = copyWorld · [L|a0] (column-major compose) — the
+                    // piece verts are rest-tet-local, so the translation IS a0.
                     transforms.write(row.tlas_row, make_float4x4(
                         cw * make_float4(L0, 0.0f),
                         cw * make_float4(L1, 0.0f),
                         cw * make_float4(L2, 0.0f),
-                        cw * make_float4(trans, 1.0f)));
+                        cw * make_float4(a0, 1.0f)));
                 };
             });
     }
@@ -523,9 +600,14 @@ bool TetCageGeometry::register_solve_rows(core::Pipeline &pipeline,
         }
     }
     if (!_solveRowBuffer ||
-        _solveRowBuffer.size() != static_cast<uint>(_solveRowsCPU.size()))
+        _solveRowBuffer.size() != static_cast<uint>(_solveRowsCPU.size())) {
+        // Old generation may still be read by the last queued tet-solve dispatch
+        // on the compute stream — defer the free via the graveyard (fence-stamped;
+        // the geomUpdate/frameTail chain proves the reader done before drain).
+        core::GpuGraveyard::instance().retire(std::move(_solveRowBuffer));
         _solveRowBuffer = _device.create_buffer<TetCageSolveRow>(
             std::max(1u, static_cast<uint>(_solveRowsCPU.size())));
+    }
     stream << _solveRowBuffer.copy_from(_solveRowsCPU.data());
 
     _gpuTopologyGeneration = pipeline.topologyGeneration();
@@ -544,14 +626,85 @@ void TetCageGeometry::dispatch_tet_solve(core::Pipeline &pipeline) noexcept {
 }
 
 //==============================================================================
-// Deform dispatch (user shader animates the cage verts)
+// Deform dispatch (user shader animates the cage verts, or the built-in
+// keyframe lerp for a v2 file with baked keys)
 //==============================================================================
 
+void TetCageGeometry::compile_keyframe_lerp_shader(uint copy_count) noexcept {
+    const uint cageVerts = static_cast<uint>(_restCage.size());
+    const uint frameCount = _frameCount;
+    const float fps = _fps;
+    constexpr uint kKeyframeBlock = 256u;
+    _keyframeLerpShader = _device.compile<2>(
+        [cageVerts, frameCount, copy_count, fps](
+            compute::BufferVar<luisa::float3> keyframes,
+            compute::BufferVar<luisa::float3> anim_cage,
+            compute::BufferVar<TetCageDeformState> states) noexcept {
+            const UInt copy = dispatch_id().x;
+            $if (copy < copy_count) {   // AMD-sample-style guard (early return)
+                Var<TetCageDeformState> st = states.read(copy);
+                // .x playback time (s), .z per-copy phase stride (s): copy c
+                // plays at x + c*z; .w speed multiplier, 0 means 1.0. Freezing
+                // is the caller's job (stop advancing time).
+                Float speed = st.params[0].w;
+                $if (speed == 0.0f) { speed = 1.0f; };
+                const Float fp = (st.params[0].x + cast<Float>(copy) * st.params[0].z)
+                    * fps * speed;
+                // Loop modes: 0 wrap (VAT default), 1 clamp, 2 pingpong. Key i
+                // is source frame i; key 0 equals the rest cage only for a
+                // frame-0 reference.
+                UInt f0 = 0u, f1 = 0u;
+                Float alpha = 0.0f;
+                const UInt mode = cast<UInt>(st.params[0].y);
+                $if (frameCount <= 1u) {
+                    f0 = 0u; f1 = 0u; alpha = 0.0f;
+                } $else {
+                    $if (mode == 1u) {
+                        const Float fpos = clamp(fp, 0.0f, cast<Float>(frameCount - 1u));
+                        f0 = cast<UInt>(floor(fpos));
+                        f1 = min(f0 + 1u, frameCount - 1u);
+                        alpha = fpos - floor(fpos);
+                    } $else {
+                        $if (mode == 2u) {
+                            const Float period = cast<Float>(2u * (frameCount - 1u));
+                            Float fpos = fp - floor(fp / period) * period;
+                            fpos = min(fpos, period - fpos);   // reflect
+                            f0 = cast<UInt>(floor(fpos));
+                            f1 = min(f0 + 1u, frameCount - 1u);
+                            alpha = fpos - floor(fpos);
+                        } $else {
+                            const Float fc = cast<Float>(frameCount);
+                            const Float fpos = fp - floor(fp / fc) * fc;
+                            f0 = cast<UInt>(floor(fpos));
+                            f1 = (f0 + 1u) % frameCount;
+                            alpha = fpos - floor(fpos);
+                        };
+                    };
+                };
+                $for(v, dispatch_id().y, cageVerts, kKeyframeBlock) {
+                    const Float3 a = keyframes.read(f0 * cageVerts + v);
+                    const Float3 b = keyframes.read(f1 * cageVerts + v);
+                    anim_cage.write(copy * cageVerts + v, lerp(a, b, alpha));
+                };
+            };
+        });
+}
+
+void TetCageGeometry::dispatch_deform_dispatch(Stream &stream) noexcept {
+    if (!animating()) return;
+    if (_deformShader.is_set()) {
+        stream << core::ShaderManager::instance().shader(
+            _deformShader, _animCageBuffer, _restCageBuffer, _cageStateBuffer)
+            .dispatch(static_cast<uint>(_copyWorld.size()), _deformShaderBlock);
+    } else {
+        stream << _keyframeLerpShader(_keyframeBuffer, _animCageBuffer, _cageStateBuffer)
+            .dispatch(static_cast<uint>(_copyWorld.size()), 256u);
+    }
+}
+
 void TetCageGeometry::dispatch_deform(Stream &stream) noexcept {
-    if (!_deformShader.is_set()) return;
-    stream << core::ShaderManager::instance().shader(
-        _deformShader, _animCageBuffer, _restCageBuffer, _cageStateBuffer)
-        .dispatch(static_cast<uint>(_copyWorld.size()), _deformShaderBlock);
+    if (!animating()) return;
+    dispatch_deform_dispatch(stream);
     // The CPU affine solve consumes the verts immediately — sync readback.
     stream << _animCageBuffer.copy_to(_animCage.data());
     stream << synchronize();
@@ -563,9 +716,9 @@ void TetCageGeometry::dispatch_deform(Stream &stream) noexcept {
 
 void TetCageGeometry::update(core::Pipeline &pipeline) noexcept {
     if (!_built) return;
-    // No deform shader: the rest pose IS the shape and it ships with the
-    // initial instance upload — nothing to animate.
-    if (!_deformShader.is_set()) { _lastUpdateMs = 0.0f; return; }
+    // Nothing animating (no deform shader, no baked keyframes): the rest pose
+    // IS the shape and it ships with the initial instance upload.
+    if (!animating()) { _lastUpdateMs = 0.0f; return; }
 
     const uint tetCount = static_cast<uint>(_tets.size());
     const auto t0 = std::chrono::steady_clock::now();
@@ -601,19 +754,15 @@ void TetCageGeometry::update(core::Pipeline &pipeline) noexcept {
     }
 
     if (_gpuPathWanted) {
-        // 3. GPU path: wind shader + TetSolve back to back on the compute
-        // stream; matrices land in the instance-transform buffer and the
-        // TLAS build copies them on the device. No readback, no sync, no
-        // per-instance CPU work.
-        stream << core::ShaderManager::instance().shader(
-            _deformShader, _animCageBuffer, _restCageBuffer, _cageStateBuffer)
-            .dispatch(static_cast<uint>(_copyWorld.size()), _deformShaderBlock);
+        // 3. GPU path: deform shader (or keyframe lerp) + TetSolve back to
+        // back on the compute stream; matrices land in the instance-transform
+        // buffer and the TLAS build copies them on the device. No readback,
+        // no sync, no per-instance CPU work.
+        dispatch_deform_dispatch(stream);
         dispatch_tet_solve(pipeline);
     } else {
-        // 3'. CPU path (baseline / fallback): wind dispatch + readback.
         dispatch_deform(stream);
 
-        // 4'. Per-tet affine M = A · R⁻¹ (R⁻¹ precomputed), world = Tcopy · M.
         const uint cageVerts = static_cast<uint>(_restCage.size());
         for (uint c = 0u; c < _copyWorld.size(); ++c) {
             const float3 *anim = _animCage.data() + static_cast<size_t>(c) * cageVerts;
@@ -627,7 +776,7 @@ void TetCageGeometry::update(core::Pipeline &pipeline) noexcept {
                     a[i] = anim[tet.cage_verts[i]];
                 float4x4 local;
                 if (!tet_affine(tet, a, local))
-                    continue; // collapsed tet: keep the previous matrix this frame
+                    continue;
                 pipeline.setShapeTransform(id, mul4(_copyWorld[c], local), Change::Affine);
             }
         }
@@ -684,4 +833,4 @@ void TetCageGeometry::set_material_layers(core::Pipeline &pipeline,
             pipeline.setShapeMaterial(id, layers);
 }
 
-} // namespace newtype::scene
+}

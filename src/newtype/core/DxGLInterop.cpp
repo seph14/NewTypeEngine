@@ -227,7 +227,6 @@ void DxGLInterop::_destroy_resources() {
     // Release Cinder ref first (doNotDispose=true, so no glDeleteTextures)
     _glTexture.reset();
 
-    // GL resources
     if (_glTextureId)  { glDeleteTextures(1, &_glTextureId);   _glTextureId  = 0; }
     if (_semaphore)    { glDeleteSemaphoresEXT(1, &_semaphore); _semaphore    = 0; }
     if (_memoryObject) { glDeleteMemoryObjectsEXT(1, &_memoryObject); _memoryObject = 0; }
@@ -239,7 +238,6 @@ void DxGLInterop::_destroy_resources() {
     _fence.Reset();
     _sharedTexture.Reset();
 
-    // Handles
     if (_sharedHandle) { CloseHandle(_sharedHandle); _sharedHandle = nullptr; }
     if (_fenceHandle)  { CloseHandle(_fenceHandle);  _fenceHandle  = nullptr; }
 }
@@ -267,7 +265,6 @@ void DxGLInterop::copy_to_gl(ID3D12Resource* source,
         }
     }
 
-    // Reset command allocator and command list
     _cmdAlloc->Reset();
     _cmdList->Reset(_cmdAlloc.Get(), nullptr);
 
@@ -295,11 +292,9 @@ void DxGLInterop::copy_to_gl(ID3D12Resource* source,
     _cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
     _cmdList->Close();
 
-    // Execute on OUR dedicated queue (not LuisaCompute's)
     ID3D12CommandList* cmdLists[] = { _cmdList.Get() };
     _copyQueue->ExecuteCommandLists(1, cmdLists);
 
-    // Signal our fence after the copy completes
     ++_fenceValue;
     _copyQueue->Signal(_fence.Get(), _fenceValue);
 }
@@ -311,7 +306,6 @@ void DxGLInterop::copy_to_gl(ID3D12Resource* source,
 void DxGLInterop::wait_for_copy() {
     if (!_valid || !_semaphore) return;
 
-    // Wait for DX12 fence to reach _fenceValue before GL reads the texture
     GLuint texture = _glTextureId;
     GLenum srcLayout = GL_LAYOUT_COLOR_ATTACHMENT_EXT;
     glWaitSemaphoreEXT(
@@ -333,4 +327,4 @@ void DxGLInterop::resize(uint32_t width, uint32_t height) {
     _create_resources();
 }
 
-} // namespace newtype::gl_interop
+}

@@ -84,6 +84,7 @@ NT_DM("NTABI_NT_DEBUG_VIZ", NT_ABI_STR(NT_DEBUG_VIZ))
 NT_DM("NTABI_NT_ALLOW_RASTER_FEATURES", NT_ABI_STR(NT_ALLOW_RASTER_FEATURES))
 NT_DM("NTABI_NT_ENABLE_PROCEDURAL", NT_ABI_STR(NT_ENABLE_PROCEDURAL))
 NT_DM("NTABI_NT_ENABLE_SHARC", NT_ABI_STR(NT_ENABLE_SHARC))
+NT_DM("NTABI_NT_ENABLE_RAYCONES", NT_ABI_STR(NT_ENABLE_RAYCONES))
 NT_DM("NTABI_NT_SHARC_COMPACT", NT_ABI_STR(NT_SHARC_COMPACT))
 NT_DM("NTABI_NT_SHARC_64_BIT_ATOMICS", NT_ABI_STR(NT_SHARC_64_BIT_ATOMICS))
 NT_DM("NTABI_NT_ENABLE_VIDEO_RECORDER", NT_ABI_STR(NT_ENABLE_VIDEO_RECORDER))
@@ -102,6 +103,7 @@ NT_DM("NTABI_MARL_DLL", NT_ABI_STR(NT_ABI_MARL_DLL))
     "NT_ALLOW_RASTER_FEATURES=" NT_ABI_STR(NT_ALLOW_RASTER_FEATURES) ";"             \
     "NT_ENABLE_PROCEDURAL=" NT_ABI_STR(NT_ENABLE_PROCEDURAL) ";"                     \
     "NT_ENABLE_SHARC=" NT_ABI_STR(NT_ENABLE_SHARC) ";"                               \
+    "NT_ENABLE_RAYCONES=" NT_ABI_STR(NT_ENABLE_RAYCONES) ";"                         \
     "NT_SHARC_COMPACT=" NT_ABI_STR(NT_SHARC_COMPACT) ";"                             \
     "NT_SHARC_64_BIT_ATOMICS=" NT_ABI_STR(NT_SHARC_64_BIT_ATOMICS) ";"               \
     "NT_ENABLE_VIDEO_RECORDER=" NT_ABI_STR(NT_ENABLE_VIDEO_RECORDER) ";"             \
@@ -160,7 +162,7 @@ inline void engineAbiCheck() noexcept {
     (void)ok;
 }
 
-} // namespace newtype::detail
+}
 
 // Eager per-TU guard: every TU that includes this header (the consumer's
 // App.cpp, via ShaderManager.h / NewType.h) runs the RAW check at static
@@ -172,4 +174,4 @@ inline void engineAbiCheck() noexcept {
 // header — keep it that way.
 namespace newtype::detail {
 [[maybe_unused]] const bool _engineAbiTUGuard = (engineAbiCheckRaw(), true);
-} // namespace newtype::detail
+}

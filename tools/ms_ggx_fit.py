@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kulla-Conty fit-validation harness (plan imperative-coalescing-penguin.md, Phase 1).
+"""Kulla-Conty fit-validation harness.
 
 Computes reference single-scattering directional albedo E(mu_o, alpha) for GGX + Smith
 (height-correlated) with F == 1, by VNDF importance sampling — a direct port of the
@@ -63,7 +63,7 @@ def sample_ggx_wh(wo, alpha, u1, u2):
     sin_theta = np.sqrt(np.maximum(0.0, 1.0 - cos_theta**2))
     tan_theta = sin_theta / cos_theta
 
-    # General case (BSDF.cpp:187-209). Vectorized branchless selection.
+    # General case (BSDF.cpp:187-209)
     a = 1.0 / tan_theta
     g1 = 2.0 / (1.0 + np.sqrt(1.0 + 1.0 / a**2))
 
@@ -102,7 +102,7 @@ def e_reference(mu_o, alpha, n_samples=1 << 16):
     alpha_b = np.broadcast_to(np.asarray(alpha)[..., None], np.shape(u1))
 
     wh = sample_ggx_wh(wo_b, alpha_b, u1, u2)
-    wi = 2.0 * np.sum(wo_b * wh, axis=-1, keepdims=True) * wh - wo_b  # reflect(wo, wh)
+    wi = 2.0 * np.sum(wo_b * wh, axis=-1, keepdims=True) * wh - wo_b
     mu_i = np.clip(wi[..., 2], 0.0, None)
 
     dot_wo_wh = np.sum(wo_b * wh, axis=-1)
@@ -128,7 +128,7 @@ def e_envbrdf(mu, roughness):
     """UE4 Karis split-integral fit, F0=1 -> E = A + B. mu/roughness same-shape arrays."""
     c0 = np.array([-1.0, -0.0275, -0.572, 0.022])
     c1 = np.array([1.0, 0.0425, 1.04, -0.04])
-    r = roughness[..., None] * c0 + c1              # (..., 4)
+    r = roughness[..., None] * c0 + c1
     a004 = np.minimum(r[..., 0] ** 2, np.exp2(-9.28 * mu)) * mu + r[..., 1]
     a = -1.04 * a004 + r[..., 2]
     b = 1.04 * a004 + r[..., 3]
@@ -174,7 +174,7 @@ def fit_report():
     # mu_o in (0,1]. Shapes: (n_alpha, n_mu).
     r_grid = np.geomspace(K_MIN_ROUGHNESS, 1.0, 24)
     alpha_grid = r_grid**2
-    mu_grid = np.concatenate([np.geomspace(0.02, 0.99, 23), [1.0]])  # 24
+    mu_grid = np.concatenate([np.geomspace(0.02, 0.99, 23), [1.0]])
 
     aa, mm = np.meshgrid(alpha_grid, mu_grid, indexing="ij")
     rr, _ = np.meshgrid(r_grid, mu_grid, indexing="ij")

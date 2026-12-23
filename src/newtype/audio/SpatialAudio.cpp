@@ -32,7 +32,7 @@ void IPLCALL phononLogCallback( IPLLogLevel level, const char *message )
     }
 }
 
-} // namespace
+}
 
 // ============================================================================
 // Construction / destruction
@@ -229,7 +229,7 @@ cinder::vec3 polarToWorld( const SpatialAudioStateRef &state, float azDeg, float
                        + std::sin( el ) * up;
     return pos + distance * dir;
 }
-} // namespace
+}
 
 void SpatialAudioSystem::setTestToneEnabled( bool enabled )
 {
@@ -345,6 +345,6 @@ void SpatialAudioSystem::drawUi()
     }
 }
 
-} // namespace newtype::audio
+}
 
 #endif // NT_ENABLE_AUDIO && NT_ENABLE_SPATIAL_AUDIO

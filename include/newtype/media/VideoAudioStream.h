@@ -118,6 +118,6 @@ private:
     static int s_instanceCount;            // for MFStartup/Shutdown refcount
 };
 
-} // namespace newtype::media
+}
 
 #endif // NT_ENABLE_MEDIA_PLAYER && NT_ENABLE_AUDIO

@@ -47,7 +47,7 @@ ci::mat4 nodeLocalMatrix(const ci::Json& nj) {
     return ci::translate(t) * ci::toMat4(r) * ci::scale(scl);
 }
 
-} // namespace
+}
 
 ModelLoader::Result ModelLoader::load(core::Pipeline& pipeline,
                                       const std::filesystem::path& jsonPath,
@@ -78,7 +78,14 @@ ModelLoader::Result ModelLoader::load(core::Pipeline& pipeline,
             std::string name = mj.value("name", std::string("material"));
             render::MaterialData data;
             if (mj.contains("data")) render::materialDataFromJson(mj["data"], data);
-            uint idx = matPool->createMaterialFromFolder(name, baseDir, data);
+            // Register under the sanitized name: texture files on disk use
+            // it (OutputWriter::sanitizeName / gltf names like "mat_5.002"
+            // -> "mat_5_002_albedo.png"), and the geometry loop below looks
+            // materials up with the same transform. Textures upload on the
+            // SAME stream as the mesh builds below (Renderer::stream) — the
+            // crash-repro experiment: one queue for the whole model load.
+            uint idx = matPool->createMaterialFromFolder(
+                sanitizeMaterialName(name), baseDir, data, {}, &stream);
             materialIndices.push_back(idx);
             CI_LOG_I("ModelLoader material '" << name << "' -> pool index " << idx);
         }
@@ -136,8 +143,8 @@ ModelLoader::Result ModelLoader::load(core::Pipeline& pipeline,
             CI_LOG_I("ModelLoader: read ok (" << mesh.getNumVertices() << " verts, "
                 << mesh.getIndices().size() << " indices)");
 
-            // material lookup by name
-            std::string matName = gj.value("material", std::string());
+            // material lookup by name (sanitized to match registration)
+            std::string matName = sanitizeMaterialName(gj.value("material", std::string()));
             uint matIdx = matPool->hasMaterial(matName)
                 ? matPool->getIndex(matName)
                 : (materialIndices.empty() ? 0u : materialIndices.front());
@@ -151,10 +158,8 @@ ModelLoader::Result ModelLoader::load(core::Pipeline& pipeline,
             shape->build(stream);
             CI_LOG_I("ModelLoader: build ok");
 
-            // attach to node when present (hierarchy mode)
             StaticTransform* xform = nullptr;
             if (!nodePtrs.empty()) {
-                // find the node that lists this geometry index
                 size_t geoIdx = result.shapeCount;
                 for (size_t n = 0; n < nodeJsons.size(); n++) {
                     if (nodeJsons[n]->contains("geometries")
@@ -165,10 +170,10 @@ ModelLoader::Result ModelLoader::load(core::Pipeline& pipeline,
                     }
                 }
             }
-            if (xform)
-                pipeline.addShape(std::move(shape), xform);
-            else
-                pipeline.addShape(std::move(shape));   // owning overload: identity
+            ShapeId id = xform
+                ? pipeline.addShape(std::move(shape), xform)
+                : pipeline.addShape(std::move(shape));   // owning overload: identity
+            result.shapeIds.push_back(id);
             result.shapeCount++;
         }
     }
@@ -225,4 +230,4 @@ bool ModelLoader::applyFirstCamera(const std::filesystem::path& jsonPath, util::
     }
 }
 
-} // namespace newtype::scene
+}

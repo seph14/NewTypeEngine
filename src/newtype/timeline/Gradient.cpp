@@ -164,7 +164,7 @@ void Gradient::fromJson(const ci::Json& j) {
     refreshCache();
 }
 
-} // namespace newtype::timeline
+}
 
 // ============================================================================
 // ImGui Gradient widgets
@@ -180,7 +180,6 @@ static void DrawGradientBar(Gradient* gradient, ImVec2 const& bar_pos,
     GradientMark* prevMark = nullptr;
     ImDrawList* draw_list = GetWindowDrawList();
 
-    // Draw border/background
     draw_list->AddRectFilled(ImVec2(bar_pos.x - 2, bar_pos.y - 2),
         ImVec2(bar_pos.x + maxWidth + 2, barBottom + 2),
         IM_COL32(100, 100, 100, 255));
@@ -189,17 +188,14 @@ static void DrawGradientBar(Gradient* gradient, ImVec2 const& bar_pos,
         draw_list->AddRectFilled(ImVec2(bar_pos.x, bar_pos.y),
             ImVec2(bar_pos.x + maxWidth, barBottom),
             IM_COL32(255, 255, 255, 255));
-        //SetCursorScreenPos(ImVec2(bar_pos.x, bar_pos.y + height + 10.0f));
         return;
     }
 
-    // Draw gradient segments
     for (auto markIt = gradient->getMarks().begin();
          markIt != gradient->getMarks().end(); ++markIt) {
         GradientMark* mark = *markIt;
         float toX = bar_pos.x + mark->position * maxWidth;
 
-        // Determine segment start position
         float fromX = prevMark ? bar_pos.x + prevMark->position * maxWidth : bar_pos.x;
 
         ImVec4 colorA, colorB;
@@ -213,7 +209,6 @@ static void DrawGradientBar(Gradient* gradient, ImVec2 const& bar_pos,
         ImU32 colorAU32 = ColorConvertFloat4ToU32(colorA);
         ImU32 colorBU32 = ColorConvertFloat4ToU32(colorB);
 
-        // Draw gradient segment (or solid color if from/to are same)
         if (fromX < toX) {
             draw_list->AddRectFilledMultiColor(
                 ImVec2(fromX, bar_pos.y),
@@ -224,7 +219,6 @@ static void DrawGradientBar(Gradient* gradient, ImVec2 const& bar_pos,
         prevMark = mark;
     }
 
-    // Fill remaining area with last mark's color
     if (prevMark && prevMark->position < 1.f) {
         float lastX = bar_pos.x + prevMark->position * maxWidth;
         ImVec4 lastColor(prevMark->color[0], prevMark->color[1], prevMark->color[2], prevMark->color[3]);
@@ -234,7 +228,6 @@ static void DrawGradientBar(Gradient* gradient, ImVec2 const& bar_pos,
             lastColU32);
     }
 
-    //SetCursorScreenPos(ImVec2(bar_pos.x, bar_pos.y + height + 10.0f));
 }
 
 static void DrawGradientMarks(Gradient* gradient,
@@ -287,7 +280,6 @@ static void DrawGradientMarks(Gradient* gradient,
             ImVec2(to + 3, bar_pos.y + (height + 9)),
             colorBU32, colorBU32, colorBU32, colorBU32);
 
-        // Use unique ID based on mark pointer
         PushID(mark);
         SetCursorScreenPos(ImVec2(to - 6, barBottom));
         InvisibleButton("mark", ImVec2(12, 12));
@@ -376,4 +368,4 @@ bool GradientEditor(Gradient* gradient,
     return modified;
 }
 
-} // namespace ImGui
+}

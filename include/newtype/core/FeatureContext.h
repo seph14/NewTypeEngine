@@ -18,6 +18,10 @@ struct FeatureContext {
     //   AfterDenoiser: Pipeline render target (raw denoised HDR, pre OIT + glass tint)
     //   AfterGlassTint: Pipeline render target (denoised HDR with OIT particles + glass tint)
     //   AfterToneMap:  Display target (tone-mapped LDR)
+    // Precision note: the HDR render target is RGBA16F storage —
+    // AfterDenoiser/AfterGlassTint features read fp16-quantized, bounded
+    // (≤256 shaded / ≤65504 sky) HDR through their Image<float> view;
+    // Image<float>.read() auto-converts, so signatures are unaffected.
     luisa::compute::Image<float>& renderTarget;
 
     // Device reference for on-demand resource creation
@@ -32,7 +36,6 @@ struct FeatureContext {
     // target when an upscaler is active).
     FeaturePoint point = FeaturePoint::PreUpdate;
 
-    // Convenience accessors
     [[nodiscard]] uint width() const noexcept {
         return point == FeaturePoint::AfterToneMap ? frame.displayWidth : frame.width;
     }
@@ -42,5 +45,5 @@ struct FeatureContext {
     [[nodiscard]] uint frameCount()  const noexcept { return frame.frameCount; }
 };
 
-} // namespace core
-} // namespace newtype
+}
+}

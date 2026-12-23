@@ -4,7 +4,6 @@
 #include <filesystem>
 #include <string>
 #include <vector>
-//https://o-ll-l-i.github.io/lut-maker/
 namespace newtype::util {
 
 /// Parsed 3D LUT from a .cube file.
@@ -32,4 +31,4 @@ struct LutData {
     int mswID,
     const std::string& mswType);
 
-} // namespace newtype::util
+}

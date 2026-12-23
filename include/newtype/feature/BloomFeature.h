@@ -13,7 +13,7 @@ class BloomFeature : public core::IFeature {
 public:
     using BrightShaderType = luisa::compute::Shader<2,
         luisa::compute::Image<float>,   // 0: output (mips[0] at 1/2-res, HALF4)
-        luisa::compute::Image<float>,   // 1: input  (full-res render target, FLOAT4)
+        luisa::compute::Image<float>,   // 1: input  (full-res render target, RGBA16F)
         float,                          // 2: threshold
         float                           // 3: knee (soft width)
     >;
@@ -65,4 +65,4 @@ private:
     bool _compiled = false;
 };
 
-} // namespace newtype::feature
+}

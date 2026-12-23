@@ -27,40 +27,6 @@ namespace cinder {
 		// MovieWriter
 		MovieWriter::MovieWriter( const fs::path& path, UINT32 width, UINT32 height, const Format& format )
 			: mWidth( width ), mHeight( height ), mFormat( format ), mFinished( false ), mNumFrames( 0 ), mCurrentSeconds( 0 ) {
-			/*mFbo = gl::Fbo::create( width, height, true, false, false );
-
-			ci::geom::Rect rect( mFbo->getBounds() );
-			
-			mGlsl = ci::gl::GlslProg::create( ci::gl::GlslProg::Format()
-			                                  .vertex( CI_GLSL( 330,
-			                                          uniform mat4 ciModelViewProjection;
-			                                          in vec4 ciPosition;
-			                                          in vec2 ciTexCoord0;
-			                                          out highp vec2 TexCoord0;
-
-			void main( void ) {
-				gl_Position = ciModelViewProjection *  ciPosition;
-				TexCoord0 = vec2(0.,1.) + vec2(1.,-1.) * ciTexCoord0;
-			} ) )
-			.fragment( CI_GLSL( 330,
-			                    uniform sampler2D uTexture;
-			                    uniform bool uFlipY = false;
-
-			                    in vec2 TexCoord0;
-
-			void main( void ) {
-				vec2 st = TexCoord0;
-
-				//if( uFlipY ) {
-				//	st.y = 1 - st.y;
-				//}
-
-				//vec4 colorTex = texture( uTexture, st );
-				gl_FragColor = texture(uTexture, st).bgra;
-			} ) ) );
-
-			mBatch = ci::gl::Batch::create( rect, mGlsl );
-			*/
 
 			HRESULT hr = MFStartup( MF_VERSION );
 			mSinkWriter = NULL;
@@ -74,7 +40,6 @@ namespace cinder {
 				DWORD           streamIndex;
 				LPCWSTR			file = path.c_str();
 
-				// make sure directories exist
 				std::string pathString = path.string();
 				std::filesystem::create_directories( ci::fs::path( pathString ).remove_filename() );
 
@@ -88,7 +53,6 @@ namespace cinder {
 					hr = MFCreateSinkWriterFromURL(file, NULL, NULL, &pSinkWriter);
 				}
 
-				// Set the output media type.
 				if( SUCCEEDED( hr ) ) {
 					hr = MFCreateMediaType( &pVideoTypeOut );
 				} else {
@@ -127,7 +91,6 @@ namespace cinder {
 					hr = pSinkWriter->AddStream( pVideoTypeOut, &streamIndex );
 				}
 
-				// Set the input media type.
 				if( SUCCEEDED( hr ) ) {
 					hr = MFCreateMediaType( &pVideoTypeIn );
 				}
@@ -168,12 +131,10 @@ namespace cinder {
 					}
 				}
 
-				// Tell the sink writer to start accepting data.
 				if( SUCCEEDED( hr ) ) {
 					hr = pSinkWriter->BeginWriting();
 				}
 
-				// Return the pointer to the caller.
 				if( SUCCEEDED( hr ) ) {
 					mSinkWriter = pSinkWriter;
 					mSinkWriter->AddRef();
@@ -214,10 +175,8 @@ namespace cinder {
 
 			BYTE* pData = NULL;
 
-			// Create a new memory buffer.
 			HRESULT hr = MFCreateMemoryBuffer( cbBuffer, &pBuffer );
 
-			// Lock the buffer and copy the video frame to the buffer.
 			if( SUCCEEDED( hr ) ) {
 				hr = pBuffer->Lock( &pData, NULL, NULL );
 			}
@@ -237,12 +196,10 @@ namespace cinder {
 				pBuffer->Unlock();
 			}
 
-			// Set the data length of the buffer.
 			if( SUCCEEDED( hr ) ) {
 				hr = pBuffer->SetCurrentLength( cbBuffer );
 			}
 
-			// Create a media sample and add the buffer to the sample.
 			if( SUCCEEDED( hr ) ) {
 				hr = MFCreateSample( &pSample );
 			}
@@ -251,7 +208,6 @@ namespace cinder {
 				hr = pSample->AddBuffer( pBuffer );
 			}
 
-			// Set the time stamp and the duration.
 			if( SUCCEEDED( hr ) ) {
 				hr = pSample->SetSampleTime( mCurrentSeconds );
 			}
@@ -261,7 +217,6 @@ namespace cinder {
 
 			}
 
-			// Send the sample to the Sink Writer.
 			if( SUCCEEDED( hr ) ) {
 				hr = mSinkWriter->WriteSample( mStreamIndex, pSample );
 			}

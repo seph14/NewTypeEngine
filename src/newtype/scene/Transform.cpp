@@ -1,6 +1,3 @@
-//
-// Created by Claude on 2026/03/23.
-//
 
 #include "newtype/scene/Transform.h"
 #include "newtype/util/TypeConv.h"
@@ -38,7 +35,6 @@ void Transform::set_parent(Transform *parent) noexcept {
     }
     if (parent == _parent) return;
     if (parent != nullptr) {
-        // Reject cycles: walk the prospective ancestor chain.
         for (auto *ancestor = parent; ancestor != nullptr; ancestor = ancestor->_parent) {
             if (ancestor == this) {
                 CI_LOG_W("Transform::set_parent: cycle rejected "
@@ -98,7 +94,7 @@ float4x4 world_to_local(const Transform *self, const float4x4 &world) noexcept {
     return inv * world;
 }
 
-} // namespace
+}
 
 //==============================================================================
 // StaticTransform
@@ -196,7 +192,6 @@ void StaticTransform::set_local_scale(const ci::vec3& s) {
         * glm::scale(s)), Change::Scale);
 }
 
-// --- World-space setters (back-solve local through the parent inverse) ---
 
 void StaticTransform::set_trs(const luisa::float3& t, const luisa::float4& r, const luisa::float3& s) {
     glm::vec3 scl, pos;
@@ -342,7 +337,6 @@ void AnimatedTransform::_store_world_trs(const ci::vec3& t, const ci::quat& r,
     mark_dirty();
 }
 
-// --- World TRS accessors (by value; decompose when parented) ---
 
 luisa::float3 AnimatedTransform::position() const noexcept {
     if (parent() == nullptr) return _position;
@@ -365,7 +359,6 @@ luisa::float3 AnimatedTransform::scale() const noexcept {
     return make_float3(s.x, s.y, s.z);
 }
 
-// --- World setters (O(1) when root, back-solve when parented) ---
 
 void AnimatedTransform::set_position(const luisa::float3& p) noexcept {
     if (parent() == nullptr) {
@@ -441,7 +434,6 @@ void AnimatedTransform::set_trs(const ci::vec3& t, const ci::quat& r, const ci::
     _store_world_trs(t, r, s, glm::length2(ws - s) > .0001f ? Change::Scale : Change::Affine);
 }
 
-// --- Local setters (O(1) compare-and-set on the cached TRS) ---
 
 void AnimatedTransform::set_local_position(const luisa::float3& p) noexcept {
     if (_position.x == p.x && _position.y == p.y && _position.z == p.z) return;
@@ -499,4 +491,4 @@ void AnimatedTransform::set_local_matrix(const float4x4 &m) noexcept {
     mark_dirty();
 }
 
-} // namespace newtype::scene
+}

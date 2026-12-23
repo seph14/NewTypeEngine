@@ -14,15 +14,14 @@
 
 namespace newtype::util {
 
-/// Real-time SFX + BGM controller. Singleton accessed via `SoundController::get()`.
+/// Real-time SFX + BGM controller.
 ///
-/// Generalizes the older ref/SoundController's parallel water/fish effect code
-/// paths into a single `unordered_map<string, EffectDef>`. Each EffectDef owns:
+/// Each EffectDef owns:
 ///   - a vector of buffers (one per variation — random pick on play)
 ///   - a fadeRate (per-frame level decrement when autoFade is on)
 ///   - a map of currently-playing instances keyed by user-supplied uid
 ///
-/// BGM is kept as a dedicated single instance with its own API
+/// BGM plays through one dedicated instance with its own API
 /// (playBackgroundTrack / setBackgroundTrackLevel).
 class SoundController {
 public:
@@ -40,7 +39,6 @@ public:
     };
 
 private:
-    /// Per-effect registration + active instances.
     struct EffectDef {
         std::vector<ci::audio::BufferRef>            buffers;
         float                                        fadeRate = 0.f;
@@ -67,7 +65,6 @@ public:
     SoundController(const SoundController&)            = delete;
     SoundController& operator=(const SoundController&) = delete;
 
-    /// Lazy singleton — first call constructs, lives until program exit.
     [[nodiscard]] static SoundController& get() {
         static SoundController instance;
         return instance;
@@ -105,7 +102,6 @@ public:
     /// and register each as a variation.
     void loadEffectFolder(const std::string& id, float fadeRate,
                           const ci::fs::path& folder);
-    /// JSON-driven registration. See plan for schema.
     void loadConfig      (const ci::fs::path& jsonPath);
 
     // ---------- SFX playback ----------
@@ -131,7 +127,7 @@ public:
     void drawUi();
 };
 
-} // namespace newtype::util
+}
 
 #else
 // NT_ENABLE_AUDIO=0 stub — every method is a no-op, get() returns a static dummy.
@@ -154,5 +150,5 @@ public:
     template<typename... A> void fadeOutEffect          (A&&...) {}    template<typename... A> bool isPlaying              (A&&...) const { return false; }
     template<typename... A> void drawUi                 (A&&...) {}
 };
-} // namespace newtype::util
+}
 #endif

@@ -1,0 +1,11 @@
+Model Information:
+* title:	RX-78NT-1 Gundam Alex
+* source:	https://sketchfab.com/3d-models/rx-78nt-1-gundam-alex-efa0c11155564fa883acc6c0fb50eceb
+* author:	JUSTGAME (https://sketchfab.com/JUSTGAME)
+
+Model License:
+* license type:	CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+* requirements:	Author must be credited. Commercial use is allowed.
+
+If you use this 3D model in your project be sure to copy paste this credit wherever you share it:
+This work is based on "RX-78NT-1 Gundam Alex" (https://sketchfab.com/3d-models/rx-78nt-1-gundam-alex-efa0c11155564fa883acc6c0fb50eceb) by JUSTGAME (https://sketchfab.com/JUSTGAME) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)

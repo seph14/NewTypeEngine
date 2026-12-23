@@ -35,7 +35,6 @@ inline void materialPoolExample(Device& device) {
     // 2. Create simple color materials (no textures)
     //==========================================================================
 
-    // White diffuse material
     uint whiteIdx = pool.createMaterial(
         "white",
         make_float3(0.9f, 0.9f, 0.9f),  // albedo
@@ -44,7 +43,6 @@ inline void materialPoolExample(Device& device) {
         0        // type: diffuse
     );
 
-    // Red plastic material
     uint redPlasticIdx = pool.createMaterial(
         "red_plastic",
         make_float3(0.8f, 0.1f, 0.1f),
@@ -53,7 +51,6 @@ inline void materialPoolExample(Device& device) {
         3  // type: plastic
     );
 
-    // Gold metallic material
     uint goldIdx = pool.createMaterial(
         "gold",
         make_float3(1.0f, 0.765f, 0.336f),
@@ -62,7 +59,6 @@ inline void materialPoolExample(Device& device) {
         4  // type: metallic
     );
 
-    // Mirror material
     uint mirrorIdx = pool.createMaterial(
         "mirror",
         make_float3(0.95f, 0.95f, 0.95f),
@@ -71,7 +67,6 @@ inline void materialPoolExample(Device& device) {
         1  // type: mirror
     );
 
-    // Glass material
     uint glassIdx = pool.createMaterial(
         "glass",
         make_float3(0.95f, 0.95f, 0.95f),
@@ -88,10 +83,9 @@ inline void materialPoolExample(Device& device) {
     // Expects files like: wood_albedo.png, wood_normal.png, etc.
     uint woodIdx = pool.createMaterialFromFolder(
         "wood",
-        "assets/textures/wood"  // folder path
+        "assets/textures/wood"
     );
 
-    // Load textured metal with custom base properties
     MaterialData rustedIronData{
         .albedo = make_float3(0.8f, 0.8f, 0.8f),
         .roughness = 0.6f,
@@ -108,9 +102,8 @@ inline void materialPoolExample(Device& device) {
     // 4. Clone existing materials
     //==========================================================================
 
-    // Clone gold with different roughness
     MaterialData shinyGold{
-        .roughness = 0.1f,  // Shinier than original gold
+        .roughness = 0.1f,
         // Other properties inherited from goldIdx
     };
     uint shinyGoldIdx = pool.cloneMaterial("shiny_gold", goldIdx, &shinyGold);
@@ -119,9 +112,8 @@ inline void materialPoolExample(Device& device) {
     // 5. Update materials at runtime
     //==========================================================================
 
-    // Update material properties
     MaterialData newWhiteData{
-        .albedo = make_float3(0.5f, 0.5f, 0.5f),  // Darker gray
+        .albedo = make_float3(0.5f, 0.5f, 0.5f),
         .roughness = 0.95f,
     };
     pool.updateMaterialData(whiteIdx, newWhiteData);
@@ -307,4 +299,4 @@ inline void newTypeEngineIntegrationExample() {
  *       rusted_iron_metallic.png
  */
 
-} // namespace newtype::example
+}

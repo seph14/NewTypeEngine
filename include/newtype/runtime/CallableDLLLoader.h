@@ -53,7 +53,6 @@ public:
     CallableDLLLoader() = default;
     ~CallableDLLLoader();
 
-    // Non-copyable
     CallableDLLLoader(const CallableDLLLoader&) = delete;
     CallableDLLLoader& operator=(const CallableDLLLoader&) = delete;
 
@@ -76,10 +75,8 @@ public:
     /// Call from render loop. Returns true if DLL was rebuilt + reloaded.
     bool checkAndReload();
 
-    /// Is the DLL currently loaded?
     [[nodiscard]] bool isLoaded() const noexcept { return _module != nullptr; }
 
-    /// Get the last error message
     [[nodiscard]] const std::string& getLastError() const noexcept { return _lastError; }
 
 private:
@@ -115,4 +112,4 @@ private:
     bool _initialized = false;
 };
 
-} // namespace newtype::runtime
+}

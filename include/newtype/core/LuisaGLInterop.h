@@ -23,9 +23,6 @@
 
 namespace newtype::gl_interop {
 
-/**
- * @brief Exception class for CUDA-OpenGL interop errors
- */
 class LuisaGLInteropException : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -42,11 +39,6 @@ public:
     }
 };
 
-/**
- * @brief RAII wrapper for CUDA array pointer
- *
- * Manages a mapped CUDA array from a graphics resource subresource.
- */
 class CUDA_array_view {
 public:
     CUDA_array_view() noexcept = default;
@@ -61,15 +53,8 @@ private:
     cudaArray_t _array = nullptr;
 };
 
-/**
- * @brief Scoped mapping of a CUDA graphics resource
- *
- * Maps a graphics resource for CUDA access and automatically unmaps on destruction.
- * Stores a pointer to the resource handle (cudaGraphicsResource*) for proper API usage.
- */
 class Scoped_cuda_graphics_map {
 public:
-    // Construct from pointer to resource handle
     Scoped_cuda_graphics_map(cudaGraphicsResource* resource_ptr, cudaStream_t stream) noexcept
         : _resource_ptr(resource_ptr), _stream(stream) {
         // Map the graphics resource for CUDA access
@@ -86,7 +71,6 @@ public:
         }
     }
 
-    // Non-copyable, non-movable
     Scoped_cuda_graphics_map(const Scoped_cuda_graphics_map&) = delete;
     Scoped_cuda_graphics_map& operator=(const Scoped_cuda_graphics_map&) = delete;
 
@@ -98,7 +82,6 @@ public:
      */
     [[nodiscard]] CUDA_array_view get_mipmapped_array(uint32_t arrayIndex, uint32_t mipLevel) const {
         cudaArray_t array = nullptr;
-        // Dereference to get the actual handle, then pass to CUDA
         LuisaGLInteropException::check(
             cudaGraphicsSubResourceGetMappedArray(&array, _resource_ptr, arrayIndex, mipLevel),
             "cudaGraphicsSubResourceGetMappedArray");
@@ -106,7 +89,7 @@ public:
     }
 
 private:
-    cudaGraphicsResource* _resource_ptr = nullptr;  // Pointer to the handle
+    cudaGraphicsResource* _resource_ptr = nullptr;
     cudaStream_t _stream = nullptr;
     bool _mapped = false;
 };
@@ -130,9 +113,6 @@ private:
  *   {
  *       auto map = interop.map(cuda_stream);
  *       auto cuda_array = map.get_mipmapped_array(0, 0);
- *
- *       // TODO: Use cuda_array with LuisaCompute (Phase 2)
- *       // Current limitation: Need to create LuisaCompute Image from CUDA array
  *   }
  *   // Automatically unmapped when scope ends
  *
@@ -153,18 +133,11 @@ public:
     explicit LuisaGLInterop(const ci::gl::Texture2dRef& texture,
                             unsigned int flags = cudaGraphicsMapFlagsWriteDiscard);
 
-    /**
-     * @brief Construct from an OpenGL texture ID
-     * @param textureId OpenGL texture name
-     * @param target Texture target (e.g., GL_TEXTURE_2D)
-     * @param flags CUDA graphics register flags
-     */
     LuisaGLInterop(GLuint textureId, GLenum target,
                     unsigned int flags = cudaGraphicsMapFlagsWriteDiscard);
 
     ~LuisaGLInterop();
 
-    // Non-copyable
     LuisaGLInterop(const LuisaGLInterop&) = delete;
     LuisaGLInterop& operator=(const LuisaGLInterop&) = delete;
 
@@ -186,25 +159,16 @@ public:
      */
     [[nodiscard]] Scoped_cuda_graphics_map map(luisa::compute::Stream& stream) noexcept;
 
-    /**
-     * @brief Get the original OpenGL texture ID
-     */
     [[nodiscard]] GLuint texture_id() const noexcept { return _textureId; }
 
-    /**
-     * @brief Check if the interop is valid
-     */
     [[nodiscard]] explicit operator bool() const noexcept { return _resource_handle != nullptr; }
 
 private:
     GLuint _textureId = 0;
     GLenum _target = GL_TEXTURE_2D;
-    cudaGraphicsResource* _resource_handle = nullptr;  // The opaque handle
+    cudaGraphicsResource* _resource_handle = nullptr;
 };
 
-/**
- * @brief RAII wrapper for CUDA stream event synchronization
- */
 class CUDA_event {
 public:
     CUDA_event() {
@@ -219,7 +183,6 @@ public:
         }
     }
 
-    // Non-copyable, non-movable
     CUDA_event(const CUDA_event&) = delete;
     CUDA_event& operator=(const CUDA_event&) = delete;
 
@@ -266,6 +229,6 @@ public:
     }
 };
 
-} // namespace newtype::gl_interop
+}
 
-#endif // NT_ALLOW_CUDA
+#endif

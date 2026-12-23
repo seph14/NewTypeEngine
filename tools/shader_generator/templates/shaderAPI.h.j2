@@ -8,13 +8,11 @@
  */
 
 #ifdef {{ export_macro }}_EXPORTS
-// When building the DLL, export symbols
 #define {{ export_macro }}_API __declspec(dllexport)
 #elif !defined(RT_RUNTIME)
 // In static mode (not runtime), don't use dll attributes
 #define {{ export_macro }}_API
 #else
-// When using the DLL, import symbols
 #define {{ export_macro }}_API __declspec(dllimport)
 #endif
 
@@ -22,17 +20,11 @@
 #include <luisa/dsl/sugar.h>
 
 {% if forward_declarations %}
-// Forward declarations
 {% for decl in forward_declarations %}
 {{ decl }}
 {% endfor %}
 {% endif %}
 
-/**
- * @brief {{ shader_name }} shader type
- *
- * Defines the signature of the {{ shader_name }} kernel.
- */
 using {{ shader_name }}Type = luisa::compute::Shader2D<
     {% for param in kernel_params %}
     {{ param }}{{ "," if not loop.last else "" }}
@@ -65,4 +57,4 @@ extern "C" {
 {{ export_macro }}_API void destroy{{ function_suffix }}(
     luisa::compute::Resource* shader);
 
-} // extern "C"
+}

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <string>
+#include <vector>
 
 #include <luisa/luisa-compute.h>
 #include "newtype/core/Config.h"
@@ -45,21 +47,33 @@ struct SharcParams {
 // cache bundle via if-constexpr on Sharc.h's config aliases.
 using SharcKeyHost = SharcEngineLayout::KeyHost;
 
-// Phase 3 gather constants (plan §7): roughness epsilon classifying a pixel
+// Rough-glass gather constants: roughness epsilon classifying a pixel
 // as rough glass ("~0.05"; the validation scene's smoothest sphere sits at
-// 0.05 so the epsilon stays just below it), and the per-tap trace-leg budget
-// for the simplified smooth-glass crossing replay inside a gather tap.
+// 0.05 so the epsilon stays just below it), and the per-tap trace-leg
+// budget for the simplified smooth-glass crossing replay inside a gather
+// tap.
 inline constexpr float kRoughGlassEpsilon = 0.04f;
 inline constexpr uint  kGatherGlassLegs   = 4u;
 
-// Per-tap outlier ceiling (speckle fix, Phase B): every gather tap value —
-// cache hit or env — is clamped to this × the luminance of the pixel's stable
-// reference (transmission: the denoised PSR background; reflection: the
-// mirror-env fallback), chroma preserved. Emitter-adjacent voxels and
-// escaped-ray sun texels can't re-introduce fireflies. Constant in v1 (no
-// slider); 25× is loose enough that legitimate bright reflections (bright
-// ground under area lights, ~5–10 radiance vs ~1–5 mirror sky) rarely bind.
+// Per-tap outlier ceiling: every gather tap value — cache hit or env —
+// is clamped to this × the luminance of the pixel's stable reference
+// (transmission: the denoised PSR background; reflection: the mirror-env
+// fallback), chroma preserved. Emitter-adjacent voxels and escaped-ray sun
+// texels can't re-introduce fireflies. Constant in v1 (no slider); 25× is
+// loose enough that legitimate bright reflections (bright ground under
+// area lights, ~5–10 radiance vs ~1–5 mirror sky) rarely bind.
 inline constexpr float kGatherTapClamp = 25.0f;
+
+// Smooth dispersive replay tap ceiling: the replay's delta taps view the
+// SAME background as the pixel's d-line PSR chain, so a large per-channel
+// luminance excursion is wrong-direction sampling, not signal. 2.5x keeps
+// physical (V >= 8) fringes intact — channel spreads there deviate
+// modestly from the d-line view, so the clamp rarely binds — while keeping
+// even extreme-V landings on the sun disc / emissive panels (V=5 is beyond
+// any real glass; reachable only by explicit Abbe entry) below the tonemap
+// white point. 2.5x preserves the chroma direction of fringes (the clamp
+// is luminance-only) so dispersion stays visible.
+inline constexpr float kDispReplayTapClamp = 2.5f;
 
 // Update: sparse (1 pixel per NxN tile) multi-bounce paths feed the cache.
 // 64-bit keys + CAS route need SM6.6 — the kernel calls set_warp_size(32).
@@ -73,13 +87,19 @@ using SharcUpdateShaderType = luisa::compute::Shader<2,
     luisa::compute::uint,                      // 6: frame_count
     luisa::compute::Accel,                     // 7: TLAS
     newtype::util::CameraData,                 // 8: camera
-    SceneGeometryResources,                    // 9: instance/transform/material buffers
+    luisa::compute::BindlessArray,  // engine bindless (invariant scene slots)
+    luisa::compute::Buffer<LightSampler::TriangleLight>,  // triangle lights (direct, P26b)
+    luisa::compute::Buffer<luisa::uint4>,  // instance_buffer (direct)
+    luisa::compute::Buffer<luisa::float4x4>,  // instance_transform_buffer (direct)
+    luisa::compute::Buffer<MaterialData>,  // material_buffer (direct)
+    SceneGeometryParams,  // scene scalar leaf (tex_lod_bias, by value)
     luisa::compute::BindlessArray,             // 10: vertex_bindless
     luisa::compute::BindlessArray,             // 11: tex_bindless
-    LightSamplingResources,                    // 12: triangle lights + alias table
-    EnvLightResources,                         // 13: envmap + CDFs + rotation
+    LightSamplingParams,  // light scalar leaves (by value)
+    EnvLightParams,  // env scalar leaves (by value)
+    luisa::compute::Image<float>,  // envmap (direct)
     float,                                     // 14: env_exposure
-    luisa::compute::Buffer<render::PresampledCandidate>, // 15: presampled env tiles
+    luisa::compute::Buffer<render::PresampledEnvCandidate>, // 15: presampled env tiles (P20b)
     luisa::compute::uint,                      // 16: presample env total entries
     luisa::compute::uint,                      // 17: hasTransparentShadowCasters
     luisa::compute::uint,                      // 18: resolution x (tile-sparse dispatch)
@@ -126,7 +146,11 @@ using SharcDebugShaderType = luisa::compute::Shader<2,
     luisa::compute::Image<uint>,               // 4: gbuf_vis
     luisa::compute::Image<float>,              // 5: gbuf_bary_motion
     newtype::util::CameraData,                 // 6: camera
-    SceneGeometryResources,                    // 7: scene buffers
+    luisa::compute::Buffer<luisa::uint4>,  // instance_buffer (direct)
+    luisa::compute::Buffer<luisa::float4x4>,  // instance_transform_buffer (direct)
+    luisa::compute::Buffer<MaterialData>,  // material_buffer (direct)
+    SceneGeometryParams,  // scene scalar leaf (tex_lod_bias, by value)
+    luisa::compute::Image<float>,  // gbuf_ray_cone (RG16F cone state, direct)
     luisa::compute::BindlessArray,             // 8: vertex_bindless
     luisa::compute::BindlessArray,             // 9: tex_bindless
     luisa::uint                                // 10: mode (1=colored hash, 2=occupancy)
@@ -137,11 +161,10 @@ using SharcDebugShaderType = luisa::compute::Shader<2,
 // PassSharc — SHARC radiance cache pass (Phase 1: Update + Resolve; Phase 2
 // adds the read-only query bindings consumed by PassGI initial)
 //==============================================================================
-// Docs/sharc_rough_glass_plan.md §7: builds and maintains the world-space
-// radiance cache (Update + Resolve, dispatched after G-buffer + presample,
-// before GI, on the same stream — auto UAV barriers order Update -> Resolve);
-// exposes the cache + grid params so the GI initial pass can query it at its
-// x2 hits (Phase 2).
+// Builds and maintains the world-space radiance cache (Update + Resolve,
+// dispatched after G-buffer + presample, before GI, on the same stream —
+// auto UAV barriers order Update -> Resolve); exposes the cache + grid
+// params so the GI initial pass can query it at its x2 hits.
 class PassSharc {
 public:
     // Debug view modes (drawUi-exposed; Off renders normally)
@@ -157,17 +180,26 @@ public:
     void compile(luisa::compute::Device& device,
                  newtype::scene::Geometry& geom,
                  const SurfaceResolverPoly& resolver);
+    // Callable-DLL hot-reload arm (Pipeline::_recompileAllShaders):
+    // Sharc_Update resolves every path hit with no material-type gate, so the
+    // custom-resolver $switch baked into it goes stale on reload — without
+    // this the cache keeps training the old look while every other pass
+    // renders the new one. Rebuilds only the resolver-baking kernels (update
+    // + debug viz); resolve/clear/count bake no resolver and are skipped,
+    // matching the PassDI/PassGI resolverOnly contract.
+    void recompileCallables(luisa::compute::Device& device,
+                            const SurfaceResolverPoly& resolver);
     void createResources(luisa::compute::Device& device,
                          uint entriesNum = render::kSharcDefaultEntriesNum);
     void release();
 
     // Update: sparse path-traced inserts. Resets the cache (clear dispatch)
-    // when ctx.accumReset or on the first call after createResources.
+    // when the Sharc tier of ctx.accumResetMask is set, or on the first
+    // call after createResources.
     void renderUpdate(luisa::compute::CommandList& cmdlist, const FrameContext& ctx);
     // Resolve: EWMA + eviction, one thread per entry.
     void renderResolve(luisa::compute::CommandList& cmdlist, const FrameContext& ctx);
 #if NT_DEBUG_VIZ
-    // Debug blit (ColoredHash / Occupancy) to `target`.
     void renderDebug(luisa::compute::CommandList& cmdlist, const FrameContext& ctx,
                      luisa::compute::Image<float>& target);
 #endif
@@ -179,11 +211,15 @@ public:
     //    the frame (after the tail work) and signals a timeline event.
     //  - readPolls consumes the results at the next cadence tick (>= 1 frame
     //    later) via a host-side event wait that is already satisfied in
-    //    practice. Replaces the former mid-frame drawUi polls that ended in
-    //    `stream << synchronize()`. Query stats always ride along (the query
-    //    consumers are live whenever the cache is enabled).
+    //    practice. Query stats always ride along (the query consumers are
+    //    live whenever the cache is enabled).
     void submitPolls(luisa::compute::Stream& stream);
     void readPolls();
+    // P25b: poll gate — with the HUD off (--perf, shot-seq) nothing
+    // consumes the counters, so neither phase is submitted/read at all.
+    // Submit and consume must agree: both call sites test this flag.
+    void setPollsEnabled(bool v) noexcept { _pollsEnabled = v; }
+    [[nodiscard]] bool pollsEnabled() const noexcept { return _pollsEnabled; }
     [[nodiscard]] uint entryCount() const noexcept { return _entryCountHost; }
     [[nodiscard]] uint capacity() const noexcept { return _entriesNum; }
     [[nodiscard]] float occupancy() const noexcept {
@@ -195,14 +231,10 @@ public:
     [[nodiscard]] DebugView debugView() const noexcept { return _debugView; }
     void setDebugView(DebugView v) noexcept { _debugView = v; }
 
-    // Rough-glass gather + smooth dispersive replay follow enabled() (the
-    // Phase-2/Phase-3 A/B toggles were removed 2026-09-09 after the soak
-    // validated the shipping path — same discipline as the GI temporal
-    // RTXDI-gates flag, docs/gi_temporal_dynamic_receiver_plan.md §3.4).
+    // Rough-glass gather + smooth dispersive replay follow enabled().
 
-    // Gather tuning (plan §8: tap budget K decided in Phase 3 by measuring;
-    // temporal accumulation IN for v1). Counters and blend are read by the
-    // glass-tint dispatch each frame.
+    // Gather tuning: counters and blend are read by the glass-tint dispatch
+    // each frame.
     [[nodiscard]] uint gatherTransTaps() const noexcept { return _gatherTransTaps; }
     void setGatherTransTaps(uint v) noexcept { _gatherTransTaps = std::clamp(v, 1u, 8u); }
     [[nodiscard]] uint gatherReflTaps() const noexcept { return _gatherReflTaps; }
@@ -217,7 +249,7 @@ public:
     [[nodiscard]] const luisa::compute::Buffer<SharcPackedData>& resolvedBuffer() const noexcept { return _resolvedBuf; }
     [[nodiscard]] const luisa::compute::Buffer<SharcParams>& paramsBuffer() const noexcept { return _paramsBuf; }
     // Query diagnostics written by GI initial ([0]=hits, [1]=attempted misses)
-    // and the Phase-3 rough-glass gather ([2]=hits, [3]=attempted misses).
+    // and the rough-glass gather ([2]=hits, [3]=attempted misses).
     [[nodiscard]] const luisa::compute::Buffer<luisa::uint>& queryStatsBuffer() const noexcept { return _queryStatsBuf; }
 
     // Query hit-rate readout: dispatch-free readback of the counters GI
@@ -231,7 +263,7 @@ public:
             static_cast<float>(_queryHitsHost) / static_cast<float>(queryAttempts()) : 0.0f;
     }
 
-    // Phase-3 gather query counters (same poll window as the GI counters).
+    // Gather query counters (same poll window as the GI counters).
     [[nodiscard]] uint gatherHits() const noexcept { return _gatherHitsHost; }
     [[nodiscard]] uint gatherMisses() const noexcept { return _gatherMissesHost; }
     [[nodiscard]] uint gatherAttempts() const noexcept { return _gatherHitsHost + _gatherMissesHost; }
@@ -241,10 +273,10 @@ public:
     }
 
     // Reflection taps that resolved to the fallback without attempting a
-    // lookup (escape / glass / gate-reject — the speckle-fix blind spot the
-    // hit-rate readout missed). Denominator for the fallback share = attempted
-    // lookups + these; transmission pre-lookup fallbacks (miss / TIR / leg
-    // budget) are uncounted, so the % is a reflection-leaning diagnostic.
+    // lookup (escape / glass / gate-reject). Denominator for the fallback
+    // share = attempted lookups + these; transmission pre-lookup fallbacks
+    // (miss / TIR / leg budget) are uncounted, so the % is a reflection-
+    // leaning diagnostic.
     [[nodiscard]] uint gatherFallbackTaps() const noexcept { return _gatherFallbackHost; }
     [[nodiscard]] float gatherFallbackShare() const noexcept {
         uint counted = gatherAttempts() + _gatherFallbackHost;
@@ -254,6 +286,13 @@ public:
     void drawUi();
 
 private:
+    // compileImpl: kernel-compile body shared by compile() and
+    // recompileCallables(). resolverOnly=true skips the resolver-free kernels
+    // (resolve/clear/count) — they bake no resolver and stay valid across a
+    // callable DLL reload (same contract as PassGI::compileImpl).
+    void compileImpl(luisa::compute::Device& device,
+                     const SurfaceResolverPoly& resolver, bool resolverOnly);
+
     scene::Geometry*            _geom = nullptr;
     uint                        _entriesNum = 0u;
 
@@ -291,45 +330,42 @@ private:
     bool                        _needsReset = true;
 
     // PassDI-shared presampled env tiles (non-owning, wired by Pipeline)
-    const luisa::compute::Buffer<render::PresampledCandidate>* _presampleEnvTilesPtr = nullptr;
+    const luisa::compute::Buffer<render::PresampledEnvCandidate>* _presampleEnvTilesPtr = nullptr;
     uint _presampleEnvTotalEntries = 0u;
 
 public:
     void set_presample_env_tiles(
-        const luisa::compute::Buffer<render::PresampledCandidate>& tiles) noexcept {
+        const luisa::compute::Buffer<render::PresampledEnvCandidate>& tiles) noexcept {
         _presampleEnvTilesPtr = &tiles;
         // Pre-compile wiring (Pipeline ctor) passes PassDI's not-yet-allocated
-        // pool — Buffer::size() asserts on an invalid buffer (Debug abort,
-        // crash 2026-09-19). buildScene re-wires with the real pool after
-        // PassDI::compile (see PipelineInit.cpp presample-pool comment).
+        // pool — Buffer::size() asserts on an invalid buffer (Debug abort).
+        // buildScene re-wires with the real pool after PassDI::compile (see
+        // PipelineInit.cpp presample-pool comment).
         _presampleEnvTotalEntries = tiles ? static_cast<uint>(tiles.size()) : 0u;
     }
 
 private:
 
     bool      _enabled = true;
+    bool      _pollsEnabled = true;
     // K: GGX transmission taps. The allocation is the deterministic
     // (k+frame)%3 channel pick in the tint shader — no i.i.d. channel strobe
-    // (the old picks left ~58% of frames with an empty channel, a
-    // 3×-amplitude chroma strobe on high-contrast content). Default 4
-    // (2026-09-06, measured: K=6 = exactly 2 taps/channel showed no
-    // meaningful visual gain over 4's balanced-±1 2/1/1 rotation, and the
-    // +2 taps cost rough-glass-pixel time); K=6 remains a UI option — the
-    // shader code is K-agnostic (docs/dispersion_speckle_fix_plan.md §2).
+    // (i.i.d. picks can leave whole frames with an empty channel, a
+    // 3×-amplitude chroma strobe on high-contrast content). Default 4; K=6
+    // remains a UI option — the shader code is K-agnostic.
     uint      _gatherTransTaps = 4u;
     uint      _gatherReflTaps = 2u;      // K': GGX reflection taps
     // Gather history MINIMUM blend alpha: the shader blends at
     // max(alphaMin, 1/history_age) — a running mean that converges, floored
-    // here to bound ghosting/lag (2026-09-03; the original fixed 0.2 EWMA
-    // left a permanently boiling ~1/3-of-per-frame-variance residue).
+    // here to bound ghosting/lag.
     float     _gatherTemporalAlpha = 0.05f;
     DebugView _debugView = DebugView::Off;
 
     void _populateParams(luisa::compute::CommandList& cmdlist) noexcept;
 };
 
-} // namespace core
-} // namespace newtype
+}
+}
 
 // Register SharcParams as a LuisaCompute DSL struct - must be at global scope.
 LUISA_STRUCT(newtype::core::SharcParams,

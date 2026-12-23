@@ -28,7 +28,6 @@ public:
     void load(const nlohmann::json& file) override;
     [[nodiscard]] nlohmann::json toJson() const override;
 
-    // Parameters
     float focusDistance = 5.0f;
     float aperture     = 0.05f;
     float maxCoC       = 16.0f;
@@ -40,4 +39,4 @@ private:
     bool _compiled = false;
 };
 
-} // namespace newtype::plugin
+}

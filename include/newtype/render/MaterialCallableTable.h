@@ -35,7 +35,7 @@ using uint = std::uint32_t;
  * resolve holds the user-defined callable.
  */
 struct MaterialCallableEntry {
-    std::string        name;       ///< Debug name
+    std::string        name;
     uint               type_id;    ///< MaterialType ID (built-in, or custom >= kFirstCustomTypeId)
     std::any           resolve;    ///< Type-erased callable body (empty = identity)
 };
@@ -70,17 +70,14 @@ public:
     /// Get all entries (for kernel compile-time $switch generation).
     const std::vector<MaterialCallableEntry>& entries() const { return _entries; }
 
-    /// Query
     [[nodiscard]] bool hasType(uint type_id) const;
     [[nodiscard]] bool isCustomType(uint type_id) const;
 
     /// Clear only custom types (for DLL reload).
     void clearCustom();
 
-    /// Clear all types.
     void clearAll();
 
-    /// Singleton accessor.
     static MaterialCallableTable& instance();
 
 private:
@@ -95,4 +92,4 @@ private:
 /// Called at Pipeline::buildScene(). Safe to call multiple times.
 void registerBuiltinCallables();
 
-} // namespace newtype::render
+}

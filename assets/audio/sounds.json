@@ -1,0 +1,20 @@
+{
+  "bgm": {
+    "file":  "audio/bgm.wav",
+    "level": 0.7
+  },
+  "effects": {
+    "water": {
+      "fadeRate": 0.0111,
+      "files": [
+        "audio/water_0.wav",
+        "audio/water_1.wav",
+        "audio/water_2.wav"
+      ]
+    },
+    "fish": {
+      "fadeRate": 0.0042,
+      "folder":  "audio/fish/"
+    }
+  }
+}

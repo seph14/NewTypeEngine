@@ -1,7 +1,8 @@
 # Prebuilt Engine Library (win-x64 distro)
 
 How NewTypeEngine ships to users as a prebuilt static library, and the rules
-that keep the prebuilt/consumer ABI stable. This document is the user/maintainer guide
+that keep the prebuilt/consumer ABI stable. The implementation plan lives in
+`docs/Prebuilt Engine Library.md`; this document is the user/maintainer guide
 for what was built.
 
 ## Overview
@@ -18,7 +19,7 @@ NewTypeEngine-<ver>-win-x64/
     props/EngineCommon.props   central compile/link blob (roots default to ../deps)
     deps/Cinder/          include/ + lib/msw/x64/{Debug_MD,Release_MD}/v143/cinder.lib
     deps/LuisaCompute/    include/ + src/ext/ headers + build-dx[-debug] import libs
-                          + runtime DLLs + luisa_embed_device_lib.exe
+                          + runtime-DLL keep-list (dx path only, no vk/glslang)
     deps/FidelityFX/      FSR 3.1 headers + runtime DLLs
     README.md
 ```
@@ -135,6 +136,13 @@ against the static `Debug_MD`/`Release_MD` cinder. It compiles the shared
 for source-mode projects, keeping the two consumption modes content-identical)
 + `glad.c` + the two RT machinery sources in Debug. Output name is
 `NewTypeEngine.lib` (`TargetName`).
+
+The project appends `NT_ENGINE_FILE_LOG=0` over the central blob: the
+prebuilt lib must not attach the `build/luisa_log.txt` mirror to Luisa's
+logger inside consumer apps (it would create a `build/` dir next to their
+exe). Dev/source builds keep the mirror via the `Config.h` default; the
+flag is layout-neutral and deliberately not in the ABI fingerprint (same
+overridable class as `NT_ENABLE_VALIDATION`).
 
 In `NewTypeEngine.sln` the lib is mapped **ActiveCfg-only**: normal solution
 builds skip it (the dev exe stays source-compiled; the owner inner loop is

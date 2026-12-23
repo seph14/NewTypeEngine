@@ -13,11 +13,19 @@
 
 #include "cinder/app/App.h"
 
+#include "newtype/core/Renderer.h"
+#include "newtype/render/TextureConverter.h"
+#include "newtype/util/PixelOps.h"
+
+#include <luisa/dsl/sugar.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 
 namespace newtype::media {
+using namespace luisa;
+using namespace luisa::compute;
 
 VideoPlayer::~VideoPlayer() {
     close();
@@ -44,6 +52,73 @@ bool VideoPlayer::open(std::filesystem::path const& path,
                       _decoder.keyed_mutex())) {
         _decoder.close();
         return false;
+    }
+
+    // Mip chain: NTE-owned image, level 0 fed by bit-exact copy from the
+        // shared texture, deeper levels by _boxFilter. Zero-filled at creation
+        // per the garbage-read rule — the pooled DX heap hands back recycled
+        // bytes.
+    uint32_t const chainLevels = render::TextureConverter::full_mip_levels(
+        _decoder.frame_width(), _decoder.frame_height());
+    _chainImage = luisaDevice.create_image<float>(
+        luisa::compute::PixelStorage::BYTE4,
+        _decoder.frame_width(), _decoder.frame_height(),
+        chainLevels);
+    _chainImage.set_name("video_mip_chain");
+    _chainEvent   = luisaDevice.create_timeline_event();
+    _chainFence   = 0;
+    _boxFilter    = luisaDevice.compile<2>(
+        [&](ImageFloat src, ImageFloat dst) noexcept {
+            set_block_size(16u, 16u, 1u);
+            set_name("video_mip_box");
+            // sRGB transfer, filter-space convention: decode to linear,
+                        // average, re-encode (BYTE4 storage cannot keep linear). Alpha
+                        // is linear in video RGBA — averaged without transfer.
+            auto srgbDecode3 = [](Float3 c) noexcept {
+                return ite(c <= 0.04045f,
+                           c * (1.0f / 12.92f),
+                           pow((c + 0.055f) * (1.0f / 1.055f),
+                               make_float3(2.4f)));
+            };
+            auto srgbEncode3 = [](Float3 c) noexcept {
+                return ite(c <= 0.0031308f,
+                           c * 12.92f,
+                           make_float3(1.055f)
+                               * pow(max(c, 0.0f), make_float3(1.0f / 2.4f))
+                               - make_float3(0.055f));
+            };
+            UInt2 p = dispatch_id().xy();
+            // Clamped 2x2 window in the source level: odd sizes (1080p chain
+            // floors at 15x8 ... 3x2 ... 1x1) duplicate the last row/col,
+            // mirroring util::boxDownsampleMip on the CPU side.
+            UInt2 srcSize = src.size();
+            UInt2 qa = min(p * 2u, srcSize - 1u);
+            UInt2 qb = min(p * 2u + 1u, srcSize - 1u);
+            Float4 c00 = src.read(qa);
+            Float4 c10 = src.read(UInt2(qb.x, qa.y));
+            Float4 c01 = src.read(UInt2(qa.x, qb.y));
+            Float4 c11 = src.read(qb);
+            Float3 rgb = (srgbDecode3(c00.xyz()) + srgbDecode3(c10.xyz())
+                        + srgbDecode3(c01.xyz()) + srgbDecode3(c11.xyz()))
+                         * 0.25f;
+            Float  a   = (c00.w + c10.w + c01.w + c11.w) * 0.25f;
+            dst.write(p, make_float4(srgbEncode3(rgb), a));
+        });
+    {
+        // Per-level zero upload, one CL + sync — startup-only cost. The host
+        // buffers must outlive the commit: TextureUploadCommand borrows the
+        // bytes and only stages them when the stream encodes the CL.
+        auto cl = luisa::compute::CommandList::create();
+        std::vector<std::vector<uint8_t>> zeroStore(_chainImage.mip_levels());
+        for (uint32_t l = 0u; l < _chainImage.mip_levels(); ++l) {
+            auto v = _chainImage.view(l);
+            auto& zeros = zeroStore[l];
+            zeros.resize(luisa::compute::pixel_storage_size(
+                v.storage(), luisa::make_uint3(v.size(), 1u)));
+            cl << v.copy_from(luisa::span{zeros.data(), zeros.size()});
+        }
+        core::Renderer::stream() << cl.commit()
+                                 << luisa::compute::synchronize();
     }
 
 #if NT_ENABLE_AUDIO
@@ -75,6 +150,7 @@ bool VideoPlayer::open(std::filesystem::path const& path,
     // from frame 1; without this the shared texture would show initial zeros
     // for one frame interval.
     _decoder.read_next_frame();
+    _enqueue_chain_refresh();
     _publishedSinceUpdate = true;
     _videoEof.store(false, std::memory_order_relaxed);
     _videoEofPts.store(0.0, std::memory_order_relaxed);
@@ -107,8 +183,12 @@ void VideoPlayer::close() noexcept {
     _videoPauseReq.store(false, std::memory_order_relaxed);
     _videoParked.store(false, std::memory_order_relaxed);
     _preparedRead.store(_preparedWrite.load(std::memory_order_relaxed),
-                        std::memory_order_relaxed);   // drain
+                        std::memory_order_relaxed);
     _bridge.close();
+    _chainImage = luisa::compute::Image<float>{};
+    _boxFilter  = VideoBoxFilterType{};
+    _chainEvent = luisa::compute::TimelineEvent{};
+    _chainFence = 0;
     _decoder.close();
     _lastWallTimeSec = -1.0;
     _mediaTimeSec    = 0.0;
@@ -145,16 +225,14 @@ void VideoPlayer::_wire_audio(std::filesystem::path const& path) {
         _audioGain = ctx->makeNode(new ci::audio::GainNode(_audioMuted ? 0.0f : _audioVolume));
         _audioNode >> _audioGain >> ctx->getOutput();
 
-        // Start the background decode pump. It fills the ring to the high-water
-        // level and then idles; the node (and with it the audio clock) stays
-        // disabled until update()'s enable gate sees the pre-roll buffered.
+        // The audio clock stays disabled until update()'s enable gate
+                // sees the pre-roll buffered.
         _pumpRunning.store(true, std::memory_order_relaxed);
         _pumpThread = std::thread([this] { _pump_loop(); });
 
         _audioActive = true;
     }
     catch (std::exception const& e) {
-        // Audio graph unavailable — degrade to video-only, don't fail the open.
         CI_LOG_W("VideoPlayer: audio wiring failed, playing video-only: " << e.what());
         _teardown_audio();
     }
@@ -231,9 +309,8 @@ void VideoPlayer::_pump_loop() {
         if (_audioStream.is_eof()) {
             if (_loopingMirror.load(std::memory_order_relaxed)
                 && _loopBoundarySec.load(std::memory_order_relaxed) > 0.0) {
-                // Seamless loop: pad silence up to the boundary, then rewind
-                // on this thread. The ring never drains while looping, so the
-                // node clock keeps advancing and no starvation gap opens.
+                // Seamless loop: the ring never drains while looping, so the
+                                // node clock keeps advancing and no starvation gap opens.
                 if (padRemaining > 0) {
                     size_t const n = std::min({chunkFrames, _audioRing.free_frames(), padRemaining});
                     if (n > 0) {
@@ -262,7 +339,6 @@ void VideoPlayer::_pump_loop() {
         size_t produced = 0;
         if (!_audioStream.read_next(_pcmScratch.data(), chunkFrames, produced)) {
             if (!_audioStream.is_eof()) {
-                // Read error (not EOF): back off instead of hot-spinning.
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
             continue;
@@ -310,7 +386,7 @@ void VideoPlayer::set_audio_volume(float) noexcept {}
 void VideoPlayer::set_audio_muted(bool) noexcept {}
 bool VideoPlayer::audio_starved() const noexcept { return false; }
 
-#endif // NT_ENABLE_AUDIO
+#endif
 
 void VideoPlayer::set_looping(bool on) noexcept {
     _looping = on;
@@ -428,13 +504,18 @@ void VideoPlayer::seek(double sec) noexcept {
     }
 #endif
 
-    // Present the post-seek frame now and rebase the clock to its delivered
-    // PTS: SetCurrentPosition is keyframe-granular, so the frame may sit
-    // before the target; rebasing skips re-playing that pre-roll. (With audio
-    // live, the next update() overwrites _mediaTimeSec from the audio clock at
-    // the seek target — same skip-the-preroll semantics.) The decode thread is
-    // parked, so this synchronous decode+publish is the only decoder user.
+    // SetCurrentPosition is keyframe-granular, so the delivered frame may
+        // sit before the target; rebasing the clock to its PTS skips replaying
+        // that pre-roll. (With audio live, the next update() overwrites
+        // _mediaTimeSec from the audio clock at the seek target — same
+        // skip-the-preroll semantics.) The decode thread is parked, so this
+        // synchronous decode+publish is the only decoder user.
     _decoder.read_next_frame();
+    _enqueue_chain_refresh();          // seek-site refresh (D2): also covers
+                                       // seek-while-paused, which never re-enters
+                                       // publish_due_frame (it early-outs when
+                                       // !_playing) and would otherwise leave the
+                                       // wall on the pre-seek image forever.
     _mediaTimeSec = _smoothedSec = _decoder.current_time_sec();
     _clockSec.store(_mediaTimeSec, std::memory_order_relaxed);
     _publishedSinceUpdate = true;
@@ -446,12 +527,9 @@ bool VideoPlayer::update() noexcept {
     bool const published = _publishedSinceUpdate;
     _publishedSinceUpdate = false;
 
-    // Latched EOF (non-loop playback, or seamless-loop rewind failure):
-    // end state for non-loop playback; loop mode falls back to a render-side
-    // seek(0) here only when the decode thread could not self-rewind.
-    // Deferred until the final frame was published AND its display span
-    // ended — acting at publish time would clip the last frame short by up
-    // to one frame duration.
+    // Latched EOF handling is deferred until the final frame was published
+        // AND its display span ended — acting at publish time would clip the
+        // last frame short by up to one frame duration.
     if (_videoEof.load(std::memory_order_relaxed) && prepared_count() == 0
         && _mediaTimeSec >= _videoEofPts.load(std::memory_order_relaxed)
                             + _decoder.frame_duration_sec()) {
@@ -474,9 +552,6 @@ bool VideoPlayer::update() noexcept {
         _lastWallTimeSec = now;
     }
 
-    // Media clock. Three modes: audio-master (smoothed toward the raw audio
-    // position), wall (video-only files, and video tails past audio EOF), and
-    // hold (pre-roll gate pending — keep where open()/seek() left it).
     enum class ClockMode { Hold, Wall, AudioMaster };
     ClockMode clockMode = ClockMode::Wall;
 #if NT_ENABLE_AUDIO
@@ -512,11 +587,10 @@ bool VideoPlayer::update() noexcept {
             break;
         case ClockMode::Wall:
             // Wall-clock seconds, NOT mDt. mDt is gated by mTick in
-            // NewTypeEngine::update and collapses to 0 when tick is off —
-            // feeding that to a media clock would freeze playback. See
-            // [[feedback-mtick-mdt-conflation]]. The dt clamp bounds catch-up
-            // to ≤ 0.1 s worth of frames per update, so a window drag or long
-            // stall can't trigger a decode storm.
+                        // NewTypeEngine::update and collapses to 0 when tick is off —
+                        // feeding that to a media clock would freeze playback. The dt
+                        // clamp bounds catch-up to ≤ 0.1 s worth of frames per update,
+                        // so a window drag or long stall can't trigger a decode storm.
             _smoothedSec += dt;
             _mediaTimeSec = _smoothedSec;
             break;
@@ -542,7 +616,7 @@ bool VideoPlayer::update() noexcept {
             _mediaTimeSec = _smoothedSec;
             break;
         }
-#endif // unreachable (and unselected) with NT_ENABLE_AUDIO=0
+#endif
     }
 
 #if NT_ENABLE_AUDIO
@@ -577,9 +651,9 @@ bool VideoPlayer::publish_due_frame() noexcept {
     // mid-frame, and no in-flight kernel can sample a half-written texture.
     if (!_playing) return false;
 
-    // Pop every entry whose PTS has been reached; publish the newest one and
-    // drop the older ones — they are already past their display span, so
-    // rendering them for a single engine frame each would just add judder.
+    // Publish the newest due frame and drop older ones — they are already
+        // past their display span; rendering each for a single engine frame
+        // would just add judder.
     uint64_t r = _preparedRead.load(std::memory_order_relaxed);
     uint64_t const w = _preparedWrite.load(std::memory_order_acquire);
     uint32_t dueSlot = 0;
@@ -594,8 +668,128 @@ bool VideoPlayer::publish_due_frame() noexcept {
     if (!haveDue) return false;
     _preparedRead.store(r, std::memory_order_release);
     _decoder.publish_frame_to_shared(dueSlot);
+    _enqueue_chain_refresh();
     _publishedSinceUpdate = true;
     return true;
+}
+
+void VideoPlayer::_enqueue_chain_refresh() noexcept {
+    // The DX backend maps ImageView::level() to MostDetailedMip / MipSlice.
+        // FIFO on Renderer::stream() orders the CL behind the previous frame's
+        // tail (the publish window waited that fence before calling in) and
+        // ahead of every video reader this frame; the head-stream readers are
+        // gated by the chain-event wait wired in Pipeline::render(). The signal
+        // fence doubles as the "a build exists" marker for that wait.
+    if (!_chainImage || !_bridge.valid()) return;
+    auto cl = luisa::compute::CommandList::create();
+    cl << _chainImage.view(0).copy_from(_bridge.image());
+    for (uint32_t l = 1u; l < _chainImage.mip_levels(); ++l) {
+        auto dstSize = _chainImage.view(l).size();
+        cl << _boxFilter(_chainImage.view(l - 1u), _chainImage.view(l))
+                .dispatch(dstSize.x, dstSize.y);
+    }
+    ++_chainFence;
+    core::Renderer::stream() << cl.commit()
+                             << _chainEvent.signal(_chainFence);
+}
+
+bool VideoPlayer::verify_chain(uint32_t level) noexcept {
+    if (!_chainImage || level >= _chainImage.mip_levels()) {
+        CI_LOG_E("video mip verify: level " << level << " out of range");
+        return false;
+    }
+    // The hook path is noexcept — an LC exception here would terminate the
+    // process, so trap and log (debug tool must not take the app down).
+    try {
+    // The stream sync drains the chain refreshes enqueued ahead (open-site
+        // at minimum), so level 0 and level L are a consistent published pair.
+    auto download = [this](uint32_t l, std::vector<uint8_t>& out) {
+        auto v = _chainImage.view(l);
+        out.resize(luisa::compute::pixel_storage_size(
+            v.storage(), luisa::make_uint3(v.size(), 1u)));
+        core::Renderer::stream()
+            << v.copy_to(out.data())
+            << luisa::compute::synchronize();
+    };
+
+    // CPU replica of the kernel chain: per level, decode the STORED bytes of
+    // L-1 (the SRV hands the kernel exactly v/255), box-average in linear
+    // light, sRGB-encode, quantize to BYTE4 — the next level reads those
+    // quantized bytes again, so the replica must round-trip per level too.
+    auto const decode = [](float c) noexcept {
+        return c <= 0.04045f ? c * (1.0f / 12.92f)
+                             : std::pow((c + 0.055f) * (1.0f / 1.055f), 2.4f);
+    };
+    auto const encode = [](float c) noexcept {
+        c = std::clamp(c, 0.0f, 1.0f);
+        return c <= 0.0031308f ? c * 12.92f
+                               : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+    };
+    auto const quantize = [&](luisa::float4& c) noexcept {
+        c = luisa::float4{
+            decode(static_cast<uint8_t>(std::lround(encode(c.x) * 255.0f)) / 255.0f),
+            decode(static_cast<uint8_t>(std::lround(encode(c.y) * 255.0f)) / 255.0f),
+            decode(static_cast<uint8_t>(std::lround(encode(c.z) * 255.0f)) / 255.0f),
+            static_cast<uint8_t>(std::lround(std::clamp(c.w, 0.0f, 1.0f) * 255.0f)) / 255.0f};
+    };
+
+    std::vector<uint8_t> gpu0, gpuL;
+    download(0u, gpu0);
+    download(level, gpuL);
+
+    uint2 const s0 = _chainImage.view(0).size();
+    std::vector<luisa::float4> cur(static_cast<size_t>(s0.x) * s0.y);
+    for (size_t i = 0; i < cur.size(); ++i) {
+        uint8_t const* p = &gpu0[i * 4u];
+        cur[i] = luisa::float4{decode(p[0] / 255.0f), decode(p[1] / 255.0f),
+                               decode(p[2] / 255.0f), p[3] / 255.0f};
+    }
+    std::vector<luisa::float4> next;
+    for (uint32_t l = 1u; l <= level; ++l) {
+        uint32_t const sw = std::max(s0.x >> (l - 1u), 1u);
+        uint32_t const sh = std::max(s0.y >> (l - 1u), 1u);
+        uint32_t const dw = std::max(s0.x >> l, 1u);
+        uint32_t const dh = std::max(s0.y >> l, 1u);
+        next.assign(static_cast<size_t>(dw) * dh, luisa::float4{});
+        util::boxDownsampleMip(cur.data(), sw, sh, next.data(), dw, dh);
+        for (auto& c : next) quantize(c);
+        cur = std::move(next);
+    }
+
+    double sumAbs = 0.0;
+    uint32_t maxAbs = 0;
+    size_t const n = cur.size();
+    for (size_t i = 0; i < n; ++i) {
+        luisa::float4 c = cur[i];
+        uint8_t const ref[4] = {
+            static_cast<uint8_t>(std::lround(encode(c.x) * 255.0f)),
+            static_cast<uint8_t>(std::lround(encode(c.y) * 255.0f)),
+            static_cast<uint8_t>(std::lround(encode(c.z) * 255.0f)),
+            static_cast<uint8_t>(std::lround(std::clamp(c.w, 0.0f, 1.0f) * 255.0f))};
+        for (int ch = 0; ch < 4; ++ch) {
+            uint32_t const d = static_cast<uint32_t>(
+                std::abs(int(gpuL[i * 4u + ch]) - int(ref[ch])));
+            sumAbs += d;
+            maxAbs = std::max(maxAbs, d);
+        }
+    }
+    double const mean = sumAbs / (double(n) * 4.0);
+    // Tolerance rationale: the replica differs from the kernel only in fp
+    // precision (shader pow = log2/exp2 composition, SSE summation order) and
+    // the residue ACCUMULATES ~0.1/255 mean per encode round-trip — measured:
+    // level 3 mean 0.26 max 2, level 5 mean 0.51 max 3. Systematic bugs
+    // (encoded-space filter, wrong source level, bad clamp) land in the
+    // several-bytes mean range; mean<1 / max<=4 splits cleanly.
+    bool const pass = maxAbs <= 4u && mean < 1.0;
+    CI_LOG_I("video mip verify level " << level << " (" << cur.size()
+             << " texels): mean=" << mean << "/255 max=" << maxAbs
+             << " -> " << (pass ? "PASS" : "FAIL")
+             << " (tolerance: GPU/CPU fp32 pow + rounding residue)");
+    return pass;
+    } catch (std::exception const& e) {
+        CI_LOG_E("video mip verify: failed with exception: " << e.what());
+        return false;
+    }
 }
 
 void VideoPlayer::_video_decode_loop() {
@@ -663,7 +857,6 @@ void VideoPlayer::_video_decode_loop() {
                 _videoEof.store(true, std::memory_order_relaxed);
                 CI_LOG_D("VideoPlayer: video EOF at " << _decoder.current_time_sec() << "s");
             } else {
-                // Transient no-sample event or decode error: back off, retry.
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             continue;
@@ -701,6 +894,6 @@ double VideoPlayer::current_time_sec() const noexcept {
     return t;
 }
 
-} // namespace newtype::media
+}
 
-#endif // NT_ENABLE_MEDIA_PLAYER
+#endif

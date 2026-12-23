@@ -48,6 +48,22 @@ LUISA_LINK_LIBS = [
     "luisa-osl.lib", "luisa-runtime.lib", "luisa-xir.lib",
 ]
 
+# Runtime DLLs the DX-only path can actually load: core libs, the dx
+# backend plugin (LoadLibrary'd by name at create_device), the opt-in
+# validation layer, and DXC/DirectStorage (loaded by the backend).
+# luisa-tile / luisa-tile-bridge-xir are LOAD-TIME static imports of
+# luisa-backend-dx.dll; a packaged bin lacking either fails LoadLibrary
+# at create_device ("Failed to load backend 'dx'").
+# LC's bin also ships vk/glslang/SPIRV/glfw/gui/osl/coro binaries
+# nothing links or loads — keep them out of the package.
+LUISA_RUNTIME_DLLS = [
+    "luisa-core.dll", "luisa-ast.dll", "luisa-dsl.dll",
+    "luisa-runtime.dll", "luisa-xir.dll", "luisa-validation-layer.dll",
+    "luisa-tile.dll", "luisa-tile-bridge-xir.dll",
+    "luisa-backend-dx.dll", "dxcompiler.dll", "dxil.dll",
+    "dstorage.dll", "dstoragecore.dll",
+]
+
 
 def find_msbuild() -> str:
     if VSWHERE.exists():
@@ -169,7 +185,6 @@ def assemble(distro: Path, cinder: Path, luisa: Path, version: str) -> None:
                           ".natvis", ".txt", ".md", ".cmake", ".py",
                       } and p.name.lower() not in {"license", "licence"})
     for build, sub in (("build-dx", "Release"), ("build-dx-debug", "Debug")):
-        # import libs actually linked by consumers
         lib_dst = lc / build / "lib"
         lib_dst.mkdir(parents=True)
         for name in LUISA_LINK_LIBS:
@@ -177,19 +192,18 @@ def assemble(distro: Path, cinder: Path, luisa: Path, version: str) -> None:
             if not src.exists():
                 raise SystemExit(f"error: {src} missing")
             shutil.copy2(src, lib_dst / name)
-        # runtime DLLs + the embed tool (backends are plugin-scanned from
+        # runtime DLLs, keep-list only (backends are plugin-scanned from
         # the exe dir; dxcompiler/dxil are loaded by the DX backend)
         bin_dst = lc / build / "bin"
         bin_dst.mkdir(parents=True)
-        n_dll = 0
-        for p in (luisa / build / "bin").iterdir():
-            if p.suffix.lower() == ".dll":
-                shutil.copy2(p, bin_dst / p.name)
-                n_dll += 1
-            elif p.name == "luisa_embed_device_lib.exe":
-                shutil.copy2(p, bin_dst / p.name)
-    print(f"  deps/LuisaCompute: include ({n_inc}) + src/ext ({n_ext}) + "
-          f"6 import libs + DLLs per config")
+        for name in LUISA_RUNTIME_DLLS:
+            src = luisa / build / "bin" / name
+            if not src.exists():
+                raise SystemExit(f"error: {src} missing")
+            shutil.copy2(src, bin_dst / name)
+        print(f"  deps/LuisaCompute: include ({n_inc}) + src/ext ({n_ext}) + "
+              f"{len(LUISA_LINK_LIBS)} import libs + "
+              f"{len(LUISA_RUNTIME_DLLS)} runtime DLLs ({build})")
 
     # --- FidelityFX ---------------------------------------------------------
     n = copy_tree(ENGINE_ROOT / "external" / "FidelityFX", distro / "deps" / "FidelityFX")
@@ -242,8 +256,8 @@ def verify(distro: Path, msbuild: str) -> bool:
             print(f"verify: {cfg} build FAILED")
             return False
         print(f"verify: {cfg} build OK")
-    # Launch the Debug exe briefly (engine startup compiles/loads a large
-    # shader set; surviving >20s without exiting means init succeeded).
+    # Engine startup compiles/loads a large shader set; surviving without
+    # exiting means init succeeded.
     exe = scratch / "vc2022" / "x64" / "Debug" / f"{scratch.name}.exe"
     print(f"verify: launching {exe} for 20s ...")
     proc = subprocess.Popen([str(exe)], cwd=str(exe.parent))
@@ -327,7 +341,7 @@ See docs/prebuilt_dist.md in the engine repository for the full story.
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--version", default="0.1.0",
+    ap.add_argument("--version", default="0.3.0",
                     help="Distro/version string stamped into EngineVersion.h "
                          "and the folder/zip name")
     ap.add_argument("--out", type=Path, default=ENGINE_ROOT / "dist",

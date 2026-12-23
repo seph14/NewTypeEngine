@@ -24,8 +24,8 @@ bool VideoTextureBridge::init(luisa::compute::Device& luDevice,
         return false;
     }
 
-    // Open the NT handle on Luisa's D3D12 device. Both devices must be on the
-    // same physical GPU — the decoder verifies this via LUID match at open().
+    // Shared NT handle: both devices must be on the same physical GPU — the
+    // decoder verifies this via LUID match at open().
     ID3D12Resource* raw = nullptr;
     HRESULT hr = d3d12Device->OpenSharedHandle(sharedNtHandle, IID_PPV_ARGS(&raw));
     if (FAILED(hr)) {
@@ -37,10 +37,8 @@ bool VideoTextureBridge::init(luisa::compute::Device& luDevice,
     _width         = width;
     _height        = height;
 
-    // Wrap as Luisa Image<float> via NativeResourceExt + vendored NativeTextureDesc.
-    // The texture starts (and stays) in COMMON state — see Phase 4 invariant in
-    // the implementation plan; Luisa's barrier planner treats initState as the
-    // canonical state for the wrap.
+    // The texture starts (and stays) in COMMON state — Luisa's barrier planner
+    // treats initState as the canonical state for the wrap.
     auto* ext = luDevice.extension<luisa::compute::NativeResourceExt>();
     if (!ext) {
         CI_LOG_E("VideoTextureBridge: device has no NativeResourceExt");
@@ -84,6 +82,6 @@ void VideoTextureBridge::release_to_producer() noexcept {
     if (_keyedMutex) _keyedMutex->ReleaseSync(0);
 }
 
-} // namespace newtype::media
+}
 
-#endif // NT_ENABLE_MEDIA_PLAYER
+#endif

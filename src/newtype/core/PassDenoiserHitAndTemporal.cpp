@@ -32,6 +32,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		ImageFloat gIn_Normal_Roughness,
 		ImageFloat gIn_Diff,
 		ImageFloat gbuf_bary_motion,
+		ImageFloat gIn_PrevViewZ,
 		ImageUInt gbuf_vis,
 		ImageFloat out_Diff,
 		ImageFloat out_DiffFast,
@@ -44,20 +45,14 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		ImageFloat gPrev_DiffHistory,
 		ImageFloat gPrev_DiffFastHistory,
 		ImageFloat gPrev_HistoryLength,
-		// Specular (16-21)
 		ImageFloat gIn_Spec,
 		ImageFloat out_Spec,
 		ImageFloat out_SpecFast,
 		ImageFloat gPrev_SpecHistory,
 		ImageFloat gPrev_SpecFastHistory,
 		ImageFloat gPrev_ViewZ2,
-			// Virtual motion (22-24)
 			ImageFloat gPrev_SpecHitDist,
 			ImageFloat out_SpecHitDist,
-				// Split-kernel VMB prepass outputs (e55). Info2 is read
-				// unconditionally (dominanceFactor/hitDist/flag feed
-				// out-of-gate math); Info + FetchA/B/C are read only inside
-				// $if(virtualReprojectionFound).
 				ImageFloat vmbIn_Info,
 				ImageFloat vmbIn_Info2,
 				ImageFloat vmbIn_FetchA,
@@ -69,12 +64,11 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 
 		UInt2 pixelPos = dispatch_id().xy();
 		auto c = consts.read(0u);
-		// Compile-time projection tag (§9 perf fix): C++ constant — every
+		// Compile-time projection tag: C++ constant — every
 		// projection condition in this kernel folds in DXC, so the
 		// perspective build keeps the pre-projection instruction sequence.
 		const uint bakedProjection = _bakedProjection;
 
-		// Resolution as UInt for bounds checks, Float for UV math
 		UInt  rectW = cast<uint>(c.gRectSizeX);
 		UInt  rectH = cast<uint>(c.gRectSizeY);
 		Float2 rectSizeInv = make_float2(c.gRectSizeInvX, c.gRectSizeInvY);
@@ -85,26 +79,23 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		//----------------------------------------------------------------------
 		// Shared-memory preload for 3x3 current-frame normal averaging
 		// (NRD RELAX_TemporalAccumulation.cs.hlsl:22-23, 355-368 pattern).
-		// Block is 8x16 (not 8x8), so tile is Tx=10 x Ty=18 with 1px halo =
-		// 180 cells. 128 threads cooperatively load in 2 stages.
-		// Replaces 8 direct gIn_Normal_Roughness reads per pixel with smem reads.
-		// (The min-3x3 hitDist no longer needs reads here at all: the VMB
-		// prepass computes the identical value — same gIn_Spec binding, same
-		// checkerboard fill, same >0 neighbor filter, same INF->0 mapping —
-		// and transports it through Info2.z, fp32-exact.)
+		// (The min-3x3 hitDist needs no tile here: the VMB prepass computes
+		// the identical value — same gIn_Spec binding, same checkerboard
+		// fill, same >0 neighbor filter, same INF->0 mapping — and
+		// transports it through Info2.z, fp32-exact.)
 		//----------------------------------------------------------------------
 		constexpr uint Bx = 8u;
 		constexpr uint By = 16u;
 		constexpr uint BORDER = 1u;
-		constexpr uint Tx = Bx + 2u * BORDER;      // 10
-		constexpr uint Ty = By + 2u * BORDER;      // 18
-		constexpr uint TILE_TOTAL = Tx * Ty;       // 180
-		constexpr uint BLOCK_TOTAL = Bx * By;      // 128
+		constexpr uint Tx = Bx + 2u * BORDER;
+		constexpr uint Ty = By + 2u * BORDER;
+		constexpr uint TILE_TOTAL = Tx * Ty;
+		constexpr uint BLOCK_TOTAL = Bx * By;
 
 		UInt2 gid = block_id().xy();
 		UInt flat_tid = (pixelPos.x % Bx) + (pixelPos.y % By) * Bx;
 
-		// R3 wave/smem pass: vector tile — one float4 element per cell (same
+		// Vector tile — one float4 element per cell (same
 		// 180-cell footprint, same values); 1 vector store/load per cell
 		// instead of 4 scalar ops, and consecutive-float4 access is bank-
 		// conflict-free by construction (the scalar ×4 layout paid 2-way
@@ -118,17 +109,23 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		// an 8-aligned origin, y spans 16 at a 16-aligned origin), so the
 		// branch cannot diverge within the block — the cooperative preload
 		// and its sync_block are skipped entirely for all-sky tiles. Only the
-		// sky half of the former combined gate may move up here; the
-		// per-pixel bounds half must stay BELOW the preload/sync (edge
-		// blocks are not block-uniform and must not skip the barrier).
-		// Sentinel writes are the block at the bottom of this patch.
+		// sky half of the combined gate may move up here; the per-pixel bounds
+		// half must stay BELOW the preload/sync (edge blocks are not
+		// block-uniform and must not skip the barrier).
+		//
+		// The tile lookup is a pure function of block_id — provably
+		// block-uniform at the DXIL level. sync_block() lowers to
+		// GroupMemoryBarrierWithGroupSync, so a potentially-divergent branch
+		// before it is UB (TA NR smem cells read as unwritten -> norm3(0) ->
+		// NaN on partial edge blocks).
 		//----------------------------------------------------------------------
-		$if(Expr{ gIn_Tiles.read(pixelPos >> 4u).x != 0.0f }) {
+		UInt2 blockTilePos = make_uint2((gid.x * Bx) >> 4u, (gid.y * By) >> 4u);
+		$if(Expr{ gIn_Tiles.read(blockTilePos).x != 0.0f }) {
 			// Sky tile: history must read as "unrejectable background".
 			// viewZ above denoisingRange (NOT 0) so downstream depth/plane tests
-			// reject these texels, and matID 255 fails every material gate —
-			// zero-viewZ/matID-0 history leaked into silhouette pixels via TA
-			// bilinear, HistoryFix and the SVE 5x5 (jittering black edge pixels).
+			// reject these texels, and matID 255 fails every material gate
+			// (zero-viewZ/matID-0 history reaches silhouette pixels via TA
+			// bilinear, HistoryFix and the SVE 5x5 otherwise).
 			Float _z = 0.0f;
 			out_ViewZ.write(pixelPos, make_float4(3.402823466e38f));
 			out_Diff.write(pixelPos, make_float4(_z, _z, _z, _z));
@@ -158,22 +155,12 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		};
 		sync_block();
 
-		// Out-of-rect threads (bounds half of the former combined gate — kept
-		// after the preload for barrier uniformity; same sentinel writes).
+		// Out-of-rect threads: bare return AFTER the preload — the
+		// bounds half must stay below it for barrier uniformity.
 		$if(pixelPos.x >= rectW | pixelPos.y >= rectH) {
-			Float _z = 0.0f;
-			out_ViewZ.write(pixelPos, make_float4(3.402823466e38f));
-			out_Diff.write(pixelPos, make_float4(_z, _z, _z, _z));
-			out_DiffFast.write(pixelPos, make_float4(_z, _z, _z, _z));
-			out_HistoryLength.write(pixelPos, make_float4(_z, _z, _z, _z));
-			out_Normal_Roughness.write(pixelPos, make_float4(0.5f, 0.5f, 1.0f, 255.0f));
-			out_Spec.write(pixelPos, make_float4(_z, _z, _z, _z));
-			out_SpecFast.write(pixelPos, make_float4(_z, _z, _z, _z));
-			out_SpecHitDist.write(pixelPos, make_float4(_z));
 			$return();
 		};
 
-		// Read current G-buffer
 		Float currentViewZ = luisa::compute::abs(gIn_ViewZ.read(pixelPos).x);
 
 		// Noisy input (read before sky early-out so we can pass-through)
@@ -181,15 +168,12 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		Float4 specInput = gIn_Spec.read(pixelPos);
 		Float3 specIllumination = specInput.xyz();
 		// NRD specularIllumination.a: post-PrePass hit distance (stochastic min).
-		// The former 3x3-bilateral "smoothed" hit-dist pass was a local invention
-		// (NRD's HitDistReconstruction is zero-fill, default OFF) and is retired —
-		// virtual motion must be min-biased, not mean-biased (RC2).
+		// Virtual motion must be min-biased, not mean-biased.
 		Float specHitDist = specInput.w;
 
-		// Checkerboard bilateral resolve (NRD PrePass approach):
-		// Fill inactive pixels from active neighbors using depth weights.
-		// This ensures TA always receives valid input, avoiding zero-input
-		// artifacts and the need for neighbor proxies in the boost logic.
+		// Checkerboard bilateral resolve (NRD PrePass approach): ensures TA
+		// always receives valid input, avoiding zero-input artifacts and the
+		// need for neighbor proxies in the boost logic.
 		UInt cbField = c.gDiffCheckerboard;
 		Bool cbActive = (cbField == 0u) | (((pixelPos.x + pixelPos.y) & 1u) == (cbField & 1u));
 		$if(!cbActive) {
@@ -215,8 +199,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			};
 		};
 
-		// Sky / out-of-range pixels: write zeros and exit
-		// Sky pixels don't need accumulation — bright HDR values persist
 		$if(currentViewZ > denoisingRange) {
 			Float _z = 0.0f; Float _inv255 = 1.0f / 255.0f;
 			out_ViewZ.write(pixelPos, make_float4(currentViewZ));
@@ -231,7 +213,14 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			$return();
 		};
 
-		Float4 currentNormalRoughness = gIn_Normal_Roughness.read(pixelPos);
+		Int cx = cast<Int>(pixelPos.x) - cast<Int>(gid.x * Bx) + cast<Int>(BORDER);
+		Int cy = cast<Int>(pixelPos.y) - cast<Int>(gid.y * By) + cast<Int>(BORDER);
+		UInt centerSIdx = cast<UInt>(cx) + cast<UInt>(cy) * Tx;
+		// Read the center normal+roughness from the block's own smem tile
+		// instead of re-fetching the texel — the preload wrote exactly this
+		// texel (in-rect guaranteed by the bounds gate; sky tiles returned
+		// above), bit-exact by construction.
+		Float4 currentNormalRoughness = normalRoughnessTile.read(centerSIdx);
 		Float3 currentNormal = norm3(currentNormalRoughness.xyz());
 		// Encoded [-1,1] -> [0,1] form, used by both NR-packing write sites below.
 		Float3 currentNormalEncoded = currentNormal * 0.5f + 0.5f;
@@ -243,9 +232,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		// 3x3 normal average for modified roughness (NRD: GetModifiedRoughnessFromNormalVariance)
 		// When normals disagree (edges), increase effective roughness -> relax specular tracking
 		Float3 currentNormalAvg = currentNormal;
-		// Center smem coord (matches _relaxHitDistReconstruct:87-89 pattern, adapted for 8x16 block).
-		Int cx = cast<Int>(pixelPos.x) - cast<Int>(gid.x * Bx) + cast<Int>(BORDER);
-		Int cy = cast<Int>(pixelPos.y) - cast<Int>(gid.y * By) + cast<Int>(BORDER);
 		$for(dy, -1, 2) {
 			$for(dx, -1, 2) {
 				$if(dx == 0 & dy == 0) { $continue; };
@@ -267,16 +253,15 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		Float lum = luminance(diffuseIllumination);
 		Float diffuse2ndMoment = lum * lum;
 
-		// Compute prevUV from motion vectors (NDC -> UV)
 		Float2 pixelUv = (make_float2(pixelPos) + 0.5f) * rectSizeInv;
 		Float2 mv_raw = gbuf_bary_motion.read(pixelPos).zw();
 		// Same convention as DI/GI temporal reuse: motion is in screen-NDC (Y-down),
 		// so prevUV = pixelUV + motion * 0.5 (no Y negation)
 		Float2 prevUV = pixelUv + mv_raw * 0.5f;
-		// Point-origin projections (§4 seams & poles): the equirect/cylindrical
+		// Point-origin projections: the equirect/cylindrical
 		// u axis wraps — fold prevUV.x into [0,1) so the u seam reprojects
 		// through the opposite edge instead of resetting history every frame.
-		// `projection` is the BAKED literal (§9 perf fix): a literal-valued
+		// `projection` is the BAKED literal: a literal-valued
 		// UInt — every condition below folds in DXC while keeping the
 		// original runtime-code operator forms.
 		const uint projection = _bakedProjection;
@@ -286,28 +271,20 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		}
 
 		// World position and view vector (needed for NoV disocclusion + virtual motion)
-		// UV CONVENTION (proven by the viz epoch marker landing at screen BOTTOM):
-		// the render target's row 0 is the screen BOTTOM - pixel uv is Y-UP. So
-		// clipXY = uv*2-1 IS the NDC xy directly, and the reconstruction is
-		// viewZ * (fwd + right*cx + up*cy). COROLLARY: every matrix projection in
-		// this kernel maps clip -> uv with clip.xy*(0.5,+0.5)+0.5 (NOT NRD's -0.5
-		// form, which assumes y-down uv and vertically mirrors the result - the
-		// original source of the VMB band: prevUV_vmb was the vertical mirror of
-		// the correct fetch position, so tap tests only passed near the
-		// mirror-symmetric screen row).
+		// UV CONVENTION: the render target's row 0 is the screen BOTTOM -
+		// pixel uv is Y-UP. So clipXY = uv*2-1 IS the NDC xy directly, and
+		// the reconstruction is viewZ * (fwd + right*cx + up*cy). COROLLARY:
+		// every matrix projection in this kernel maps clip -> uv with
+		// clip.xy*(0.5,+0.5)+0.5 (NOT NRD's -0.5 form, which assumes y-down
+		// uv and vertically mirrors the result).
 		// (clipXY = uv*2-1 kept inline at the reconstruction below.)
 		// Position reconstruction MUST scale the lateral terms by viewZ: the
-		// frustum constants are ray-direction basis vectors (right = right*aspect*
-		// tan, up = up*tan), so the true point is z*(fwd + right*cx + up*cy) —
-		// the exact inverse of Camera::generate_ray. The former z-less form
-		// (fwd*z + right*cx + up*cy) reconstructs an off-ray point whose
-		// projection collapses radially toward the principal point:
-		// uv' = 0.5 + (uv-0.5)/viewZ — the VMB fetch-UV "collapse" measured all
-		// week (mode 27: 0.5+0.155*(px-0.5); slope 1/z = 0.1-0.35 over the
-		// sheet's depth range; band at uv.y ~ 0.5, the law's only fixed point).
-		// Verified in isolation by tools/vmb_repro (DSL == CPU == analytic law;
-		// any on-ray offset leaves the collapsed uv unchanged — hence no
-		// hitDist/curvature/codegen workaround could move it).
+		// frustum constants are ray-direction basis vectors (right =
+		// right*aspect*tan, up = up*tan), so the true point is
+		// z*(fwd + right*cx + up*cy) — the exact inverse of
+		// Camera::generate_ray. A z-less form (fwd*z + right*cx + up*cy)
+		// would reconstruct an off-ray point whose projection collapses
+		// radially toward the principal point: uv' = 0.5 + (uv-0.5)/viewZ.
 		Float3 currentWorldPos = def(make_float3(0.0f));
 		if (projection == 0u) {
 			currentWorldPos = currentViewZ * (c.gFrustumForward.xyz()
@@ -324,9 +301,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				pc.gFrustumRight.xyz(), pc.gFrustumUp.xyz(), pc.gFrustumForward.xyz(),
 				bakedProjection, pc.gCameraDelta.x, pc.gCameraDelta.y);
 		}
-		// (The rsqrt form is kept from the e37-era "normalize() returns 2x"
-		// workaround — disproven by tools/vmb_repro ([6] both forms unit) —
-		// but harmless and marginally cheaper.)
 		Float3 V = (-currentWorldPos) * luisa::compute::rsqrt(
 			luisa::compute::dot(currentWorldPos, currentWorldPos));
 		// CDSL-workaround #3: gPrevFrustum* struct-member accesses miscompile
@@ -365,6 +339,24 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			out_SpecHitDist.write(pixelPos, make_float4(specHitDist));
 			$return();
 		};
+
+		// === NRD 2.5D ===
+		// The G-buffer pass stored the surface's TRUE previous-frame depth
+		// (distance metric — same as gbufDepth). Reconstruct the true previous
+		// world position through the PREV frustum basis at prevUV (Y-up UV
+		// convention). Direction is exact (the prev-ray through prevUV passes
+		// through prev_world by MV construction); the magnitude carries the
+		// same |d_unnorm| scale currentWorldPos always has. Pano keeps the
+		// static hypothesis (prevWorldPos = currentWorldPos below).
+		// CDSL-workaround discipline: top-level locals, fresh statement tree,
+		// struct reads via the hoisted prevFwdV/prevRightV/prevUpV.
+		Float prevViewZStored = gIn_PrevViewZ.read(pixelPos).x;
+		Float3 prevPosPrevCamRel = def(make_float3(0.0f));
+		if (projection == 0u) {
+			prevPosPrevCamRel = prevViewZStored * (prevFwdV
+				+ prevRightV * (prevUV.x * 2.0f - 1.0f)
+				+ prevUpV * (prevUV.y * 2.0f - 1.0f));
+		}
 
 		// === 4x4 depth grid for bicubic validation (NRD-aligned) ===
 			Float2 prevPixelPosBase = prevUV * rectSizePrev;
@@ -427,15 +419,14 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			// gCameraDelta (= cam_pos − prev_cam_pos, world axes) converts the
 			// camera-relative current position to PREV-camera-relative coords:
 			// dot(X_rel + C_cur − C_prev, fwd_prev) = the point's previous view-Z.
-			// Handles BOTH camera translation AND rotation — the previous
-			// `currentViewZ + dot(gCameraDelta, gFrustumForward) * edgeGating` form
-			// was a translation-only approximation that produced false-positive
-			// disocclusions under camera rotation (especially at grazing angle),
-			// causing mass history resets and one-frame flashes during fast rotation.
+			// Handles BOTH camera translation AND rotation (a translation-only
+			// form false-positives disocclusions under camera rotation).
 			Float depthRef = def(0.0f);
 			if (projection == 0u) {
-				depthRef = luisa::compute::dot(
-					prevCamRelativePos + c.gCameraDelta.xyz(), c.gPrevFrustumForward.xyz());
+				// NRD 2.5D: the producer already computed the TRUE
+				// previous-frame depth of this surface (object motion included,
+				// same distance metric the taps store) — use it directly.
+				depthRef = prevViewZStored;
 			} else {
 				// Point-origin: the surface's previous view-Z is its distance
 				// along the PREV pixel direction it reprojects to (prevUV),
@@ -450,7 +441,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				                               prevDir);
 			}
 
-			// Grid positions: bilinear origin +/- 1, clamped to screen
 			Int obx = cast<int>(oxBase);
 			Int oby = cast<int>(oyBase);
 			Int rsw = cast<int>(rectSizePrev.x) - 1;
@@ -472,7 +462,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				gc3 = (oxBase + 2u) % wPrev;
 			}
 
-			// Read 4x4 depth grid (16 values)
 			Float4 depthR0 = make_float4(
 				luisa::compute::abs(gPrev_ViewZ.read(make_uint2(gc0, gr0)).x),
 				luisa::compute::abs(gPrev_ViewZ.read(make_uint2(gc1, gr0)).x),
@@ -494,14 +483,12 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				luisa::compute::abs(gPrev_ViewZ.read(make_uint2(gc2, gr3)).x),
 				luisa::compute::abs(gPrev_ViewZ.read(make_uint2(gc3, gr3)).x));
 
-			// Per-tap depth validity (16 taps, 1.0 if within threshold)
 			Float4 depthRef4 = make_float4(depthRef);
 			Float4 dvR0 = ite(luisa::compute::abs(depthR0 - depthRef4) < threshold, 1.0f, 0.0f);
 			Float4 dvR1 = ite(luisa::compute::abs(depthR1 - depthRef4) < threshold, 1.0f, 0.0f);
 			Float4 dvR2 = ite(luisa::compute::abs(depthR2 - depthRef4) < threshold, 1.0f, 0.0f);
 			Float4 dvR3 = ite(luisa::compute::abs(depthR3 - depthRef4) < threshold, 1.0f, 0.0f);
 
-			// Zero corners for bicubic validity (positions 0,0 / 3,0 / 0,3 / 3,3)
 			Float4 bvR0 = make_float4(0.0f, dvR0.y, dvR0.z, 0.0f);
 			Float4 bvR1 = dvR1;
 			Float4 bvR2 = dvR2;
@@ -509,7 +496,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			Float bicubicValidCount = dot(bvR0 + bvR1 + bvR2 + bvR3, make_float4(1.0f));
 			Bool bicubicFootprintValid = bicubicValidCount > 11.5f;
 
-			// Bilinear taps: center 2x2 = depthR1.yz, depthR2.yz
 			Float4 bilinearTapDepthValid = make_float4(dvR1.y, dvR1.z, dvR2.y, dvR2.z);
 
 			// Center normal for backface rejection (NRD: bilinear-filtered at center)
@@ -531,11 +517,10 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			// NRD CompareMaterials: max(m, minMaterial) == max(m0, minMaterial) — the
 			// clamp turns the gate into a no-op for IDs below minMaterial (both default
 			// 4.0), so it only separates *real* material boundaries. Raw-equality
-			// comparison would spuriously reject at every material edge (§8.7).
+			// comparison would spuriously reject at every material edge.
 			// NRD TA:130 uses min(gSpecMinMaterial, gDiffMinMaterial) for the shared SMB footprint.
 			Float smbMinMaterial = luisa::compute::min(c.gDiffMinMaterial, c.gSpecMinMaterial);
 			Float curMatClamped = luisa::compute::max(currentMaterialID, smbMinMaterial);
-			// 8 additional reads for non-center taps; center 2x2 reuses cnr00..11.w
 			Float mv_10 = ite(luisa::compute::abs(luisa::compute::max(luisa::compute::floor(gPrev_Normal_Roughness.read(make_uint2(gc1, gr0)).w), smbMinMaterial) - curMatClamped) < 0.5f, 1.0f, 0.0f);
 			Float mv_20 = ite(luisa::compute::abs(luisa::compute::max(luisa::compute::floor(gPrev_Normal_Roughness.read(make_uint2(gc2, gr0)).w), smbMinMaterial) - curMatClamped) < 0.5f, 1.0f, 0.0f);
 			Float mv_01 = ite(luisa::compute::abs(luisa::compute::max(luisa::compute::floor(gPrev_Normal_Roughness.read(make_uint2(gc0, gr1)).w), smbMinMaterial) - curMatClamped) < 0.5f, 1.0f, 0.0f);
@@ -548,7 +533,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			Float mv_32 = ite(luisa::compute::abs(luisa::compute::max(luisa::compute::floor(gPrev_Normal_Roughness.read(make_uint2(gc3, gr2)).w), smbMinMaterial) - curMatClamped) < 0.5f, 1.0f, 0.0f);
 			Float mv_13 = ite(luisa::compute::abs(luisa::compute::max(luisa::compute::floor(gPrev_Normal_Roughness.read(make_uint2(gc1, gr3)).w), smbMinMaterial) - curMatClamped) < 0.5f, 1.0f, 0.0f);
 			Float mv_23 = ite(luisa::compute::abs(luisa::compute::max(luisa::compute::floor(gPrev_Normal_Roughness.read(make_uint2(gc2, gr3)).w), smbMinMaterial) - curMatClamped) < 0.5f, 1.0f, 0.0f);
-			// Material-weighted count: drop bicubic at material boundaries, fall back to bilinear
 			Float bicubicMatCount = mv_10 + mv_20 + mv_01 + mv_11 + mv_21 + mv_31
 				+ mv_02 + mv_12 + mv_22 + mv_32 + mv_13 + mv_23;
 			$if(bicubicMatCount < 11.5f) {
@@ -556,16 +540,15 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			};
 
 			// === Bilinear fallback position (unjittered) ===
-			// NRD never jitters the reprojection position. The former per-pixel
-			// hash jitter dithered disocclusion boundaries but made per-tap
-			// validity, footprintQuality and historyLength noisy — the faint
-			// diagonal banding inside the bright region (RC5.1, removed).
+			// NRD never jitters the reprojection position (jitter makes per-tap
+			// validity, footprintQuality and historyLength noisy — diagonal
+			// banding inside the bright region).
 			Float2 bilinearWeights = luisa::compute::fract(prevPixelPosBase - 0.5f);
 
 			UInt oxNext = oxBase + 1u;
 			UInt oxPrevW = cast<uint>(rectSizePrev.x);
 			if (wrapU) {
-				oxNext = oxNext % oxPrevW; // seam wrap for the +1 column
+				oxNext = oxNext % oxPrevW;
 			} else {
 				oxNext = cast<uint>(luisa::compute::min(oxNext, oxPrevW - 1u));
 			}
@@ -574,21 +557,23 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			UInt2 p01 = make_uint2(oxBase, oyBase + 1u);
 			UInt2 p11 = make_uint2(oxNext, oyBase + 1u);
 
-			// Material mask at bilinear taps (NRD CompareMaterials clamp, §8.7)
-			Float4 nr00 = gPrev_Normal_Roughness.read(p00);
-			Float4 nr10 = gPrev_Normal_Roughness.read(p10);
-			Float4 nr01 = gPrev_Normal_Roughness.read(p01);
-			Float4 nr11 = gPrev_Normal_Roughness.read(p11);
+			// Material mask at bilinear taps (NRD CompareMaterials clamp).
+			// P34a: p00..p11 ARE (gc1,gr1)..(gc2,gr2) — oxNext = oxBase+1 in the
+			// clamp case (maxOxBase = width-2 clamps oxBase first) and
+			// oxNext = (oxBase+1) % w = gc2 in the pano-wrap case; rows don't
+			// wrap — so cnr00..cnr11 (read at :502 for the backface gate) are the
+			// same texels. The four duplicate reads are gone (104 -> 100 image
+			// reads in this kernel); the code already relied on the equivalence
+			// for mv_11/mv_21/mv_12/mv_22 above.
 			Float4 prevMatIDClamped = luisa::compute::max(
 				make_float4(
-					luisa::compute::floor(nr00.w),
-					luisa::compute::floor(nr10.w),
-					luisa::compute::floor(nr01.w),
-					luisa::compute::floor(nr11.w)),
+					luisa::compute::floor(cnr00.w),
+					luisa::compute::floor(cnr10.w),
+					luisa::compute::floor(cnr01.w),
+					luisa::compute::floor(cnr11.w)),
 				smbMinMaterial);
 			Float4 gv = ite(luisa::compute::abs(prevMatIDClamped - curMatClamped) < 0.5f, 1.0f, 0.0f);
 
-			// Bilinear custom weights with per-tap validity
 			Float bw_x = bilinearWeights.x;
 			Float bw_y = bilinearWeights.y;
 			Float4 cw = make_float4(
@@ -599,7 +584,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			) * bilinearTapDepthValid * gv;
 			Float sumW = dot(cw, make_float4(1.0f));
 
-			// 3-tier fallback logic
 			Bool reprojectionFound = (sumW > c.gReprojectionConfidence);
 			Bool useBicubic = bicubicFootprintValid & reprojectionFound;
 			$if(resetHistory != 0u) {
@@ -607,7 +591,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				useBicubic = false;
 			};
 
-			// === Diffuse history fetch (bicubic or bilinear) ===
 			Float4 prevDiff = def(make_float4(0.0f));
 			Float3 prevDiffFast = def(make_float3(0.0f));
 			Float historyLength = 0.0f;
@@ -660,7 +643,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 					+ d_13 * w_13 + d_23 * w_23;
 				prevDiff = bicubicDiff / bicubicWSum;
 
-				// Fast diffuse
 				Float3 df_10 = gPrev_DiffFastHistory.read(make_uint2(gc1, gr0)).xyz();
 				Float3 df_20 = gPrev_DiffFastHistory.read(make_uint2(gc2, gr0)).xyz();
 				Float3 df_01 = gPrev_DiffFastHistory.read(make_uint2(gc0, gr1)).xyz();
@@ -680,54 +662,61 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				prevDiffFast = bicubicDiffFast / bicubicWSum;
 
 			} $else {
-				// Bilinear fallback at jittered positions
-				Float4 pd00 = gPrev_DiffHistory.read(p00);
-				Float4 pd10 = gPrev_DiffHistory.read(p10);
-				Float4 pd01 = gPrev_DiffHistory.read(p01);
-				Float4 pd11 = gPrev_DiffHistory.read(p11);
-				$if(reprojectionFound) {
-					prevDiff = (pd00 * cw.x + pd10 * cw.y + pd01 * cw.z + pd11 * cw.w) / sumW;
+					// Bilinear fallback. The 4-tap groups sit INSIDE their
+					// reprojectionFound gates — on failed reprojection (disocclusion,
+					// off-screen motion, every pixel on reset frames) the loads never
+					// issue instead of fetching dead texels whose results were never
+					// consumed. Bit-exact (same values, same order, when consumed).
+					$if(reprojectionFound) {
+						Float4 pd00 = gPrev_DiffHistory.read(p00);
+						Float4 pd10 = gPrev_DiffHistory.read(p10);
+						Float4 pd01 = gPrev_DiffHistory.read(p01);
+						Float4 pd11 = gPrev_DiffHistory.read(p11);
+						prevDiff = (pd00 * cw.x + pd10 * cw.y + pd01 * cw.z + pd11 * cw.w) / sumW;
+					};
+
+					$if(reprojectionFound) {
+						Float4 pf00 = gPrev_DiffFastHistory.read(p00);
+						Float4 pf10 = gPrev_DiffFastHistory.read(p10);
+						Float4 pf01 = gPrev_DiffFastHistory.read(p01);
+						Float4 pf11 = gPrev_DiffFastHistory.read(p11);
+						prevDiffFast = (pf00 * cw.x + pf10 * cw.y + pf01 * cw.z + pf11 * cw.w).xyz() / sumW;
+					};
+
 				};
 
-				Float4 pf00 = gPrev_DiffFastHistory.read(p00);
-				Float4 pf10 = gPrev_DiffFastHistory.read(p10);
-				Float4 pf01 = gPrev_DiffFastHistory.read(p01);
-				Float4 pf11 = gPrev_DiffFastHistory.read(p11);
+				// History length: always bilinear (NRD: low-frequency signal)
 				$if(reprojectionFound) {
-					prevDiffFast = (pf00 * cw.x + pf10 * cw.y + pf01 * cw.z + pf11 * cw.w).xyz() / sumW;
+					Float hl00 = gPrev_HistoryLength.read(p00).x;
+					Float hl10 = gPrev_HistoryLength.read(p10).x;
+					Float hl01 = gPrev_HistoryLength.read(p01).x;
+					Float hl11 = gPrev_HistoryLength.read(p11).x;
+					historyLength = (hl00 * cw.x + hl10 * cw.y + hl01 * cw.z + hl11 * cw.w) / sumW;
 				};
-
-			};
-
-			// History length: always bilinear (NRD: low-frequency signal)
-			Float hl00 = gPrev_HistoryLength.read(p00).x;
-			Float hl10 = gPrev_HistoryLength.read(p10).x;
-			Float hl01 = gPrev_HistoryLength.read(p01).x;
-			Float hl11 = gPrev_HistoryLength.read(p11).x;
-			$if(reprojectionFound) {
-				historyLength = (hl00 * cw.x + hl10 * cw.y + hl01 * cw.z + hl11 * cw.w) / sumW;
-			};
 
 			prevDiff = luisa::compute::max(prevDiff, make_float4(0.0f));
 			prevDiffFast = luisa::compute::max(prevDiffFast, make_float3(0.0f));
 			historyLength = historyLength * 255.0f + 1.0f;
 
-			// Shorten history if partial reprojection
 			Float footprintQuality = ite(useBicubic, 1.0f, ite(reprojectionFound, sumW, 0.0f));
 
 		// NoV-based size scaling (NRD TA lines 557-563): prevent momentary stretching
 		// when viewing angle changes. sizeQuality < 1 means the footprint shrunk, reducing history.
 		Float3 prevWorldPos = currentWorldPos;
-		// NRD TA:558: Vprev = -normalize(prevWorldPos - gCameraDelta_NRD) = the view
-		// vector from the PREVIOUS camera. NRD's delta is C_prev - C_cur, the
-		// engine's is C_cur - C_prev, so the engine form is -normalize(prevWorldPos
-		// + gCameraDelta) with prevWorldPos + delta = P - C_prev. Using the current
-		// V silently disables the view-rotation term of specSMBConfidence below.
+		// NRD 2.5D: the true previous world position (prev-camera-
+		// relative, world axes). Vprev = view vector from the PREVIOUS camera
+		// at the surface's TRUE previous position = -normalize(P_prev - C_prev)
+		// — for perspective that is simply -normalize(prevPosPrevCamRel).
+		// Engine delta = C_cur - C_prev is NRD's sign-flipped gCameraDelta
+		// (NRD TA:558). Pano keeps the static-hypothesis form.
 		Float3 Vprev = norm3(-(prevWorldPos + c.gCameraDelta.xyz()));
+		if (projection == 0u) {
+			Vprev = norm3(-prevPosPrevCamRel);
+		}
 		Float NoVprev = luisa::compute::abs(luisa::compute::dot(currentNormal, Vprev));
 		Float sizeQuality = (NoVprev + 1e-3f) / (NoV + 1e-3f);
 		sizeQuality = sizeQuality * sizeQuality;
-		sizeQuality = sizeQuality * sizeQuality; // ^4
+		sizeQuality = sizeQuality * sizeQuality;
 		footprintQuality = footprintQuality * luisa::compute::lerp(0.1f, 1.0f,
 			luisa::compute::saturate(sizeQuality));
 
@@ -736,36 +725,29 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			historyLength = luisa::compute::max(historyLength, 1.0f);
 		};
 
-		// Handle reset
 		$if(resetHistory != 0u) {
 			historyLength = 1.0f;
 		};
 
-		// Cap history length
 		Float maxAccum = 1.0f + c.gDiffMaxAccumulatedFrameNum;
 		historyLength = luisa::compute::min(historyLength, maxAccum);
 
-		// Dual-rate EMA (time-based steady-state alpha)
 		Float diffAlpha = ite(reprojectionFound,
 			luisa::compute::max(c.gDiffAlphaSteady, 1.0f / historyLength), 1.0f);
 		Float diffAlphaFast = ite(reprojectionFound,
 			luisa::compute::max(c.gDiffAlphaFastSteady, 1.0f / historyLength), 1.0f);
 
-		// Reduce alpha for inactive checkerboard pixels (NRD approach)
 		Float cbResolveSpeed = 0.5f;
 		$if(!cbActive & historyLength > 1.0f) {
 			diffAlpha *= (1.0f - cbResolveSpeed);
 			diffAlphaFast *= (1.0f - cbResolveSpeed);
 		};
 
-		// Accumulate (all pixels blend, inactive with reduced alpha)
 		Float4 resultDiff = lerp(prevDiff, make_float4(diffuseIllumination, diffuse2ndMoment), diffAlpha);
 		Float3 resultFast = lerp(prevDiffFast, diffuseIllumination, diffAlphaFast);
 
-		// Pack normal+roughness for next frame
 		Float4 packedNR = make_float4(currentNormalEncoded, currentPackedNR);
 
-		// Write outputs
 		out_Diff.write(pixelPos, resultDiff);
 		out_DiffFast.write(pixelPos, make_float4(resultFast, 0.0f));
 		out_Normal_Roughness.write(pixelPos, packedNR);
@@ -783,7 +765,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		Float4 specCw = cw;
 		Float specSumW = sumW;
 
-					// --- Surface-motion specular history fetch (bicubic or bilinear) ---
 			Float4 prevSpecSurface = def(make_float4(0.0f));
 			Float3 prevSpecFastSurface = def(make_float3(0.0f));
 			// NRD TA:217 - slow hit-dist history at SMB UV, bilinear-blended with the
@@ -795,30 +776,32 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			{
 				Float4 specCw = cw;
 				Float specSumW = sumW;
-				Float4 ps00 = gPrev_SpecHistory.read(p00);
-				Float4 ps10 = gPrev_SpecHistory.read(p10);
-				Float4 ps01 = gPrev_SpecHistory.read(p01);
-				Float4 ps11 = gPrev_SpecHistory.read(p11);
+				// The three 4-tap groups below sit inside their gates —
+				// dead-load elimination on failed reprojection, bit-exact.
 				$if(reprojectionFound & specSumW > .1f) {
+					Float4 ps00 = gPrev_SpecHistory.read(p00);
+					Float4 ps10 = gPrev_SpecHistory.read(p10);
+					Float4 ps01 = gPrev_SpecHistory.read(p01);
+					Float4 ps11 = gPrev_SpecHistory.read(p11);
 					prevSpecSurface = (ps00 * specCw.x + ps10 * specCw.y + ps01 * specCw.z + ps11 * specCw.w) / specSumW;
 				};
 
-				Float4 psf00 = gPrev_SpecFastHistory.read(p00);
-				Float4 psf10 = gPrev_SpecFastHistory.read(p10);
-				Float4 psf01 = gPrev_SpecFastHistory.read(p01);
-				Float4 psf11 = gPrev_SpecFastHistory.read(p11);
 				$if(reprojectionFound & specSumW > .1f) {
+					Float4 psf00 = gPrev_SpecFastHistory.read(p00);
+					Float4 psf10 = gPrev_SpecFastHistory.read(p10);
+					Float4 psf01 = gPrev_SpecFastHistory.read(p01);
+					Float4 psf11 = gPrev_SpecFastHistory.read(p11);
 					prevSpecFastSurface = (psf00 * specCw.x + psf10 * specCw.y + psf01 * specCw.z + psf11 * specCw.w).xyz() / specSumW;
 				};
 
 				// NRD TA:217 - slow hit-dist history at SMB UV, same bilinear weights.
-				// Used by the hit-dist EMA downstream (Gap B) so out_SpecHitDist carries
+				// Used by the hit-dist EMA downstream so out_SpecHitDist carries
 				// an EMA'd value instead of single-frame bilateral-smoothed current.
-				Float4 psh00 = gPrev_SpecHitDist.read(p00);
-				Float4 psh10 = gPrev_SpecHitDist.read(p10);
-				Float4 psh01 = gPrev_SpecHitDist.read(p01);
-				Float4 psh11 = gPrev_SpecHitDist.read(p11);
 				$if(reprojectionFound & specSumW > .1f) {
+					Float4 psh00 = gPrev_SpecHitDist.read(p00);
+					Float4 psh10 = gPrev_SpecHitDist.read(p10);
+					Float4 psh01 = gPrev_SpecHitDist.read(p01);
+					Float4 psh11 = gPrev_SpecHitDist.read(p11);
 					prevReflectionHitTSMB = (psh00.x * specCw.x + psh10.x * specCw.y
 						+ psh01.x * specCw.z + psh11.x * specCw.w) / specSumW;
 				};
@@ -839,7 +822,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		// reprojection fails; downstream EMA collapses to specHitDist via specVMBAlpha=1.
 		Float prevReflectionHitTVMB = def(0.0f);
 		// NRD defaults when the VMB fetch didn't happen: prevNormal = currentNormal,
-		// prevRoughness = 0 (RELAX_TA:299-300). Bilinear-sampled when it did (N5).
+		// prevRoughness = 0 (RELAX_TA:299-300). Bilinear-sampled when it did.
 		Float4 prevNormalRoughnessVMBPacked = def(make_float4(0.5f, 0.5f, 1.0f, 0.0f));
 		Float prevRoughnessVMB = def(0.0f);
 		Bool virtualReprojectionFound = false;
@@ -855,19 +838,19 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		Float3 tangent = def(make_float3(0.0f));
 		Float3 bitangent = def(make_float3(0.0f));
 		Float silhouetteF = def(1.0f);
-		// virtualWorldPos no longer exists in TA; the prepass outputs its
-		// LENGTH (the only downstream consumer) via vmbIn_Info.w (vwpLength).
+		// The prepass outputs the virtual position's LENGTH (the only
+		// downstream consumer) via vmbIn_Info.w (vwpLength).
 		// Always attempt VMB (NRD has no hard gate). virtualReprojectionFound
 		// stays false for invalid VMB (UV OOB or any invalid footprint tap).
-		// ===== Virtual motion for specular — SPLIT-KERNEL (e55) =====
+		// ===== Virtual motion for specular — SPLIT-KERNEL =====
 		// The entire VMB production chain (dominance/curvature/offset/projection/
-		// tap validation/history fetch) moved to _relaxSpecVmbPrepass. The TA
+		// tap validation/history fetch) lives in _relaxSpecVmbPrepass: the TA
 		// kernel's compiled code provably computed different values for the same
-		// variable at different use sites (e49-e54: fetch UV collapsed to
-		// 0.5 + 0.15*(px-0.5); hitDist read 4.87 m at one site and >=35 m at the
-		// offset site; |dominantDir| ~2.5), and five workaround classes failed to
-		// change it (hoisting, local matrix, flattening to top level, liveness
-		// probes, inline re-spell). The prepass kernel is small enough to compile
+		// variable at different use sites (fetch UV collapsed toward screen
+		// center; hitDist read 4.87 m at one site and >=35 m at the offset site;
+		// |dominantDir| ~2.5), and five workaround classes failed to change it
+		// (hoisting, local matrix, flattening to top level, liveness probes,
+		// inline re-spell). The prepass kernel is small enough to compile
 		// correctly; TA consumes its outputs as plain textures — the same shape
 		// as the (always-correct) SMB path above.
 		// Info2 is the only unconditional read: its found flag, dominanceFactor
@@ -908,6 +891,15 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				* (1.0f - aDom) + aDom);
 		};
 		dominanceFactorRaw = evalDominanceFactor(currentRoughness);
+		// dominantDir recomputed here, mirroring the prepass (NRD
+		// GetSpecularDominantDirection): it was declared (0,0,1) and never
+		// assigned after the VMB split moved its producer to the prepass, so
+		// Stage 2's prevReflectionRay tracked a constant +Z instead of the
+		// dominant lobe direction. Same top-level placement as tangent/
+		// bitangent - pure function of top-level locals, no struct reads in
+		// deep $if (this kernel's miscompile record above).
+		Float3 reflDirRaw = luisa::compute::reflect(-V, currentNormal);
+		dominantDir = norm3(lerp(currentNormal, reflDirRaw, dominanceFactorRaw));
 		// Tangent-frame basis for Stage 2's previous-frame offset (NRD basis);
 		// recomputed here — pure function of the normal.
 		tangent = norm3(
@@ -918,7 +910,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 
 #if NT_DEBUG_VIZ
 		// Mode 27 passthrough: the prepass overwrote its FetchA output with the
-		// IN-SITU offset-ingredient dump (e54 encoding) when viz 27 is active.
+		// IN-SITU offset-ingredient dump when viz 27 is active.
 		$if(c.gDebugViz == 27u) {
 			Float3 viz27 = vmbIn_FetchA.read(pixelPos).xyz();
 			out_Spec.write(pixelPos, make_float4(viz27, 1.0f));
@@ -930,8 +922,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			$return();
 		};
 #endif
-
-				// the whole virtual-motion path now lives at top level)
 
 		// === Specular virtual motion confidence (NRD TA lines 699-850) ===
 		// Lobe half-angle for SMB/VMB confidence
@@ -957,10 +947,8 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		Float virtualHistoryHitDistConfidence = def(1.0f);
 
 		$if(virtualReprojectionFound) {
-			// VMB state fetch — plain loads into promoted locals, the same shape
-			// as the SMB history fetches above (texture reads inside this gate
-			// are already proven safe: the back-look loop below has always read
-			// gPrev_Normal_Roughness here).
+			// VMB state fetch — texture reads inside this gate are safe (the
+			// back-look loop below has always read gPrev_Normal_Roughness here).
 			Float4 vmbInfo = vmbIn_Info.read(pixelPos);
 			prevUV_vmb = vmbInfo.xy();
 			curvature = vmbInfo.z;
@@ -987,7 +975,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			// === Immediate normal + roughness gates (NRD TA:783-801) ===
 			// Catches fast virtual-motion landings on a wrong surface — the failure
 			// mode that manifests as edge jitter on small / high-curvature objects.
-			// prevNormal/prevRoughness come from the bilinear VMB fetch above (N5).
+			// prevNormal/prevRoughness come from the bilinear VMB fetch above.
 			Float3 prevNormalVMB = norm3(prevNormalRoughnessVMBPacked.xyz() * 2.0f - 1.0f);
 			Float3 prevNormalVMB_rotated = transform_normal(c.gWorldPrevToWorld, prevNormalVMB);
 
@@ -999,7 +987,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			Float curvatureAngle = luisa::compute::atan(tanCurvature);
 
 			// Back-facing VMB gate (NRD TA:781): prev VMB normal must not face away
-			// from the averaged current normal (§8.2).
+			// from the averaged current normal.
 			vmbWeightMultiplier = vmbWeightMultiplier
 				* ite(luisa::compute::dot(prevNormalVMB_rotated, currentNormalAvg) > 0.0f, 1.0f, 0.0f);
 
@@ -1015,9 +1003,8 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			// Immediate encoding-aware roughness weight (NRD TA:796-800 + Common.hlsli:513-522)
 			// GetRelaxedRoughnessWeightParams(m = RAW R², fraction):
 			//   a = 1 / lerp(sensitivity, 1, lerp(m*m, m, fraction)); b = m * a
-			// The former port used modified roughness AND lerp(m, R, f), making the
-			// gate ~4.3x looser at R=0.3 (accepted prevR range [0,0.47] vs NRD's
-			// [0.245,0.347]) — wrong-roughness VMB history leaked through (RC3).
+			// RAW roughness (not modified) — modified roughness lets normal-
+			// variance noise loosen the gate and leak wrong-roughness history.
 			Float rrw_m = currentRoughness * currentRoughness;
 			Float rrw_t = luisa::compute::lerp(rrw_m * rrw_m, rrw_m,
 				luisa::compute::saturate(c.gRoughnessFraction));
@@ -1073,6 +1060,25 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			Float prevMagSign = ite(prevMag >= 0.0f, 1.0f, -1.0f);
 			Float3 prevVirtualWorldPos = prevWorldPos
 				+ V * (dominanceFactorRaw * prevIl) * prevMagSign;
+			if (projection == 0u) {
+				// NRD 2.5D + TA:836: GetXvirtual anchors the base via
+				// closenessToSurface = saturate(D.w / (hitDist + eps)) blending
+				// Xprev and X in the CURRENT-camera-relative frame (NRD's
+				// prevWorldPos is P_prev - C_cur). Engine equivalent of Xprev:
+				// prevPosPrevCamRel + camPosPrevV - camPosCurV = P_prev - C_cur
+				// (hoisted locals only — struct reads must not appear inside
+				// this deep $if, CDSL workaround #3). Same blend for the base,
+				// offset unchanged; built in the cur frame so
+				// length(prevVirtualWorldPos) below keeps its current-camera
+				// distance meaning (lobe-radius test unchanged).
+				Float closenessPrev = luisa::compute::saturate(
+					dominanceFactorRaw * prevIl / (hitDistForTrackingPrev + 1e-6f));
+				Float3 prevVmbBase = lerp(
+					prevPosPrevCamRel + camPosPrevV - camPosCurV,
+					currentWorldPos, closenessPrev);
+				prevVirtualWorldPos = prevVmbBase
+					+ V * (dominanceFactorRaw * prevIl) * prevMagSign;
+			}
 
 			Float2 prevUVVMBTest = def(make_float2(0.0f));
 			if (projection == 0u) {
@@ -1110,7 +1116,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			virtualHistoryHitDistConfidence = virtualHistoryHitDistConfidence
 			    * (1.0f - luisa::compute::smoothstep(0.0f, lobeRadiusInPixels + 0.25f, deltaParallaxInPixels));
 
-			// === Back-look loop (NRD TA:803-820) — rewritten ===
+			// === Back-look loop (NRD TA:803-820) ===
 			// Compares prevVMB normal (rotated) against back-look normals, scaled by
 			// curvatureAngle*(n+1) (NRD), plus roughness back-look.
 			Float2 uvDiffNorm = uvDiff / luisa::compute::max(luisa::compute::length(uvDiff), 1e-6f);
@@ -1130,7 +1136,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 					Float3 backNormalRotated = transform_normal(c.gWorldPrevToWorld, backNormal);
 					Float backRoughness = luisa::compute::fract(pnr.w);
 
-					// Encoding-aware normal weight between prev VMB and back-look normals
 					Float cosa_b = luisa::compute::clamp(luisa::compute::dot(prevNormalVMB_rotated, backNormalRotated), 0.0f, 1.0f);
 					Float angle_b = luisa::compute::acos(cosa_b);
 					Float lobeScale = curvatureAngle * (1.0f + cast<Float>(n));
@@ -1179,13 +1184,13 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 
 		// NRD TA:855-884 — separate slow vs responsive, SMB vs VMB alphas.
 		// - specSMBResponsiveAlpha floors with the FAST steady alpha (NRD:
-		//   max(specSMBAlpha, 1/(1+specHistoryResponsiveFrames))); pinning it to
-		//   the slow alpha made the fast (clamp-reference) history carry the same
-		//   lag as the slow one, contaminating the HistoryClamping box (N3).
+		//   max(specSMBAlpha, 1/(1+specHistoryResponsiveFrames))) — flooring it
+		//   to the slow alpha would make the fast (clamp-reference) history
+		//   carry the same lag as the slow one, contaminating HistoryClamping.
 		// - specVMBHitTAlpha = responsive base (includes
 		//   virtualHistoryHitDistConfidence) floored with the SLOW steady alpha
 		//   (NRD TA:880,884) — the hit-dist EMA must track the current reflection
-		//   depth faster exactly when hit-dist confidence is low (§8.1).
+		//   depth faster exactly when hit-dist confidence is low.
 		Float specSMBAlpha = luisa::compute::max(1.0f - specSMBConfidence,
 			luisa::compute::max(c.gSpecAlphaSteady, 1.0f / historyLength));
 		Float specSMBResponsiveAlpha = luisa::compute::max(specSMBAlpha,
@@ -1200,9 +1205,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			luisa::compute::max(c.gSpecAlphaSteady, 1.0f / historyLength));
 
 		// NRD TA:864-868, 887-892 — checkerboard adjustment applied to each alpha
-		// separately, gated on its respective reprojection flag. Previously lumped
-		// into one specAlphaAdj post-lerp; the lumped form is incompatible with the
-		// two-EMA-then-blend restructure below.
+		// separately, gated on its respective reprojection flag.
 		$if(!cbActive & smbParallaxInPixelsMax < 0.5f) {
 			Float smbCbGate = ite(reprojectionFound,        1.0f, 0.0f);
 			Float vmbCbGate = ite(virtualReprojectionFound, 1.0f, 0.0f);
@@ -1214,12 +1217,12 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		};
 
 		// NRD TA:871-910 — EMA SMB and VMB paths SEPARATELY, then blend by VHA.
-		// Previous form (lerp histories, then EMA with lerped alpha) is algebraically
-		// non-equivalent when alphaSMB != alphaVMB, which is exactly the rotation
-		// case for narrow-lobe metals where VMB confidence fluctuates. Matches NRD
-		// so unstable VMB samples don't leak through during rotation. When
-		// virtualReprojectionFound=false, virtualHistoryAmount=0 (set above) so the
-		// VMB side drops out and the result is the SMB path alone.
+		// Lerping histories first and then EMA-ing with a lerped alpha is
+		// algebraically non-equivalent when alphaSMB != alphaVMB — exactly the
+		// rotation case for narrow-lobe metals where VMB confidence fluctuates.
+		// Matches NRD so unstable VMB samples don't leak through during rotation.
+		// When virtualReprojectionFound=false, virtualHistoryAmount=0 (set above)
+		// so the VMB side drops out and the result is the SMB path alone.
 		Float3 accSpecIllumSMB = lerp(prevSpecSurface.xyz(), specIllumination, specSMBAlpha);
 		Float  accSpecM2SMB    = lerp(prevSpecSurface.w,     spec2ndMoment,    specSMBAlpha);
 		Float3 accSpecFastSMB  = lerp(prevSpecFastSurface,   specIllumination, specSMBResponsiveAlpha);
@@ -1238,7 +1241,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		// out_SpecHitDist stores the SLOW accumulated hit-dist. NRD blends toward
 		// the RAW current hit distance (specularIllumination.w) with
 		// max(alpha, 0.1); the VMB path uses specVMBHitTAlpha (includes
-		// virtualHistoryHitDistConfidence, §8.1).
+		// virtualHistoryHitDistConfidence).
 		Float accHitDistSMB = lerp(prevReflectionHitTSMB, specHitDist,
 			luisa::compute::max(specSMBAlpha, 0.1f));
 		Float accHitDistVMB = lerp(prevReflectionHitTVMB, specHitDist,
@@ -1246,7 +1249,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		Float accumulatedReflectionHitT = lerp(accHitDistSMB, accHitDistVMB, virtualHistoryAmount);
 
 		// specularHistoryConfidence needed before out_Spec.write so the NRD
-		// TA:927 variance boost below can use it. Moved up from old line ~1135.
+		// TA:927 variance boost below can use it.
 		Float specularHistoryConfidence = lerp(specSMBConfidence, specVMBConfidence, virtualHistoryAmount);
 
 		// NRD TA:927 - if zero specular sample (color = 0), artificially add
@@ -1279,8 +1282,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		};
 		// Mode 14: the SMB/VMB regime flags. R = VMB footprint valid (all 4 taps),
 		// G = SMB reprojection found, B = specVMBConfidence. R+G = yellow (both).
-		// A red/green boundary that tracks the highlight edge is the tracking-
-		// regime discontinuity behind the rim band (report §12).
 		$if(c.gDebugViz == 14u) {
 			Float3 viz = make_float3(
 				ite(virtualReprojectionFound, 1.0f, 0.0f),
@@ -1322,7 +1323,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			out_HistoryLength.write(pixelPos, make_float4(historyLength / 255.0f, specularHistoryConfidence, 0.0f, 0.0f));
 			$return();
 		};
-		// Mode 24: prev-matrix health. uvReprojPrev (line ~311) = proj with
+		// Mode 24: prev-matrix health. uvReprojPrev = proj with
 		// gWorldToClipPrev of the current surface point. At rest with healthy
 		// prev==cur it MUST equal pixelUv exactly:
 		//   R = uvReprojPrev.y (must equal the row uv.y)
@@ -1339,7 +1340,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			out_HistoryLength.write(pixelPos, make_float4(historyLength / 255.0f, specularHistoryConfidence, 0.0f, 0.0f));
 			$return();
 		};
-		// Mode 15: VMB failure isolation (epoch-5 encoding).
+		// Mode 15: VMB failure isolation.
 		//   R = 1 iff VMB found (all taps valid), else 0;
 		//   G = CONVENTION DISCRIMINATOR: saturate(0.5 + (uvProjY - pixelUv.y)),
 		//       where uvProjY is the projected uv.y of the current pixel's own
@@ -1351,35 +1352,22 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		//       this reconstruction sign.
 		//   B = the center tap's plane distance in meters (0.1 = 10cm step).
 		$if(c.gDebugViz == 15u) {
-			// Epoch-12: SYNTHETIC-POINT ratio probe. Build two points purely from
-			// the frustum CONSTANTS: camPos + fwd*10 + right*(|gFrustumRight|)*10
-			// and camPos + fwd*10 + up*(|gFrustumUp|)*10. If the constants and
-			// view_proj agree, they project to uv = (0.75, 0.5) exactly. The
-			// measured uv is the constants-vs-matrix tan ratio:
-			// ratio_x = (B_LUTinv - 0.5)*2, ratio_y = (G_LUTinv - 0.5)*2.
 			Float ah = luisa::compute::length(c.gFrustumRight.xyz());
 			Float hy = luisa::compute::length(c.gFrustumUp.xyz());
 			Float3 testRX = c.gCamPosCur.xyz() + c.gFrustumForward.xyz() * 10.0f + c.gFrustumRight.xyz() * 10.0f;
 			Float3 testUY = c.gCamPosCur.xyz() + c.gFrustumForward.xyz() * 10.0f + c.gFrustumUp.xyz() * 10.0f;
-			// Epoch-13: SAME-PIXEL-RAY probe at two distances. The pixel ray
-			// direction is rebuilt from the frustum basis with the pixel ndc;
-			// points at 1x and 4x the view depth both lie on that ray, so both
-			// must project back to the pixel exactly. G = uvProj.y at 1x (vs the
-			// row: equal => ray-consistent), B = uvProj.y at 4x (equal to G =>
-			// direction-consistent; different => the depth enters the direction).
 			Float2 pndc = pixelUv * 2.0f - 1.0f;
 			Float3 pdir = c.gFrustumForward.xyz() + c.gFrustumRight.xyz() * pndc.x + c.gFrustumUp.xyz() * pndc.y;
 			Float3 w1 = c.gCamPosCur.xyz() + pdir * currentViewZ;
 			Float3 w4 = c.gCamPosCur.xyz() + pdir * currentViewZ * 4.0f;
-			// Epoch-15: FETCH-UV + PLANE dump. G = the actual fetch row
+			// FETCH-UV dump. G = the actual fetch row
 			// (prevUV_vmb.y raw: should EQUAL the row uv.y at rest — if it
 			// differs, the virtual-point projection is broken; if it equals
 			// uv.y but found=false, the TAP tests are the failing stage).
-			// B = the center-tap plane distance (0.2m scale; ~0 expected).
 			Float3 viz = make_float3(
 				ite(virtualReprojectionFound, 1.0f, 0.0f),
 				saturate(vmbIn_Info.read(pixelPos).y),  // G = the fetch row (prevUV_vmb.y): must equal the row uv.y
-				0.0f);  // B: plane distance now lives in the prepass (mode 27 dump)
+				0.0f);  // B: plane distance lives in the prepass (mode 27 dump)
 			out_Spec.write(pixelPos, make_float4(viz, 1.0f));
 			out_SpecFast.write(pixelPos, make_float4(viz, 0.0f));
 			out_SpecHitDist.write(pixelPos, make_float4(specHitDist));
@@ -1397,20 +1385,21 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 
 		out_HistoryLength.write(pixelPos, make_float4(historyLength / 255.0f, specularHistoryConfidence, 0.0f, 0.0f));
 	// ==================================================================
-	// _relaxSpecVmbPrepass (e55) — the specular virtual-motion production
+	// _relaxSpecVmbPrepass — the specular virtual-motion production
 	// chain split out of the TA mega-kernel. The TA kernel's compiled code
 	// provably computed different values for the same variable at different
 	// use sites (fetch UV collapsed toward screen center, hitDist 4.87 m vs
-	// >=35 m at the offset site, |dominantDir| ~2.5 — see doc section on
-	// e49-e54); five in-kernel workaround classes failed. This kernel is
-	// small/shallow enough to compile correctly; TA consumes the outputs
-	// below as plain textures, exactly like the (always-correct) SMB path.
+	// >=35 m at the offset site, |dominantDir| ~2.5); five in-kernel
+	// workaround classes failed. This kernel is small/shallow enough to
+	// compile correctly; TA consumes the outputs below as plain textures,
+	// exactly like the (always-correct) SMB path.
 	// ==================================================================
 	_relaxSpecVmbPrepass = device.compile<2>([&](
 		BufferVar<RelaxConstants> consts,
 		ImageFloat gIn_ViewZ,
 		ImageFloat gIn_Normal_Roughness,
 		ImageFloat gbuf_bary_motion,
+		ImageFloat gIn_PrevViewZ,
 		ImageFloat gIn_Spec,
 		ImageFloat gPrev_SpecHistory,
 		ImageFloat gPrev_SpecFastHistory,
@@ -1429,7 +1418,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 
 		UInt2 pixelPos = dispatch_id().xy();
 		auto c = consts.read(0u);
-		// Compile-time projection tag (§9 perf fix) — see the TA kernel above.
+		// Compile-time projection tag — see the TA kernel above.
 		const uint bakedProjection = _bakedProjection;
 		UInt rectW = cast<uint>(c.gRectSizeX);
 		UInt rectH = cast<uint>(c.gRectSizeY);
@@ -1441,32 +1430,31 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		// VMB output, so these pixels' outputs are dead — write the not-found
 		// defaults and skip the input reads entirely. Block-uniform (an 8x8
 		// block lies entirely inside one 16x16 tile), so the sync_block() in
-		// the smem preload below is never divergent.
-		$if(Expr{ gIn_Tiles.read(pixelPos >> 4u).x != 0.0f }) {
+		// the smem preload below is never divergent. The lookup is a pure
+		// function of block_id — provably uniform at the DXIL level (a
+		// per-thread lookup before a group barrier is UB territory).
+		UInt2 gid = block_id().xy();
+		UInt2 blockTilePos = make_uint2((gid.x * 8u) >> 4u, (gid.y * 8u) >> 4u);
+		$if(Expr{ gIn_Tiles.read(blockTilePos).x != 0.0f }) {
 			out_Info.write(pixelPos, make_float4(0.0f));
 			out_Info2.write(pixelPos, make_float4(0.0f));
 			$return();
 		};
 
 		//----------------------------------------------------------------------
-		// Shared-memory preload for the 3x3 scan (NR smem tile + hit-dist tile),
-		// same pattern as the TA kernel / the removed HitDistReconstruct pass:
-		// 8x8 block + 1px halo = 10x10 cells, cooperatively loaded by 64
-		// threads in 2 stages. Replaces 8 direct gIn_Normal_Roughness + 8
-		// gIn_Spec reads per pixel (~6x fewer global loads). Tile cells are
-		// edge-clamped exactly like the former per-tap clamp() calls, so the
-		// sampled values are bit-identical. Placed before the (divergent)
-		// sky-pixel early-out so the barrier is uniform, as in TA.
+		// Shared-memory preload for the 3x3 scan (NR smem tile + hit-dist
+		// tile), same pattern as the TA kernel. Tile cells are edge-clamped,
+		// so the sampled values are bit-identical. Placed before the
+		// (divergent) sky-pixel early-out so the barrier is uniform, as in TA.
 		//----------------------------------------------------------------------
 		constexpr uint B = 8u;
-		constexpr uint T = B + 2u;           // 10
-		constexpr uint TILE_TOTAL = T * T;   // 100
-		constexpr uint BLOCK_TOTAL = B * B;  // 64
+		constexpr uint T = B + 2u;
+		constexpr uint TILE_TOTAL = T * T;
+		constexpr uint BLOCK_TOTAL = B * B;
 
-		UInt2 gid = block_id().xy();
 		UInt flat_tid = (pixelPos.x % B) + (pixelPos.y % B) * B;
 
-		// R3 wave/smem pass: vector nr tile (see the TA kernel above — same
+		// Vector nr tile (see the TA kernel above — same
 		// footprint/values, 1 vector op per cell instead of 4, conflict-free).
 		Shared<float4> nrTile(TILE_TOTAL);
 		Shared<float> hdTile(TILE_TOTAL);
@@ -1489,10 +1477,26 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		};
 		sync_block();
 
-		Float currentViewZ = luisa::compute::abs(gIn_ViewZ.read(pixelPos).x);
-		Float specHitDist = gIn_Spec.read(pixelPos).w;
+		// Out-of-rect threads: an OOB thread's output writes are discarded
+		// by hardware anyway — skip the dead VMB math and texture traffic
+		// after the (uniform) barrier, the same shape as every sibling SMEM
+		// kernel's bounds gate.
+		$if(pixelPos.x >= rectW | pixelPos.y >= rectH) {
+			$return();
+		};
 
-		// Checkerboard hit-dist fill (replicates the TA input stage).
+		// Center smem coord — hoisted above the checkerboard fill so the
+		// center/mirror hit-dist reads below can use the hd tile.
+		Int cx = cast<Int>(pixelPos.x) - cast<Int>(gid.x * B) + 1;
+		Int cy = cast<Int>(pixelPos.y) - cast<Int>(gid.y * B) + 1;
+		UInt cIdx = cast<UInt>(cx) + cast<UInt>(cy) * T;
+
+		Float currentViewZ = luisa::compute::abs(gIn_ViewZ.read(pixelPos).x);
+		// The center hit-dist comes from the block's own hdTile (preload
+		// wrote exactly this texel; dispatch is rect-sized so pixelPos is
+		// always in-rect) instead of a direct gIn_Spec re-fetch. Bit-exact.
+		Float specHitDist = hdTile.read(cIdx);
+
 		UInt cbField = c.gDiffCheckerboard;
 		Bool cbActive = (cbField == 0u) | (((pixelPos.x + pixelPos.y) & 1u) == (cbField & 1u));
 		$if(!cbActive) {
@@ -1506,8 +1510,23 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			Float ws = wL + wR;
 			$if(ws > 0.0f) {
 				Float invWs = 1.0f / ws;
-				Float hdL = gIn_Spec.read(make_uint2(nbLx, pixelPos.y)).w;
-				Float hdR = gIn_Spec.read(make_uint2(nbRx, pixelPos.y)).w;
+				// hdL/hdR from the hd tile where the neighbor is a true
+				// left/right cell (x in [1, W-2]); the two edge columns keep
+				// the direct mirror reads — the tile's clamped edge cells hold
+				// x=0/W-1, not the mirrored nbLx/nbRx, so a tile read there
+				// would NOT be value-identical.
+				Float hdL = def(0.0f);
+				Float hdR = def(0.0f);
+				$if(pixelPos.x > 0u) {
+					hdL = hdTile.read(cIdx - 1u);
+				} $else {
+					hdL = gIn_Spec.read(make_uint2(nbLx, pixelPos.y)).w;
+				};
+				$if(pixelPos.x < rectW - 1u) {
+					hdR = hdTile.read(cIdx + 1u);
+				} $else {
+					hdR = gIn_Spec.read(make_uint2(nbRx, pixelPos.y)).w;
+				};
 				specHitDist = (hdL * wL + hdR * wR) * invWs;
 			};
 		};
@@ -1520,18 +1539,12 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			$return();
 		};
 
-		Int cx = cast<Int>(pixelPos.x) - cast<Int>(gid.x * B) + 1;
-		Int cy = cast<Int>(pixelPos.y) - cast<Int>(gid.y * B) + 1;
-		UInt cIdx = cast<UInt>(cx) + cast<UInt>(cy) * T;
-
 		Float4 currentNormalRoughness = nrTile.read(cIdx);
 		Float3 currentNormal = norm3(currentNormalRoughness.xyz());
 		Float currentPackedNR = currentNormalRoughness.w;
 		Float currentMaterialID = luisa::compute::floor(currentPackedNR);
 		Float currentRoughness = currentPackedNR - currentMaterialID;
 
-		// 3x3: modified-roughness normal average + min hit-dist + curvature
-		// neighbor normals (smem reads).
 		Float3 currentNormalAvg = currentNormal;
 		Float minHitDist3x3 = ite(specHitDist > 0.0f & specHitDist < denoisingRange, specHitDist, 1e6f);
 		$for(dy, -1, 2) {
@@ -1547,8 +1560,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			};
 		};
 		currentNormalAvg = currentNormalAvg / 9.0f;
-		// Curvature neighbors (x+1,y) / (x,y+1) straight from the tile — same
-		// clamped cells the former loop-cached ite() selects produced.
 		UInt i10 = cast<UInt>(cx) + 1u + cast<UInt>(cy) * T;
 		UInt i01 = cast<UInt>(cx) + (cast<UInt>(cy) + 1u) * T;
 		Float3 n10_cached = norm3(nrTile.read(i10).xyz());
@@ -1562,7 +1573,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		Float2 pixelUv = (make_float2(pixelPos) + 0.5f) * rectSizeInv;
 		Float2 mv_raw = gbuf_bary_motion.read(pixelPos).zw();
 		Float2 prevUV = pixelUv + mv_raw * 0.5f;
-		// Equirect/cylindrical u wraps (see TA) — fold into [0,1).
 		if (bakedProjection == 1u | bakedProjection == 2u) {
 			prevUV.x = luisa::compute::fract(prevUV.x);
 		}
@@ -1595,6 +1605,19 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		Float3 camPosCurV = c.gCamPosCur.xyz();
 		auto prevClipMat = c.gWorldToClipPrev;
 
+		// NRD 2.5D: the surface's true previous-frame depth (distance
+		// metric, producer-written) and the prev-camera-relative position it
+		// reconstructs to through the hoisted prev basis — the Xprev anchor
+		// for the virtual-motion base below. Top-level local, fresh
+		// statement tree (CDSL discipline).
+		Float prevViewZStored = gIn_PrevViewZ.read(pixelPos).x;
+		Float3 prevPosPrevCamRel = def(make_float3(0.0f));
+		if (bakedProjection == 0u) {
+			prevPosPrevCamRel = prevViewZStored * (prevFwdV
+				+ prevRightV * (prevUV.x * 2.0f - 1.0f)
+				+ prevUpV * (prevUV.y * 2.0f - 1.0f));
+		}
+
 		Float3 prevCamRelativePos = currentWorldPos;
 		Float2 uvReprojPrev = def(make_float2(0.0f));
 		if (bakedProjection == 0u) {
@@ -1620,7 +1643,6 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		Float pixelSize = c.gUnproject * currentViewZ;
 		Float frustumSize = pixelSize * luisa::compute::min(rectSizePrev.x, rectSizePrev.y);
 
-		// VMB state (mirrors the TA promoted locals)
 		Float4 prevSpecVirtual = def(make_float4(0.0f));
 		Float3 prevSpecFastVirtual = def(make_float3(0.0f));
 		Float prevSpecFastVirtual_w = def(0.0f);
@@ -1638,20 +1660,18 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 		Float3 virtualWorldPos = def(make_float3(0.0f));
 
 		// ===== Virtual motion for specular — computed at TOP LEVEL =====
-		// CDSL-backend hazard (measured, mode-27 probe e49): every value produced
-		// or consumed inside the former deeply-nested $if(minHitDist3x3 ->
-		// $if(virtualValid) -> $if(allVMBTapsValid) block miscomputed at those
-		// program points while the identical math at top level stayed correct:
-		// the fetch UV collapsed toward screen center (prevUV_vmb ≈ 0.5 +
-		// 0.16·(pixel−0.5)), the in-block curvature read ~50x its true value
-		// (offset inflated 4-8x — the same 4x measured on e37), the tap depth
-		// reads returned the pixel's own texel, and the tap reconstruction sheared
-		// ∝ clipY along −C_cur (the rim band). Hoisting individual reads did NOT
-		// survive compilation (rematerialized in-block). The SMB fetch above has
-		// always been healthy at this depth — the VMB path now uses the same
-		// structure: branchless math at top level, ONE shallow $if for the fetch.
-		// (The former gate was vacuous anyway: minHitDist3x3 = ite(>0, s, 1e6) is
-		// never negative; it is folded into vmbFetch below.)
+		// CDSL-backend hazard (measured): every value produced or consumed
+		// inside a deeply-nested $if chain miscomputed at those program points
+		// while the identical math at top level stayed correct: the fetch UV
+		// collapsed toward screen center (prevUV_vmb ≈ 0.5 + 0.16·(pixel−0.5)),
+		// the in-block curvature read ~50x its true value (offset inflated
+		// 4-8x), the tap depth reads returned the pixel's own texel, and the
+		// tap reconstruction sheared ∝ clipY along −C_cur. Hoisting individual
+		// reads did NOT survive compilation (rematerialized in-block). The SMB
+		// fetch above has always been healthy at this depth — the VMB path
+		// uses the same structure: branchless math at top level, ONE shallow
+		// $if for the fetch. (A minHitDist3x3 > 0 gate would be vacuous
+		// anyway: ite(>0, s, 1e6) is never negative; folded into vmbFetch.)
 		// Two dominant-direction evaluations (NRD distinction):
 			// - RAW roughness drives GetXvirtual (the virtual motion position,
 			//   RELAX_TA:731/738/836) — feeding modified roughness here lets
@@ -1667,9 +1687,8 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				Float3 reflDir = luisa::compute::reflect(-V, currentNormal);
 				// NRD _NRD_GetSpecularDominantDirection (NRD.hlsli:447-453):
 				// D = normalize(lerp(N, R, dominantFactor)) — factor 1 = mirror
-				// direction, 0 = normal. The former lerp(reflDir, N, f) inverted the
-				// blend: at R=0.3 (f≈0.99) the "dominant" direction pointed along N,
-				// corrupting Oz and with it the curvature magnification on the fold.
+				// direction, 0 = normal (an inverted blend points the "dominant"
+				// direction along N and corrupts Oz / curvature magnification).
 				dominantDir = norm3(lerp(currentNormal, reflDir, dominanceFactorRaw));
 				dominanceFactor = evalDominanceFactor(currentRoughnessModified);
 
@@ -1684,7 +1703,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				// Neighbor positions via LINE-PLANE INTERSECTION with the center
 				// tangent plane (NRD TA:663-681), not the raw neighbor view-Z
 				// reconstruction: a constant ~1px baseline that ignores depth
-				// discontinuities behind the pixel (§8.4).
+				// discontinuities behind the pixel.
 				Float3 n10 = n10_cached;
 				Float3 n01 = n01_cached;
 
@@ -1740,7 +1759,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				deltaUvLenFixed *= 1.0f + edgeFix * (1.0f + c.gFramerateScale * dither);
 				Float2 motionUvHigh = pixelUv + deltaUvLenFixed * deltaDir * rectSizeInv;
 				Float2 rectSizeF = make_float2(cast<Float>(rectW), cast<Float>(rectH));
-				motionUvHigh = (floor(motionUvHigh * rectSizeF) + 0.5f) * rectSizeInv; // snap to pixel center
+				motionUvHigh = (floor(motionUvHigh * rectSizeF) + 0.5f) * rectSizeInv;
 
 					Bool uvHighInScreen = motionUvHigh.x >= 0.0f & motionUvHigh.x <= 1.0f
 						& motionUvHigh.y >= 0.0f & motionUvHigh.y <= 1.0f;
@@ -1800,9 +1819,8 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 			Float Oz = -luisa::compute::dot(currentNormal, reflectionRay);
 
 			// Full NRD offset: V * D.w * sign(mag) where D.w = dominance * |I|
-			// (elongated). The former code scaled the offset by the closeness
-			// factor and dropped the dominance term — under-moving every virtual
-			// position (§8.3 + N1).
+			// (elongated) — no closeness scaling, no dropped dominance term
+			// (either under-moves every virtual position).
 			auto virtualOffset = [&](Float curvIn) -> Float3 {
 				Float magL = 1.0f / (2.0f * curvIn * Oz - 1.0f);
 				Float silFL = 1.0f / (1.0f + luisa::compute::length(currentWorldPos)
@@ -1834,13 +1852,13 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 
 			// Virtual world position: surface-motion base + full offset along V.
 			// (NRD's closenessToSurface blends the base between Xprev and X; for a
-			// static world these coincide, so the blend degenerates — §8.3.
+			// static world these coincide, so the blend degenerates.
 			// silhouetteF — the prepass's own copy — folded into magL2/silFL2
 			// below; TA recomputes it from the transported curvature.)
-			// CDSL-workaround #5 (e53): the OFFSET VALUE is corrupted at this use
+			// CDSL-workaround #5: the OFFSET VALUE is corrupted at this use
 			// site while the identical lambda/probe reads are healthy elsewhere
-			// (e52: the projected virtual point exploded to |P| ≥ 17 m with a
-			// fold-flipping direction; e51: curvature/anchor/basis all healthy at
+			// (the projected virtual point exploded to |P| ≥ 17 m with a
+			// fold-flipping direction; curvature/anchor/basis all healthy at
 			// a probe site). The corruption follows the USE SITE, not the nesting
 			// depth — so the offset is re-spelled inline here (fresh codegen at
 			// this program point). Keep byte-identical math to virtualOffset().
@@ -1857,45 +1875,64 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				Float3 Il2 = tangent * (Ox2 * magL2) + bitangent * (Oy2 * magL2)
 					+ currentNormal * (Oz2 * magL2);
 				Float signL2 = ite(magL2 >= 0.0f, 1.0f, -1.0f);
-				// CDSL-workaround #6 (e57): the vector*scalar form above bound the
-				// WRONG 3-wide value at this site — the compiled offset behaved as
-				// dominantDir·|Il| (the reflection direction, off-ray) instead of
-				// V·|Il|·sign (on-ray). Componentwise products bind different ops;
-				// sign folded into the scalar.
-				Float offScale2 = signL2 * dominanceFactorRaw * luisa::compute::length(Il2);
-				Float3 off2 = make_float3(
-					V.x * offScale2,
-					V.y * offScale2,
-					V.z * offScale2);
-				// CDSL-workaround #7 (e59): the sum through the prevCamRelativePos
-				// ALIAS miscomputed at this site (e56: the projected input was a
-				// saturated dominantDir-like diagonal while e58 proved off2 itself
-				// is healthy on-ray). Build the sum componentwise from the original
-				// currentWorldPos — mathematically identical (the alias is a copy).
-				virtualWorldPos = make_float3(
-					currentWorldPos.x + off2.x,
-					currentWorldPos.y + off2.y,
-					currentWorldPos.z + off2.z);
+					// CDSL-workaround #6: the vector*scalar form above bound the
+					// WRONG 3-wide value at this site — the compiled offset behaved as
+					// dominantDir·|Il| (the reflection direction, off-ray) instead of
+					// V·|Il|·sign (on-ray). Componentwise products bind different ops;
+					// sign folded into the scalar.
+					Float offScale2 = signL2 * dominanceFactorRaw * luisa::compute::length(Il2);
+					Float3 off2 = make_float3(
+						V.x * offScale2,
+						V.y * offScale2,
+						V.z * offScale2);
+					// NRD 2.5D + GetXvirtual (Common.hlsli:439-444): the
+					// virtual-position BASE is a closenessToSurface blend between
+					// Xprev and X — "if the virtual position is close to the
+					// surface due to focusing, better to replace current position
+					// with previous position because surface motion is known".
+					// Blend in the CURRENT-camera-relative frame (NRD's Xprev is
+					// P_prev - C_cur); engine Xprev = prevPosPrevCamRel + C_prev -
+					// C_cur via the hoisted locals. closeness = D.w / (hitDist+eps)
+					// with D.w = dominance·|I| = the offset magnitude. Pano keeps
+					// base = currentWorldPos exactly (VMB is gated off there
+					// anyway).
+					Float3 vmbBase2 = currentWorldPos;
+					if (bakedProjection == 0u) {
+						Float closeness2 = luisa::compute::saturate(
+							dominanceFactorRaw * luisa::compute::length(Il2)
+								/ (hitDist + 1e-6f));
+						vmbBase2 = lerp(
+							prevPosPrevCamRel + camPosPrevV - camPosCurV,
+							currentWorldPos, closeness2);
+					}
+					// CDSL-workaround #7: the sum through the prevCamRelativePos
+					// ALIAS miscomputed at this site while off2 itself is healthy
+					// on-ray. Build the sum componentwise from the original
+					// base — mathematically identical (the alias is a copy).
+					virtualWorldPos = make_float3(
+						vmbBase2.x + off2.x,
+						vmbBase2.y + off2.y,
+						vmbBase2.z + off2.z);
 
-				// CDSL-workaround #8 (e60→e62): the projection FOLDED INTO THIS
-				// BLOCK as ONE EXPRESSION with no named intermediate for the
-				// point. Rationale: e59's mode-15 measured the fetch UV collapsed
-				// to ≈ projecting THE CAMERA POSITION (uv ≈ (0.50, 0.52) = uv(C))
-				// even though off2 was proven on-ray — i.e. the assigned
-				// `virtualWorldPos` read back as its def() (0,0,0) at the
-				// consumption site. A single expression tree gives the
-				// variable no lifetime across statements to break.
-				Float4 virtualClipPos = c.gWorldToClipPrev * make_float4(
-					currentWorldPos.x + off2.x + c.gCamPosCur.x,
-					currentWorldPos.y + off2.y + c.gCamPosCur.y,
-					currentWorldPos.z + off2.z + c.gCamPosCur.z,
-					1.0f);
+					// CDSL-workaround #8: the projection FOLDED INTO THIS
+					// BLOCK as ONE EXPRESSION with no named intermediate for the
+					// point. Rationale: the fetch UV was measured collapsed to
+					// ≈ projecting THE CAMERA POSITION (uv ≈ (0.50, 0.52) = uv(C))
+					// even though off2 was on-ray — i.e. the assigned
+					// `virtualWorldPos` read back as its def() (0,0,0) at the
+					// consumption site. A single expression tree gives the
+					// variable no lifetime across statements to break.
+					Float4 virtualClipPos = c.gWorldToClipPrev * make_float4(
+						vmbBase2.x + off2.x + c.gCamPosCur.x,
+						vmbBase2.y + off2.y + c.gCamPosCur.y,
+						vmbBase2.z + off2.z + c.gCamPosCur.z,
+						1.0f);
 				Float invW = 1.0f / luisa::compute::max(
 					luisa::compute::abs(virtualClipPos.w), 1e-6f);
 				prevUV_vmb = virtualClipPos.xy() * invW * luisa::make_float2(0.5f, 0.5f)
 					+ luisa::make_float2(0.5f, 0.5f);
 #if NT_DEBUG_VIZ
-				// e61 MATRIX SANITY — project 3 synthetic points through
+				// MATRIX SANITY — project 3 synthetic points through
 				// c.gWorldToClipPrev IN THIS BLOCK (pixel-independent constants):
 				//   P0 = C + fwd*10              → uv MUST be (0.5, 0.5)
 				//   P1 = P0 + rightVec*10        → uv.x MUST be 1.0
@@ -1923,10 +1960,9 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 #endif
 				};
 
-			// Non-perspective: VMB virtual points project through the pinhole
-			// matrix path below; rather than re-derive it analytically inside
-			// this CDSL-sensitive block (see the workaround log), specular
-			// falls back to surface-motion reprojection (NRD's own fallback).
+			// Non-perspective: rather than re-derive the pinhole matrix path
+			// analytically inside this CDSL-sensitive block, specular falls
+			// back to surface-motion reprojection (NRD's own fallback).
 			Bool virtualValid = prevUV_vmb.x >= 0.0f & prevUV_vmb.x <= 1.0f
 				& prevUV_vmb.y >= 0.0f & prevUV_vmb.y <= 1.0f;
 			if (bakedProjection != 0u) {
@@ -1964,8 +2000,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				// C_prev = (gCamPosCur − gCameraDelta), world axes both sides — the
 				// plane distance is then exact for any rigid camera motion. The up
 				// term carries the engine-wide "−up·clipY" convention (Y-down uv ->
-				// clipY = −NDC_y); the former "+" mirrored the taps vertically and
-				// made co-planar taps fail off the center row (the rim band).
+				// clipY = −NDC_y).
 				Float vmbThresh = luisa::compute::max(c.gDisocclusionThreshold * currentViewZ - 1e-4f, 0.0f);
 				Float curMatClampedVMB = luisa::compute::max(currentMaterialID, c.gSpecMinMaterial);
 
@@ -2007,9 +2042,7 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 				// NRD TA:351 — the VMB footprint is valid ONLY if ALL 4 taps are
 				// valid. Partial footprints fetch history across hit-distance /
 				// luminance discontinuities (the old highlight position) with
-				// near-full local weight — the displaced-copy chain of the zigzag
-				// (RC1). The old "black ring at the accept/reject boundary" is
-				// handled by NRD's own smooth confidence factors instead.
+				// near-full local weight (a displaced-copy chain).
 				Bool allVMBTapsValid = vValid00 & vValid10 & vValid01 & vValid11;
 				Bool vmbFetch = (minHitDist3x3 >= 0.0f) & virtualValid & allVMBTapsValid;
 				virtualReprojectionFound = vmbFetch;
@@ -2034,10 +2067,10 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 
 					// NRD TA:340-346 — normal/roughness for the VMB gates and the
 					// slow hit-dist history are sampled BILINEARLY at the virtual UV
-					// (the former nearest-tap read added per-pixel gate noise on the
-					// 1px VMB boundaries, N5). Roughness is blended per-tap in
-					// unpacked form — the packed matID.roughness float must not be
-					// filtered across integer boundaries.
+					// (a nearest-tap read adds per-pixel gate noise on the 1px VMB
+					// boundaries). Roughness is blended per-tap in unpacked form —
+					// the packed matID.roughness float must not be filtered across
+					// integer boundaries.
 					prevNormalRoughnessVMBPacked = vnr00 * vcw.x + vnr10 * vcw.y + vnr01 * vcw.z + vnr11 * vcw.w;
 					prevRoughnessVMB = luisa::compute::fract(vnr00.w) * vcw.x
 						+ luisa::compute::fract(vnr10.w) * vcw.y
@@ -2055,25 +2088,30 @@ void RelaxDenoiser::compileHitAndTemporal(Device& device) {
 					// majority) failed-VMB pixels.
 					out_FetchA.write(pixelPos, prevSpecVirtual);
 					out_FetchB.write(pixelPos, make_float4(prevSpecFastVirtual, prevSpecFastVirtual_w));
-					// FetchC.w = prevReflectionHitTVMB (the former Info3.x slot).
+					// FetchC.w = prevReflectionHitTVMB.
 					out_FetchC.write(pixelPos, make_float4(
 						prevNormalRoughnessVMBPacked.xyz(), prevReflectionHitTVMB));
+					// P24a: Info joined the found-only outputs — TA reads it only
+					// inside the same found-gate (found implies this frame's
+					// write: virtualReprojectionFound = vmbFetch), and its
+					// not-found path uses def() defaults, so a stale/absent
+					// Info is never observed.
+					out_Info.write(pixelPos, make_float4(prevUV_vmb.x, prevUV_vmb.y, curvature,
+						luisa::compute::length(virtualWorldPos)));
 				};
-				// (former $if(virtualValid) / $if(minHitDist3x3) closers removed —
 
 		// --- Outputs (TA consumes these as plain textures) ---
-		// Info/Info2 are always written; .w = |virtualWorldPos| (vwpLength),
-		// consumed by TA's Stage-2 lobe-radius test. silhouetteF is no longer
+		// P24a: Info is written only for found pixels (inside the vmbFetch
+		// gate above — TA reads it only there); Info2 is always written.
+		// Info.w = |virtualWorldPos| (vwpLength), consumed by TA's Stage-2
+		// lobe-radius test. silhouetteF is NOT
 		// transported — TA recomputes it bit-exactly from curvature + its own
-		// currentWorldPos/NoV. Info2.z likewise transports the prepass's
-		// hitDist (the min-3x3 value TA's own 3x3 scan used to recompute via
-		// 8 direct gIn_Spec reads — identical by construction, see TA);
-		// dominanceFactorRaw is NOT transported — TA recomputes it from its
-		// own currentRoughness/NoV (upstream-faithful: NRD evaluates the
-		// dominant factor inside TA), and it stays a prepass local feeding
-		// dominantDir and the virtual-offset lambdas below.
-		out_Info.write(pixelPos, make_float4(prevUV_vmb.x, prevUV_vmb.y, curvature,
-			luisa::compute::length(virtualWorldPos)));
+		// currentWorldPos/NoV. Info2.z transports the prepass's hitDist
+		// (the min-3x3 value, identical by construction to TA's own 3x3
+		// scan, see TA); dominanceFactorRaw is NOT transported — TA
+		// recomputes it from its own currentRoughness/NoV (upstream-faithful:
+		// NRD evaluates the dominant factor inside TA), and it stays a
+		// prepass local feeding dominantDir and the virtual-offset lambdas.
 		out_Info2.write(pixelPos, make_float4(
 			ite(virtualReprojectionFound, 1.0f, 0.0f), dominanceFactor, hitDist, prevRoughnessVMB));
 	});

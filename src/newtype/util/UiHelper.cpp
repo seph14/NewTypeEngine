@@ -1,3 +1,6 @@
+// DxPresent.h must precede the first Windows/D3D header pull (it raises
+// _WIN32_WINNT/NTDDI_VERSION for wrl/client.h) and pulls Cinder before Luisa.
+#include "newtype/core/DxPresent.h"
 #include "newtype/util/UiHelper.h"
 #include "cinder/CinderImGui.h"
 #include "cinder/Log.h"
@@ -19,10 +22,10 @@ namespace util {
 namespace {
 
 // CinderImGui's DX12 backend owns a 64-slot shader-visible SRV heap:
-// slot 0 = font atlas (legacy single descriptor), slot 1 = the per-frame
-// background blit (DxPresent), slots 2..63 are free for user textures.
-constexpr UINT kFirstUserSlot = 2u;
-constexpr UINT kHeapSlots     = 64u;
+// slot 0 = font atlas, slots 1..MaxFrameCount = DxPresent's per-back-buffer
+// background blit, slots kFirstUserSrvSlot..63 = user textures (UiHelper).
+constexpr UINT kFirstUserSlot = core::DxPresent::kFirstUserSrvSlot;
+constexpr UINT kHeapSlots     = core::DxPresent::kImGuiSrvHeapSlots;
 
 UINT next_srv_slot() {
     // Round-robin without per-frame reset: descriptors are only dereferenced
@@ -109,7 +112,7 @@ ImVec2 resolve_size(const luisa::float2& size, const luisa::uint2& px) {
     return ImVec2(w, h);
 }
 
-} // namespace
+}
 
 bool ui_image(luisa::compute::Image<float>& tex, luisa::float2 size, bool border) {
     if (!ImGui::IsUsingD3D12()) {

@@ -2,20 +2,21 @@
 
 //==============================================================================
 // TetCageGeometry — runtime half of the tetrahedral-cage pipeline
-// (docs/tetrahedral-cage-prototype.md, Stage 2)
 //
-// A .tetcage file (built offline by tools/tet_cage) holds a rest-pose mesh
-// dissected into per-tet "piece" micro-meshes plus the lattice ("cage") the
-// pieces were cut from. This class registers every piece as a MeshShape
-// prototype — one static, immutable BLAS, shared by every copy — and creates
-// one TLAS instance per tet per copy.
+// A .tetcage file (built offline by NTEngine_Toolings/TetCage) holds a
+// rest-pose mesh dissected into per-tet "piece" micro-meshes plus the
+// lattice ("cage") the pieces were cut from. This class registers every
+// piece as a MeshShape prototype — one static, immutable BLAS, shared by
+// every copy — and creates one TLAS instance per tet per copy.
 //
-// Per frame a user-supplied deform shader (a core::ShaderManager id, see
-// set_deform_shader_id) animates the cage vertices on the GPU, and the
-// engine derives each tet's rest→animated affine map from its 4 cage
-// corners on the DEVICE (TetSolve kernel — no readback):
+// Piece vertices are normalized to REST-TET-LOCAL space (p_rest - r0) at
+// load time for both the v1 and v2 formats; per frame a user-supplied deform
+// shader (a core::ShaderManager id, see set_deform_shader_id) animates the
+// cage vertices on the GPU, and the engine derives each tet's rest→animated
+// affine map from its 4 cage corners on the DEVICE (TetSolve kernel — no
+// readback):
 //
-//     M = [a1-a0, a2-a0, a3-a0] · [r1-r0, r2-r0, r3-r0]⁻¹,  t = a0 - M·r0
+//     M = [a1-a0, a2-a0, a3-a0] · [r1-r0, r2-r0, r3-r0]⁻¹,  t = a0
 //
 // The kernel writes world = copyWorld · [M|t] straight into the engine
 // instance-transform buffer; the TLAS copies the registered rows from that
@@ -82,12 +83,13 @@ struct newtype::scene::TetCageSolveRow {
 LUISA_STRUCT(newtype::scene::TetCageSolveRow,
              cage_verts, anim_base, rest_idx, copy_idx, tlas_row) {};
 
-/// Copy-independent half of the affine solve (precomputed by load()).
+/// Copy-independent half of the affine solve (precomputed by load()). Piece
+/// vertices are rest-tet-local (p_rest - r0), so the solve needs only the
+/// inverse edge matrix — the translation IS the animated cage corner a0.
 struct newtype::scene::TetCageRestFrame {
-    luisa::float3 r0;        // rest cage vert 0
     luisa::float3 rin[3];    // columns of [r1-r0, r2-r0, r3-r0]⁻¹
 };
-LUISA_STRUCT(newtype::scene::TetCageRestFrame, r0, rin) {};
+LUISA_STRUCT(newtype::scene::TetCageRestFrame, rin) {};
 
 namespace newtype::scene {
 
@@ -104,7 +106,9 @@ public:
         uint32_t tri_start = 0, tri_count = 0;
 
         // Precomputed rest-frame affine data (filled by load(), not on disk):
-        // r0 = rest cage vert 0, rinv[j] = column j of [r1-r0, r2-r0, r3-r0]⁻¹.
+        // r0 = rest cage vert 0 (rest-pose instance seeding only — piece
+        // vertices are stored rest-tet-local, so the solve never reads it),
+        // rinv[j] = column j of [r1-r0, r2-r0, r3-r0]⁻¹.
         luisa::float3 r0 = luisa::make_float3(0.f);
         luisa::float3 rinv[3] = {
             luisa::make_float3(1.f, 0.f, 0.f),
@@ -113,7 +117,7 @@ public:
     };
 
     /// Below this |det| an animated tet is considered collapsed; its previous
-    /// instance matrix is kept for the frame instead (plan's degenerate guard).
+    /// instance matrix is kept for the frame instead.
     static constexpr float kMinDet = 1e-9f;
 
 public:
@@ -124,7 +128,7 @@ public:
         return luisa::make_unique<TetCageGeometry>(device);
     }
 
-    /// Parse a .tetcage v1 file. Logs and returns false on any mismatch.
+    /// Parse a .tetcage v1 or v2 file. Logs and returns false on any mismatch.
     bool load(const std::filesystem::path &path) noexcept;
 
     /// Queue an animated copy (call before build()). The world transform is
@@ -162,8 +166,10 @@ public:
 
     /// Set one copy's deform state (consumed by the deform shader; opaque to
     /// the engine — the wind sample reads params[0] as (time, strength, freq,
-    /// unused)). Pre-build calls seed the initial state; post-build calls
-    /// upload the row on the next update().
+    /// unused), the built-in keyframe-lerp mode reads it as (time s, loop
+    /// mode 0 wrap / 1 clamp / 2 pingpong, per-copy phase stride s, speed
+    /// multiplier with 0 meaning 1.0)). Pre-build calls seed the initial
+    /// state; post-build calls upload the row on the next update().
     void set_deform_state(uint copy, const TetCageDeformState &state) noexcept;
 
     /// Set every copy's deform state to the same value. Post-build this is
@@ -175,10 +181,9 @@ public:
     /// Bake the pose defined by the current deform states into the INITIAL
     /// instance matrices (call after the states + shader id, before build()).
     /// The deformed pose then ships with the first instance-buffer upload and
-    /// no per-frame transform writes happen — used to separate
-    /// affine/serialization errors from upload-churn artifacts
-    /// (docs/tlas_wrong_blas_binding.md). Requires a deform shader id;
-    /// otherwise the rest pose is baked.
+    /// no per-frame transform writes happen — a validation aid that
+    /// separates affine/serialization errors from upload-churn artifacts.
+    /// Requires a deform shader id; otherwise the rest pose is baked.
     void bake_initial_pose() noexcept;
 
     /// Register all pieces as prototypes and create one TLAS instance per tet
@@ -208,12 +213,6 @@ public:
     /// animating (frozen/settled).
     void settle(core::Pipeline &pipeline) noexcept;
 
-    //==========================================================================
-    // Procedural comparison reference — REMOVED. TetCageGeometry runs entirely
-    // in the TLAS line; A/B comparison against the type-3 procedural deform
-    // path is scene-side wiring now (see src/tests/TetCageScene.cpp).
-    //==========================================================================
-
     /// Toggle one copy's instances (all its tets).
     void set_copy_visible(core::Pipeline &pipeline, uint copy, bool visible) noexcept;
     /// Toggle every copy.
@@ -239,6 +238,12 @@ public:
     [[nodiscard]] uint cage_vertex_count() const noexcept {
         return static_cast<uint>(_restCage.size());
     }
+    /// Baked keyframes (v2 kFlagHasKeyframes): key i = source frame i, played
+    /// at fps() through the built-in lerp kernel. Loop mode / phase stride /
+    /// speed ride in TetCageDeformState params[0].yzw (see update()).
+    [[nodiscard]] uint frame_count() const noexcept { return _frameCount; }
+    [[nodiscard]] float fps() const noexcept { return _fps; }
+    [[nodiscard]] bool has_keyframes() const noexcept { return _frameCount != 0u; }
     /// Total TLAS instances = copies × pieces.
     [[nodiscard]] uint instance_count() const noexcept {
         return static_cast<uint>(_instanceIds.size());
@@ -256,9 +261,16 @@ public:
     }
 
 private:
+    /// "Is animating" predicate driving every deform gate (state setters,
+    /// buffer creation, GPU-path setup, dispatch_deform, update): a custom
+    /// deform shader takes precedence, then the built-in keyframe-lerp mode,
+    /// then the static rest pose.
+    bool animating() const noexcept { return _deformShader.is_set() || has_keyframes(); }
+
     Device &_device;
     bool _built = false;
     uint _pieceCount = 0u;
+    bool _hasTangents = false;                  // v2 kFlagHasTangents
 
     // Cage + piece soup (rest pose)
     luisa::vector<luisa::float3> _restCage;
@@ -268,11 +280,18 @@ private:
     luisa::float3 _restMin = luisa::make_float3(0.f);
     luisa::float3 _restMax = luisa::make_float3(0.f);
 
-    // Copies
+    // v2 baked keyframes (host copy; frame-major, key i = source frame i).
+    // Parsed by load(); playback wiring lands with Stage 3.
+    uint32_t _frameCount = 0u;
+    float _fps = 24.f;
+    luisa::vector<luisa::float3> _keyframes;
+
     luisa::vector<luisa::float4x4> _copyWorld;
     luisa::vector<ShapeId> _instanceIds;        // copy × tetCount + tet; kInvalidShapeId for skipped pieces
 
-    // Deform shader + per-copy state (ShaderManager handle; unset = rest pose)
+    // Deform shader + per-copy state (ShaderManager handle; unset = rest pose
+    // or, for a v2 file with baked keyframes, the built-in keyframe-lerp mode
+    // below — a registered shader keeps precedence over keyframes).
     core::ShaderHandle<2,
         compute::Buffer<luisa::float3>,
         compute::Buffer<luisa::float3>,
@@ -286,10 +305,22 @@ private:
     compute::Buffer<luisa::float3> _animCageBuffer;          // shader output, [copies × cageVertCount]
     compute::Buffer<TetCageDeformState> _cageStateBuffer;
 
-    // GPU solve path (docs/TLAS-instance-transform-updates.md Part 3): one
-    // thread per solve row composes the per-tet affine on the device and
-    // writes the engine instance-transform buffers directly; Geometry hands
-    // the TLAS build a device-side copy source for those rows.
+    // Built-in keyframe playback: the v2 keyframe array lives in
+    // _keyframeBuffer; _keyframeLerpShader writes the per-copy lerped cage
+    // into _animCageBuffer (same contract the wind shader fulfils). In
+    // keyframe mode params[0] is (time s, loop mode 0 wrap / 1 clamp /
+    // 2 pingpong, per-copy phase stride s, speed x — 0 means 1.0).
+    compute::Buffer<luisa::float3> _keyframeBuffer;
+    compute::Shader<2,
+        compute::Buffer<luisa::float3>,          // r:  baked keyframes
+        compute::Buffer<luisa::float3>,          // rw: animated cage verts
+        compute::Buffer<TetCageDeformState>      // r:  per-copy playback state
+    > _keyframeLerpShader;
+
+    // GPU solve path: one thread per solve row composes the per-tet affine
+    // on the device and writes the engine instance-transform buffers
+    // directly; Geometry hands the TLAS build a device-side copy source for
+    // those rows.
     bool _gpuPathWanted = false;   // registered at build (or CPU path forced)
     bool _gpuPathActive = false;   // registration alive; solve rows resolved
     uint _gpuTopologyGeneration = ~0u;
@@ -317,6 +348,15 @@ private:
     /// instance-transform buffers and mark the GPU rows dirty.
     void dispatch_tet_solve(core::Pipeline &pipeline) noexcept;
 
+    /// Compile the built-in keyframe-lerp kernel (engine-internal, like
+    /// _tetSolveShader — not a ShaderManager customization point).
+    void compile_keyframe_lerp_shader(uint copy_count) noexcept;
+
+    /// Dispatch the deform WORK for one frame: the registered wind shader, or
+    /// the built-in keyframe lerp when no shader is set. No readback — the
+    /// GPU solve path consumes _animCageBuffer on the device.
+    void dispatch_deform_dispatch(Stream &stream) noexcept;
+
     // Scratch (reused across frames): host copy of _animCageBuffer
     luisa::vector<luisa::float3> _animCage;
 
@@ -328,4 +368,4 @@ private:
     float _lastUpdateMs = 0.f;
 };
 
-} // namespace newtype::scene
+}

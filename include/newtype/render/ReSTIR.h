@@ -44,19 +44,38 @@ struct PresampledCandidate {
     uint  light_idx;       // Emissive triangle index (~0u if invalid, kEnvLightSentinel for env)
     float bary_u;          // Barycentric u on light triangle (or envmap u)
     float bary_v;          // Barycentric v on light triangle (or envmap v)
-    float inv_source_pdf;  // 1.0 / source_pdf
+    float inv_source_pdf;
     // Bary-interpolated world-space emitter point, precomputed at presample
-    // time (perf review R2 item 3; RTXDI RisLightDataBuffer pattern — the
-    // candidate loop's hottest path skips its per-pixel-per-candidate
-    // triangle_vertices read). Unused for env entries (zero). Formula order
-    // matches the former consumer exactly: bary_u*v0 + bary_v*v1 + (1-u-v)*v2.
+    // time (RTXDI RisLightDataBuffer pattern — the candidate loop's hottest
+    // path skips its per-pixel-per-candidate triangle_vertices read).
+    // Unused for env entries (zero).
     float3 light_point;
 };
 // luisa::float3 is alignas(16)/sizeof(12), so the 28B of fields round the
 // stride to 32B — same per-entry cost as RTXDI's 2×uint4 compact light copy.
 static_assert(sizeof(PresampledCandidate) == 32u);
 
-} // namespace newtype::render
+// Env presample pool entry (P20b): carries the world direction and the raw
+// texel radiance the candidate arm used to rebuild per candidate —
+// uv_to_direction (rotation mat-vec + trig) plus sample_envmap_bilinear
+// (four envmap.reads that reduce to one texel at a texel centre). dir is
+// what sample_envmap_cdf already computed; radiance is the CDF texel,
+// unexposed (exposure is a per-frame launch argument and the pool is
+// dirty-gated, so it cannot be baked). packed_uv holds the CDF texel
+// (col | row << 16) so the reservoir uv is rebuilt with the two texel-centre
+// expressions sample_envmap_cdf used — the reservoir stores the same uv
+// bits as before. 48 B, not 32 — luisa::float3 is 16-byte aligned, so two
+// float3 members cannot share a 32-byte stride; the extra 16 B per entry is
+// pool traffic (L2-resident) and it replaces scattered envmap reads.
+struct PresampledEnvCandidate {
+    uint   packed_uv;
+    float  inv_source_pdf;
+    float3 dir;
+    float3 radiance;
+};
+static_assert(sizeof(PresampledEnvCandidate) == 48u);
+
+}
 
 //==============================================================================
 // DSL Struct Registration
@@ -131,7 +150,6 @@ LUISA_STRUCT(newtype::render::Reservoir, light_idx, w_sum, target_pdf, light_bar
     // Derived helpers
     //-----------------------------------------------------------------------
 
-    /// Reservoir weight W = w_sum / (M * target_pdf)
     [[nodiscard]] auto weight() const noexcept {
         auto Mv = M();
         return ite(Mv > 0u & target_pdf > 1e-8f,
@@ -139,7 +157,6 @@ LUISA_STRUCT(newtype::render::Reservoir, light_idx, w_sum, target_pdf, light_bar
                    0.0f);
     }
 
-    /// Valid if at least one candidate was considered
     [[nodiscard]] auto is_valid() const noexcept {
         return M() > 0u;
     }
@@ -151,3 +168,5 @@ LUISA_STRUCT(newtype::render::PresampledCandidate, light_idx, bary_u, bary_v, in
         return light_idx != ~0u;
     }
 };
+
+LUISA_STRUCT(newtype::render::PresampledEnvCandidate, packed_uv, inv_source_pdf, dir, radiance) {};

@@ -131,8 +131,8 @@ bool VideoDecoderD3D11::_open_hardware_nv12(std::filesystem::path const& path,
         CI_LOG_E("MFCreateAttributes failed: hr=0x" << std::hex << hr);
         return false;
     }
-    // HW decode path: DXVA enabled, no video processing (decoder's native NV12
-    // output is what we want; Phase 3 handles conversion to RGBA8).
+        // HW decode path: DXVA enabled, no video processing (decoder's native NV12
+        // output is what we want; the video processor handles conversion to RGBA8).
     attr->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, _dxgiManager);
     attr->SetUINT32(MF_SOURCE_READER_DISABLE_DXVA, FALSE);
     attr->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, FALSE);
@@ -160,9 +160,9 @@ bool VideoDecoderD3D11::_open_hardware_nv12(std::filesystem::path const& path,
 
 bool VideoDecoderD3D11::_create_d3d11_device_on_luid(ID3D12Device* luisaDevice,
                                                       IDXGIAdapter1** outAdapter) {
-    // Find the DXGI adapter backing the Luisa D3D12 device. If D3D11 and D3D12
-    // land on different physical adapters, OpenSharedHandle1 in Phase 4+ will
-    // silently produce garbage — this is the highest-severity risk per the plan.
+        // Find the DXGI adapter backing the Luisa D3D12 device. If D3D11 and
+        // D3D12 land on different physical adapters, OpenSharedHandle1 will
+        // silently produce garbage.
     ComPtr<IDXGIFactory4> factory;
     HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
     if (FAILED(hr)) {
@@ -382,7 +382,6 @@ bool VideoDecoderD3D11::_init_video_processor() {
         _internalView[i] = outputView.Detach();
     }
 
-    // Same desc + shared flags for the cross-API texture.
     rgba8Desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
                           D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
     ComPtr<ID3D11Texture2D> rgba8Tex;
@@ -476,13 +475,11 @@ bool VideoDecoderD3D11::_init_video_processor() {
     videoContext->VideoProcessorSetStreamFrameFormat(
         vp.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
 
-    // Set source/target rects once at init — full frame, no scaling.
     RECT const fullRect{ 0, 0, static_cast<LONG>(_width), static_cast<LONG>(_height) };
     videoContext->VideoProcessorSetStreamSourceRect (vp.Get(), 0, TRUE, &fullRect);
     videoContext->VideoProcessorSetStreamDestRect    (vp.Get(), 0, TRUE, &fullRect);
     videoContext->VideoProcessorSetOutputTargetRect  (vp.Get(), TRUE, &fullRect);
 
-    // Default output rate (no frame rate conversion).
     videoContext->VideoProcessorSetStreamOutputRate(
         vp.Get(), 0, D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL, FALSE, nullptr);
 
@@ -537,11 +534,11 @@ bool VideoDecoderD3D11::_blt_nv12_to_internal() {
         return false;
     }
 
-    // NV12 multi-array subresource layout in D3D11 is NOT interleaved:
-    //   subresource 0 .. N-1   = Y planes of array slices 0 .. N-1
-    //   subresource N .. 2N-1  = UV planes of array slices 0 .. N-1
-    // The interleaved (Y0, UV0, Y1, UV1, ...) assumption produces a solid-green
-    // image because we end up reading the wrong subresources.
+        // NV12 multi-array subresource layout in D3D11 is NOT interleaved:
+        //   subresource 0 .. N-1   = Y planes of array slices 0 .. N-1
+        //   subresource N .. 2N-1  = UV planes of array slices 0 .. N-1
+        // An interleaved (Y0, UV0, Y1, UV1, ...) assumption reads the wrong
+        // subresources.
     UINT const srcYSub  = _hwSubresourceIndex;
     UINT const srcUVSub = _hwSubresourceIndex + srcDesc.ArraySize;
 
@@ -575,14 +572,13 @@ bool VideoDecoderD3D11::_blt_nv12_to_internal() {
 }
 
 bool VideoDecoderD3D11::publish_frame_to_shared(uint32_t internalSlot) {
-    if (_mode != Mode::HardwareNV12 || !_rgba8Texture) return true;  // CPU mode: nothing shared
+    if (_mode != Mode::HardwareNV12 || !_rgba8Texture) return true;
     if (internalSlot >= _internalTex.size() || !_internalTex[internalSlot]) return false;
 
-    // Promote to the shared texture under keyed mutex. Phase 4 uses key 0 on
-    // both sides (D3D11 producer and D3D12 consumer) — simpler than the
-    // 0/1 producer/consumer split, which requires both sides to participate
-    // every frame or deadlock. Phase 6 will revisit if we need stricter
-    // producer/consumer phasing.
+        // Promote to the shared texture under keyed mutex. Key 0 is used on
+        // both sides (D3D11 producer and D3D12 consumer) — simpler than the 0/1
+        // producer/consumer split, which requires both sides to participate
+        // every frame or deadlock.
     if (_keyedMutex) _keyedMutex->AcquireSync(0, INFINITE);
     _d3d11Context->CopyResource(_rgba8Texture, _internalTex[internalSlot]);
     _d3d11Context->Flush();
@@ -594,7 +590,6 @@ bool VideoDecoderD3D11::publish_frame_to_shared(uint32_t internalSlot) {
         _d3d11Context->End(_gpuDoneQuery);
         BOOL done = FALSE;
         while (_d3d11Context->GetData(_gpuDoneQuery, &done, sizeof(done), 0) == S_FALSE) {
-            // spin until GPU completes the queued CopyResource
         }
     }
 
@@ -619,7 +614,6 @@ bool VideoDecoderD3D11::readback_rgba8_to_cpu(std::vector<uint8_t>& outPixels,
         return false;
     }
 
-    // Lazily create / re-create the staging texture on dimension changes.
     if (!_stagingTexture || _stagingWidth != _width || _stagingHeight != _height) {
         D3D11_TEXTURE2D_DESC stagingDesc{};
         stagingDesc.Width            = _width;
@@ -676,8 +670,6 @@ bool VideoDecoderD3D11::readback_rgba8_to_cpu(std::vector<uint8_t>& outPixels,
 }
 
 bool VideoDecoderD3D11::_configure_rgb32_cpu_output() {
-    // Deselect all streams, video only — see the same dance in
-    // _configure_nv12_hw_output for why.
     HRESULT hr = _reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
     if (FAILED(hr)) return false;
     hr = _reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
@@ -737,7 +729,6 @@ bool VideoDecoderD3D11::_query_frame_metrics() {
     }
     if (!(_frameDurationSec > 0.0)) _frameDurationSec = 1.0 / 30.0;
 
-    // Duration from the presentation descriptor.
     if (_outputType) {
         PROPVARIANT dur; PropVariantInit(&dur);
         hr = _reader->GetPresentationAttribute(
@@ -769,9 +760,9 @@ bool VideoDecoderD3D11::decode_next_frame() {
     HRESULT hr = _reader->ReadSample(
         MF_SOURCE_READER_FIRST_VIDEO_STREAM,
         0,           // synchronous (no callback configured)
-        nullptr,     // actualStreamIndex out
-        &flags,      // streamFlags out
-        &pts,        // timestamp out
+        nullptr,
+        &flags,
+        &pts,
         &sample);    // sample out (may be null on format-change events)
 
     if (FAILED(hr)) {
@@ -920,7 +911,6 @@ void VideoDecoderD3D11::close() {
     if (_stagingTexture) { _stagingTexture->Release(); _stagingTexture = nullptr; }
     _stagingWidth = _stagingHeight = 0;
 
-    // Phase 3 + 4: Video Processor resources + shared handle
     for (auto* view : _internalView) if (view) view->Release();
     for (auto* tex  : _internalTex)  if (tex)  tex->Release();
     _internalView.clear();
@@ -966,6 +956,6 @@ void VideoDecoderD3D11::close() {
     }
 }
 
-} // namespace newtype::media
+}
 
-#endif // NT_ENABLE_MEDIA_PLAYER
+#endif

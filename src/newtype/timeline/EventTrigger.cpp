@@ -1,6 +1,7 @@
 #include "newtype/timeline/EventTrigger.h"
 #include "cinder/CinderImGui.h"
 #include "cinder/Utilities.h"
+#include <magic_enum/magic_enum.hpp>
 #include <algorithm>
 
 using namespace ci;
@@ -9,6 +10,17 @@ using namespace std;
 namespace newtype::timeline {
 
 static const float FrameDuration = 1.f / 30.f;
+
+// Legacy timeline.json events (pre property-binding) encoded the driven
+// property in the free-form event name; map the known ones so old assets
+// keep playing. Unknown names resolve through CustomActions instead.
+static std::string legacy_property_for(const std::string& evtName) {
+    if (evtName == "albedo")        return "albedo";
+    if (evtName == "lightIntensity") return "emission intensity";
+    if (evtName == "cameraVisible") return "camera visibility";
+    if (evtName == "cardBlend")     return "meta";
+    return {};
+}
 
 // ============================================================================
 // Base EventTrigger
@@ -63,13 +75,16 @@ void EventTrigger::reset() {
 
 bool EventTrigger::drawUiContent(bool forceOpen) {
     ImGui::InputText("Evt Name", &name);
-    ImGui::InputText("Target", &targetName);
+    // Target/property selection lives in Timeline::drawBindingUi (combos fed
+    // by the shape-name registry and the property registry) — no free-text
+    // wiring strings anymore.
 
     if(forceOpen) ImGui::SetNextItemOpen(forceOpen);
     if (ImGui::CollapsingHeader("Event")) {
         {
+            static const auto modeNamesArr = magic_enum::enum_names<TriggerMode>();
+            static const vector<string> optionName(modeNamesArr.begin(), modeNamesArr.end());
             int option = (int)mode;
-            static vector<string> optionName = {"Pulse", "Repeat", "Duration"};
             if (ImGui::Combo("Type", &option, optionName)) {
                 mode = (TriggerMode)option;
                 if (mode == TriggerMode::Repeat)
@@ -99,7 +114,6 @@ bool EventTrigger::drawUi(uint8_t idx, bool forceOpen) {
 bool EventTrigger::drawTimeline(ImDrawList* draw_list, float yy, float length,
                                 ImVec2 pos, ImVec2 size, int evtIndex) {
     static const int LineHeight = 8;
-
     if (mode == TriggerMode::Pulse) {
         float start = startTime / length;
         draw_list->AddCircleFilled(
@@ -153,6 +167,7 @@ ci::Json EventTrigger::toJson() const {
     j["evt"]      = typeName();
     j["end"]      = endTime;
     j["target"]   = targetName;
+    j["property"] = propertyName;
     j["enabled"]  = enabled;
     j["triggerValue"] = triggerValue;
     return j;
@@ -165,6 +180,9 @@ void EventTrigger::fromJson(const ci::Json& j) {
     mode     = (TriggerMode)j.value("type", 0);
     endTime  = j.value("end", 400.f);
     targetName = j.value("target", std::string());
+    propertyName = j.value("property", std::string());
+    if (propertyName.empty())
+        propertyName = legacy_property_for(name);
     enabled  = j.value("enabled", true);
     triggerValue = j.value("triggerValue", 1.f);
 }
@@ -266,7 +284,6 @@ void CurveTrigger::fromJson(const ci::Json& j) {
     valueEnd   = j.value("valueEnd", 1.f);
 }
 
-// ============================================================================
 // PathTrigger
 // ============================================================================
 
@@ -289,6 +306,17 @@ ci::vec3 PathTrigger::evaluatePosition(float time) const {
     return ci::vec3(0.f);
 }
 
+ci::mat4 PathTrigger::evaluateTransform(float time) const {
+    if (mode == TriggerMode::Duration) {
+        if (time >= startTime && time <= startTime + duration) {
+            float r = (time - startTime) / duration;
+            return path.getTransform(r > 1.f ? glm::fract(r) : r,
+                                     channel == PathChannel::PositionAndRotation);
+        }
+    }
+    return ci::mat4(1.f);
+}
+
 bool PathTrigger::drawUi(uint8_t idx, bool forceOpen) {
     ImGui::ScopedId scpId(to_string(idx).c_str());
     if (drawUiContent(forceOpen)) {
@@ -303,6 +331,7 @@ ci::Json PathTrigger::toJson() const {
     auto j = EventTrigger::toJson();
     j["evt"] = "path";
     j["path"] = path.toJson();
+    j["channel"] = std::string(magic_enum::enum_name(channel));
     return j;
 }
 
@@ -310,6 +339,10 @@ void PathTrigger::fromJson(const ci::Json& j) {
     EventTrigger::fromJson(j);
     if (j.contains("path"))
         path = loadPath<3>(j["path"]);
+    if (j.contains("channel")) {
+        auto ch = magic_enum::enum_cast<PathChannel>(j.value("channel", std::string()));
+        if (ch.has_value()) channel = *ch;
+    }
 }
 
 #if NT_ENABLE_TIMELINE_EDITOR
@@ -333,4 +366,4 @@ std::shared_ptr<EventTrigger> createEvent(const std::string& type) {
     return std::make_shared<EventTrigger>();
 }
 
-} // namespace newtype::timeline
+}

@@ -53,8 +53,6 @@ def discover_solution(root_dir: Path) -> Tuple[Path, str]:
 
     sln_path = sln_files[0]
 
-    # Parse Project() lines to find the main project
-    # Format: Project("{GUID}") = "ProjectName", "relative\path.vcxproj", "{GUID}"
     project_pattern = re.compile(
         r'Project\("\{[^}]+\}"\)\s*=\s*"([^"]+)"\s*,\s*"([^"]+\.vcxproj)"'
     )
@@ -64,9 +62,7 @@ def discover_solution(root_dir: Path) -> Tuple[Path, str]:
         if not m:
             continue
         proj_name, proj_path = m.group(1), m.group(2)
-        # Normalize to forward slashes
         proj_path = proj_path.replace("\\", "/")
-        # Main project: .vcxproj directly in vc2022/, no subdirectories
         if not proj_path.startswith("..") and "/" not in proj_path:
             return sln_path, proj_name
 
@@ -92,7 +88,6 @@ def discover_namespace(root_dir: Path) -> Tuple[str, str]:
     Raises FileNotFoundError if no suitable include/ found.
     Raises RuntimeError if namespace cannot be identified.
     """
-    # Candidate paths: (include_dir, relative_from_runtime_shader_project)
     candidates = [
         (root_dir / "include", "..\\..\\include"),
         (root_dir.parent / "NewTypeEngine" / "include", "..\\..\\..\\NewTypeEngine\\include"),
@@ -133,28 +128,24 @@ def inject_into_sln(sln_path: Path, project_name: str, vcxproj_rel: str, project
         r'Project\("\{[^}]+\}"\)\s*=\s*"([^"]+)"\s*,\s*"([^"]+\.vcxproj)"\s*,\s*"\{([^}]+)\}"'
     )
     old_guids = []
-    lines_to_remove = set()  # indices to remove
+    lines_to_remove = set()
     for i, line in enumerate(lines):
         m = project_pattern.search(line)
         if m and m.group(1) == project_name:
             old_guids.append(m.group(3))
             lines_to_remove.add(i)
-            # Also mark the EndProject on the next line
             for j in range(i + 1, min(i + 3, len(lines))):
                 if lines[j].strip() == "EndProject":
                     lines_to_remove.add(j)
                     break
 
     if old_guids:
-        # Remove old Project/EndProject lines
         lines = [l for i, l in enumerate(lines) if i not in lines_to_remove]
 
-        # Remove old config platform entries (lines containing any old GUID)
         for old_guid in old_guids:
             old_guid_braced = "{" + old_guid + "}"
             lines = [l for l in lines if old_guid_braced not in l]
 
-    # --- Insert Project() block before "Global" ---
     global_idx = None
     for i, line in enumerate(lines):
         if line.strip() == "Global":
@@ -167,7 +158,6 @@ def inject_into_sln(sln_path: Path, project_name: str, vcxproj_rel: str, project
     lines.insert(global_idx, "EndProject")
     lines.insert(global_idx, f'Project("{project_type_guid}") = "{project_name}", "{vcxproj_rel}", "{guid_braced}"')
 
-    # --- Insert ProjectConfigurationPlatforms entries ---
     config_entries = [
         f"\t\t{guid_braced}.Debug_Runtime|x64.ActiveCfg = Debug_Runtime|x64",
         f"\t\t{guid_braced}.Debug_Runtime|x64.Build.0 = Debug_Runtime|x64",
@@ -177,7 +167,6 @@ def inject_into_sln(sln_path: Path, project_name: str, vcxproj_rel: str, project
         f"\t\t{guid_braced}.Release|x64.Build.0 = Release|x64",
     ]
 
-    # Find the end of the ProjectConfigurationPlatforms section
     in_proj_configs = False
     insert_idx = None
     for i, line in enumerate(lines):
@@ -248,8 +237,6 @@ class MaterialGenerator:
           test_project    -> TEST_PROJECT
         """
         import re
-        # Insert underscore before uppercase letters that follow lowercase or before
-        # an uppercase letter followed by a lowercase (for CamelCase boundaries)
         s1 = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1_\2', name)
         s2 = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', s1)
         return s2.upper()
@@ -286,7 +273,6 @@ class MaterialGenerator:
         description: Optional[str] = None,
         force: bool = False
     ) -> bool:
-        # Normalize name — used as-is for directory and file names
         shader_name = name.strip().replace(" ", "_")
 
         export_macro = self.to_export_macro(shader_name)
@@ -299,7 +285,6 @@ class MaterialGenerator:
 
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Default to 1 callable if none specified
         if callables is None:
             callables = [{"name": "custom_effect", "description": "Custom material effect"}]
 
@@ -340,11 +325,9 @@ class MaterialGenerator:
                 f.write(rendered)
             print(f"Created: {output_path}")
 
-        # Register
         callable_names = [c["name"] for c in callables]
         self.register_material(shader_name, export_macro, callable_names)
 
-        # Inject into solution
         project_guid = context["project_guid"]
         vcxproj_rel = f"..\\runtime_shaders\\{shader_name}\\{shader_name}.vcxproj"
         try:
@@ -353,7 +336,6 @@ class MaterialGenerator:
             print(f"  Warning: Could not update solution file: {e}")
             print(f"  Add manually: {output_dir / f'{shader_name}.vcxproj'}")
 
-        # Print instructions
         print(f"\n{'='*60}")
         print(f"Material callable project '{shader_name}' created!")
         print(f"{'='*60}")

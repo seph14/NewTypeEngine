@@ -30,13 +30,29 @@ public:
     const char* name() const override { return "fbx"; }
 
     void build(newtype::core::Pipeline& pipeline) override {
-        _modelJson = ci::app::getAssetPath("fbx/model.json");
-        if (!fs::exists(_modelJson)) {
-            CI_LOG_E("--scene fbx: no model at '" << _modelJson.string()
-                << "'. Convert one with FBXImporter.exe --input <file>.fbx "
-                "--out <engine>/assets/fbx");
+        // Import-agnostic: GLTFImporter writes scene.json, FBXImporter writes
+        // model.json. Try each candidate in turn (getAssetPath returns an
+        // empty path for missing files — always check it before exists()).
+        static const char* kModelCandidates[] = {
+            "gltf/rx-78nt-1_gundam_alex/scene_imported/scene.json",
+            "gltf/rx-78nt-1_gundam_alex/scene_imported/model.json",
+            "fbx/model.json",
+        };
+        for (const char* candidate : kModelCandidates) {
+            auto path = ci::app::getAssetPath(candidate);
+            if (!path.empty() && fs::exists(path)) {
+                _modelJson = std::move(path);
+                break;
+            }
+        }
+        if (_modelJson.empty()) {
+            CI_LOG_E("--scene fbx: no imported model found (looked for "
+                "scene.json / model.json under "
+                "gltf/rx-78nt-1_gundam_alex/scene_imported, and fbx/model.json). "
+                "Convert one with GLTFImporter.exe / FBXImporter.exe");
             return;
         }
+        CI_LOG_I("--scene fbx: loading '" << _modelJson.string() << "'");
         newtype::scene::ModelLoader::load(pipeline, _modelJson,
             /*camera=*/nullptr, &_nodeTransforms);
     }
@@ -51,8 +67,8 @@ private:
     std::vector<newtype::scene::StaticTransPtr> _nodeTransforms;   // owns hierarchy nodes
 };
 
-} // anonymous namespace
+}
 
 namespace newtype::test {
 ScenePtr createFbxScene() { return std::make_unique<FbxScene>(); }
-} // namespace newtype::test
+}

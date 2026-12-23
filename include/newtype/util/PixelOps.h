@@ -43,7 +43,7 @@ namespace detail {
 
 [[nodiscard]] inline bool f16c_available() noexcept {
 #if defined(__F16C__)
-    return true;  // compiler flag implies the target supports it
+    return true;
 #elif defined(NT_MSVC_X86)
     // F16C lives in the AVX instruction group; it needs both CPU support
     // (leaf 1 ECX bit 29) and OS AVX state enablement (OSXSAVE + XCR0 XMM/YMM).
@@ -64,7 +64,7 @@ namespace detail {
 // Debug-only cost, bounded so per-band invocations don't add up.
 inline constexpr size_t kSpotCheckCount = 256u;
 
-} // namespace detail
+}
 
 //==============================================================================
 // sRGB decode
@@ -184,6 +184,74 @@ inline void boxDownsample2x2(const luisa::float4* src, uint sw,
 }
 
 //==============================================================================
+// 2x2 box-filter downsample (mip chain step, odd-dimension safe)
+//==============================================================================
+// dst[y][x] averages the 2x2 source footprint with edge clamping, so odd
+// dimensions reduce their last row/column over the available 1-2 texels
+// instead of reading past the end (boxDownsample2x2 above requires exact
+// halving and is kept for the BCn path whose levels always halve; the
+// full-2x2 case here is bit-identical to it). Edge weights are the exact
+// reciprocals 1, 0.5, 0.25 — SSE2 and scalar paths stay bit-identical.
+
+inline void boxDownsampleMip(const luisa::float4* src, uint sw, uint sh,
+                             luisa::float4* dst, uint dw, uint dh) noexcept {
+#if defined(NT_SSE2)
+    const __m128 quarter = _mm_set1_ps(0.25f);
+#endif
+    for (uint y = 0; y < dh; y++) {
+        uint y0 = 2u * y;
+        uint y1 = (y0 + 1u < sh) ? y0 + 1u : y0;
+        const luisa::float4* r0 = src + static_cast<size_t>(y0) * sw;
+        const luisa::float4* r1 = src + static_cast<size_t>(y1) * sw;
+        luisa::float4* out = dst + static_cast<size_t>(y) * dw;
+        for (uint x = 0; x < dw; x++) {
+            uint x0 = 2u * x;
+            uint x1 = (x0 + 1u < sw) ? x0 + 1u : x0;
+            if (x1 > x0 && y1 > y0) {
+#if defined(NT_SSE2)
+                __m128 s = _mm_add_ps(
+                    _mm_add_ps(
+                        _mm_add_ps(_mm_loadu_ps(&r0[x0].x), _mm_loadu_ps(&r0[x1].x)),
+                        _mm_loadu_ps(&r1[x0].x)),
+                    _mm_loadu_ps(&r1[x1].x));
+                _mm_storeu_ps(&out[x].x, _mm_mul_ps(s, quarter));
+#else
+                out[x] = 0.25f * (((r0[x0] + r0[x1]) + r1[x0]) + r1[x1]);
+#endif
+            } else if (x1 > x0) {
+                out[x] = 0.5f * (r0[x0] + r0[x1]);
+            } else if (y1 > y0) {
+                out[x] = 0.5f * (r0[x0] + r1[x0]);
+            } else {
+                out[x] = r0[x0];
+            }
+        }
+    }
+#ifndef NDEBUG
+    const uint checkRows = dh < 4u ? dh : 4u;
+    for (uint y = 0; y < checkRows; y++) {
+        uint y0 = 2u * y;
+        uint y1 = (y0 + 1u < sh) ? y0 + 1u : y0;
+        const luisa::float4* r0 = src + static_cast<size_t>(y0) * sw;
+        const luisa::float4* r1 = src + static_cast<size_t>(y1) * sw;
+        for (uint x = 0; x < dw; x++) {
+            uint x0 = 2u * x;
+            uint x1 = (x0 + 1u < sw) ? x0 + 1u : x0;
+            luisa::float4 s;
+            if (x1 > x0 && y1 > y0)      s = 0.25f * (((r0[x0] + r0[x1]) + r1[x0]) + r1[x1]);
+            else if (x1 > x0)            s = 0.5f * (r0[x0] + r0[x1]);
+            else if (y1 > y0)            s = 0.5f * (r0[x0] + r1[x0]);
+            else                         s = r0[x0];
+            CI_ASSERT(dst[static_cast<size_t>(y) * dw + x].x == s.x &&
+                      dst[static_cast<size_t>(y) * dw + x].y == s.y &&
+                      dst[static_cast<size_t>(y) * dw + x].z == s.z &&
+                      dst[static_cast<size_t>(y) * dw + x].w == s.w);
+        }
+    }
+#endif
+}
+
+//==============================================================================
 // UNORM8 quantize
 //==============================================================================
 // Per texel: byte = uint8(min(255, max(0, v*255 + 0.5))). The SSE2 path uses
@@ -231,7 +299,7 @@ inline void quantizeUnorm8(const luisa::float4* src, uint8_t* dst, size_t n) noe
 #endif
 }
 
-} // namespace newtype::util
+}
 
 #if defined(NT_MSVC_X86)
   #undef NT_MSVC_X86

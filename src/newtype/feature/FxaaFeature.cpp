@@ -13,9 +13,8 @@ namespace newtype::feature {
     using namespace luisa::compute;
 
 void FxaaFeature::onInit(Device& device) {
-    // FXAA 3.11 console variant (proven compact port, e.g. three.js/geeks3d),
-    // transliterated into the DSL. Works in pixel space; taps are manual
-    // bilinear gathers (house idiom — images are read(), never sampled).
+    // FXAA 3.11 console variant. Taps are manual bilinear gathers — LC images
+    // are read(), never sampled.
     auto kernel = Kernel2D([&](
         ImageFloat output, ImageFloat input,
         Float span_max, Float reduce_mul, Float reduce_min
@@ -29,8 +28,6 @@ void FxaaFeature::onInit(Device& device) {
         Float2 inv_vp = 1.0f / res;
         UInt2  max_xy = res_u - 1u;
 
-        // Manual bilinear tap at a continuous pixel-space position, clamped to
-        // the image rect (border taps clamp instead of wrapping).
         auto tap = [&](Float2 pixel) -> Float4 {
             Float2 p = pixel - 0.5f;
             Float2 f = fract(p);
@@ -38,9 +35,12 @@ void FxaaFeature::onInit(Device& device) {
             Int2 i1 = i0 + 1;
             Int2 ib = make_int2(cast<int>(max_xy.x), cast<int>(max_xy.y));
             Int2 c00 = clamp(i0, make_int2(0), ib);
-            Int2 c10 = clamp(i1, make_int2(0), ib);
-            Int2 c01 = make_int2(c00.x, c10.y);
-            Int2 c11 = make_int2(c10.x, c00.y);
+            // Per-axis clamps: sharing one clamp between c10/c11 transposed
+            // their y components, swapping the two bottom-row taps whenever
+            // both fractional parts are nonzero.
+            Int2 c10 = make_int2(clamp(i1.x, 0, ib.x), c00.y);
+            Int2 c01 = make_int2(c00.x, clamp(i1.y, 0, ib.y));
+            Int2 c11 = make_int2(c10.x, c01.y);
             Float4 s00 = input.read(make_uint2(c00));
             Float4 s10 = input.read(make_uint2(c10));
             Float4 s01 = input.read(make_uint2(c01));
@@ -70,7 +70,6 @@ void FxaaFeature::onInit(Device& device) {
         Float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
         Float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
 
-        // Edge direction from the corner luma cross-differences (pixel space).
         Float dirx = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
         Float diry =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
         // Dir reduce: scale the threshold with the local corner contrast, floored
@@ -81,8 +80,8 @@ void FxaaFeature::onInit(Device& device) {
                             make_float2(dirx, diry) * rcp_dir_min));
         Float2 dir_uv = dir_px * inv_vp;
 
-        // Directional 3-then-2-tap blur along the edge; the wider 4-tap blend
-        // is rejected when its luma escapes the input range (alias-guard).
+        // The wider 4-tap blend is rejected when its luma escapes the input
+        // range (alias guard).
         Float3 rgbA = 0.5f * (tap_uv(uv + dir_uv * (1.0f / 3.0f - 0.5f)).xyz()
                             + tap_uv(uv + dir_uv * (2.0f / 3.0f - 0.5f)).xyz());
         Float3 rgbB = rgbA * 0.5f + 0.25f * (tap_uv(uv + dir_uv * -0.5f).xyz()
@@ -123,7 +122,7 @@ void FxaaFeature::onExecute(Stream& stream, const core::FeatureContext& ctx) {
         // storage for copy_to).
         stream << ctx.renderTarget.copy_to(temp);
     }
-    // Routed frames (perf R2 item 13): tonemap already wrote "fxaa_temp" —
+    // Routed frames: tonemap already wrote "fxaa_temp" —
     // read it and write the display target directly, no copy.
     profiler.set_pass("PostFX/FXAA");
     stream << _shader(ctx.renderTarget, temp, spanMax, reduceMul, reduceMin)
@@ -163,4 +162,4 @@ void FxaaFeature::drawUi() {
     }
 }
 
-} // namespace newtype::feature
+}

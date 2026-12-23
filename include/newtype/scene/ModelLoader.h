@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "newtype/scene/Transform.h"   // StaticTransPtr
+#include "newtype/scene/Geometry.h"    // ShapeId
 
 namespace newtype::util { class Camera; }
 namespace newtype::core { class Pipeline; }
@@ -36,6 +37,9 @@ public:
         bool ok = false;
         std::string error;
         uint32_t shapeCount = 0;
+        // One entry per successfully added shape, in JSON geometry order —
+        // the caller's handle for setShapeTransform()/setShapeName()/etc.
+        std::vector<ShapeId> shapeIds;
         uint32_t materialCount = 0;
         uint32_t nodeCount = 0;        // hierarchy mode only
         uint32_t cameraCount = 0;
@@ -51,8 +55,7 @@ public:
                        util::Camera* camera = nullptr,
                        std::vector<StaticTransPtr>* outTransforms = nullptr);
 
-    /// Apply the first camera record of a model JSON to `camera`.
     static bool applyFirstCamera(const std::filesystem::path& jsonPath, util::Camera& camera);
 };
 
-} // namespace newtype::scene
+}

@@ -4,6 +4,16 @@
 #include "cinder/app/Platform.h"
 #include "cinder/gl/gl.h"
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+#include <cstdio>
+#include <fstream>
+#pragma comment(lib, "dxgi.lib")
+
+#include <cstdlib>
+
 #include "newtype/util/Mesh.h"
 #include "newtype/render/TextureConverter.h"
 #include "newtype/render/MaterialPool.h"
@@ -29,13 +39,23 @@
 #include "newtype/feature/BloomFeature.h"
 #include "newtype/feature/ChromaticAberrationFeature.h"
 #include "newtype/feature/FxaaFeature.h"
+#include "newtype/feature/PresentationFeature.h"
 #include "newtype/util/UiHelper.h"
 #include "newtype/util/JsonBackup.h"
 #if NT_ENABLE_EDITOR
 #include "newtype/feature/Gizmo.h"
+#include "newtype/feature/Manipulator.h"
 #endif
 
 #include "tests/TestScenes.h"
+
+#if defined(_DEBUG) && defined(RT_RUNTIME)
+// The two runtime-shader generators shipped in the .sln: their .cpp
+// files join the app TU list (vcxproj) so the generator objects link;
+// the createX/destroyX exports stay in the separate DLL projects.
+#include "../runtime_shaders/TestShader/TestShader.h"
+#include "../runtime_shaders/SimpleTestShader/SimpleTestShader.h"
+#endif
 
 
 #if NT_ENABLE_MEDIA_PLAYER
@@ -54,6 +74,7 @@
 
 #include "newtype/util/Noise.h"
 #include "newtype/timeline/Timeline.h"
+#include "newtype/timeline/TimelineBinder.h"
 #include "newtype/util/SoundController.h"
 #include "newtype/audio/SpatialAudio.h"
 
@@ -67,11 +88,14 @@
 #define NT_ALEX 0
 
 #define PHYSICS_TEST 0
+#define SPLASH_TEST 0
 
 #if PHYSICS_TEST
 #include "newtype/physics/Physics.h"
 #endif
 
+#if SPLASH_TEST
+#endif
 
 using namespace luisa;
 using namespace luisa::compute;
@@ -79,6 +103,100 @@ using namespace luisa::compute;
 using namespace nt;
 using namespace ci;
 using namespace ci::app;
+
+namespace {
+int leak_env_int(const char *name, int def) noexcept {
+    const char *v = std::getenv(name);
+    return v ? std::atoi(v) : def;
+}
+void leak_churn_tick(core::Pipeline &pipeline, uint64_t frame) noexcept {
+    static const int period   = leak_env_int("NT_LEAK_CHURN", 0);
+    static const int gridN    = leak_env_int("NT_LEAK_CHURN_N", 512);
+    static const int maxOps   = leak_env_int("NT_LEAK_CHURN_CYCLES", 12);
+    static const int emissive = leak_env_int("NT_LEAK_CHURN_EMISSIVE", 1);
+    if (period == 0 || frame < 30ull)
+        return;
+
+    static int ops_state = 0;
+    static scene::ShapeId churnId = scene::kInvalidShapeId;
+    static scene::StaticTransPtr churnTrans;
+    static uint churnMat = 0u;
+    static std::ofstream log;
+    if (!log.is_open()) log.open("leak_log.txt", std::ios::trunc);
+    static Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    static Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
+    if (!adapter) {
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) {
+            Microsoft::WRL::ComPtr<IDXGIAdapter1> a1;
+            if (SUCCEEDED(factory->EnumAdapters1(0, a1.GetAddressOf())))
+                a1.As(&adapter);
+        }
+    }
+    auto gpu_local = [&]() -> UINT64 {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (adapter && SUCCEEDED(adapter->QueryVideoMemoryInfo(
+                0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+            return info.CurrentUsage;
+        return 0;
+    };
+    auto log_line = [&](const char *tag) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "%s frame=%llu ops=%d gpu_local=%.2fMB",
+                      tag, static_cast<unsigned long long>(frame), ops_state,
+                      gpu_local() / (1024.0 * 1024.0));
+        if (log.is_open()) log << buf << "\n" << std::flush;
+        std::printf("%s\n", buf);
+        std::fflush(stdout);
+    };
+
+    if ((frame % static_cast<uint64_t>(period)) == 0ull && ops_state < maxOps) {
+        auto &device = core::Renderer::device();
+        auto &stream = pipeline.computeStream();
+        if (churnId != scene::kInvalidShapeId) {
+            pipeline.removeShape(churnId);
+            churnId = scene::kInvalidShapeId;
+        }
+        if (churnMat == 0u) {
+            churnMat = pipeline.material()->createMaterial(
+                "leakchurn",
+                emissive ? render::make_emissive(tolc(3.f * Color::hex(0xFFD5B8)))
+                         : render::make_diffuse());
+            churnTrans = scene::StaticTransform::create();
+        }
+        auto mesh = scene::MeshShape::create(device, churnMat);
+        const uint kN = static_cast<uint>(gridN);
+        constexpr float kHalf = 0.35f;
+        luisa::vector<scene::MeshShape::Vertex> verts;
+        luisa::vector<Triangle> tris;
+        verts.reserve(static_cast<size_t>(kN) * kN);
+        for (uint iy = 0u; iy < kN; ++iy)
+            for (uint ix = 0u; ix < kN; ++ix) {
+                const float u = static_cast<float>(ix) / (kN - 1u);
+                const float v = static_cast<float>(iy) / (kN - 1u);
+                verts.push_back(scene::MeshShape::Vertex::encode(
+                    make_float3(-kHalf + 2.f * kHalf * u, 0.f,
+                                -kHalf + 2.f * kHalf * v),
+                    make_float3(0.f, 1.f, 0.f),
+                    make_float4(1.f, 0.f, 0.f, 1.f),
+                    make_float2(u, v)));
+            }
+        for (uint iy = 0u; iy + 1u < kN; ++iy)
+            for (uint ix = 0u; ix + 1u < kN; ++ix) {
+                const uint a = iy * kN + ix, b = a + 1u, c = a + kN, d = c + 1u;
+                tris.push_back(Triangle{a, c, b});
+                tris.push_back(Triangle{b, c, d});
+            }
+        mesh->set_data(luisa::span<const scene::MeshShape::Vertex>{verts},
+                       luisa::span<const Triangle>{tris});
+        mesh->build(stream);
+        churnId = pipeline.addShape(std::move(mesh), churnTrans.get());
+        ++ops_state;
+        log_line("OP");
+    }
+    if ((frame % 10ull) == 0ull)
+        log_line("SAMPLE");
+}
+}
 
 class NewTypeEngine : public App {
 public:
@@ -95,6 +213,8 @@ public:
     void keyDown(KeyEvent event) override;
     void mouseDown(MouseEvent event) override;
     void mouseDrag(MouseEvent event) override;
+    void mouseUp(MouseEvent event) override;
+    void mouseMove(MouseEvent event) override;
     void mouseWheel(MouseEvent event) override;
     void resize() override;
 
@@ -105,7 +225,6 @@ private:
     // renderer instead of the GL interop path (see the CINDER_APP settings)
     ci::app::RendererD3d12Ref mDx12Renderer;
 
-    // Camera
     util::CamPtr mCamera;
     // Pipeline (owns scene, G-Buffer, shaders, accumulation)
     core::PipelinePtr mPipeline;
@@ -119,12 +238,12 @@ private:
     feature::BloomFeature* _bloom = nullptr;
     feature::ChromaticAberrationFeature* _ca = nullptr;
     feature::FxaaFeature* _fxaa = nullptr;
+    feature::PresentationFeature* _presentation = nullptr;
 #if NT_ENABLE_EDITOR
     feature::GizmoFeature* _gizmo = nullptr;
+    feature::ManipulatorFeature* _manipulator = nullptr;
 #endif
 
-
-    // Post-processing features
 #if DEMO
     scene::VATMeshPtr mVatMesh;
     std::vector<scene::StaticTransPtr> _transforms;
@@ -154,22 +273,26 @@ private:
     bool  mTick = false, mDrawUi = true;
 
 #if NT_DEBUG_VIZ
-    // ui_image smoke test (DX texture in ImGui): gradient + checker stripe.
+    // ui_image smoke test (DX texture in ImGui).
     ImgFlt _uiTestImg;
     bool   _uiTestImgInit = false;
     void   _ensureUiTestImage();
 #endif
 
-    // Perf harness (perf review R2 item 1): --perf <frames> [--perf-out
-    // <path>] [--perf-warmup <n>] [--perf-orbit] — automated timed run
-    // exporting per-pass GPU ms (StatsExt; validation build), CPU pass ms
-    // and fps to CSV, then auto-quits. HUD is forced off for comparable
-    // numbers.
+    // Perf harness: --perf <frames> [--perf-out <path>] [--perf-warmup <n>]
+    // [--perf-orbit] — automated timed run exporting per-pass GPU ms
+    // (StatsExt; validation build), CPU pass ms and fps to CSV, then
+    // auto-quits. HUD is forced off for comparable numbers.
     bool        mPerfMode = false;
     bool        mPerfOrbit = false;
     bool        mPerfShot = false;
     // Deferred --resolver-param sets (applied after buildScene).
     std::vector<std::tuple<std::string, uint, float>> mPendingResolverParams;
+    // --dll-test-shaders: load TestShader + SimpleTestShader through
+    // ShaderManager::loadShader so the general shader-DLL hot-reload path
+    // (watch -> MSBuild -> swap) has live users. Debug_Runtime only; no
+    // dispatch wiring — the reload cycle itself is the machinery under test.
+    bool mDllTestShaders = false;
     uint32_t    mPerfWarmup = 60u;
     uint32_t    mPerfFrames = 300u;
     uint32_t    mPerfFrame = 0u;
@@ -179,12 +302,29 @@ private:
     double      mPerfGpuTotalSum = 0.0, mPerfCpuTotalSum = 0.0;
     float       mPerfOrbitAngle = 0.f;
     glm::vec3   mPerfOrbitEye0{0.f};
+    // --perf-orbit-rev: stop the orbit after one full revolution so the pose
+    // returns to the start (deterministic warm-cache A/B: the SHARC cache is
+    // populated by the sweep while the capture frame matches a static-camera
+    // run pixel-for-pixel).
+    bool        mPerfOrbitRev = false;
+    // --perf-seq <dir>: temporal-shimmer capture set. During the measured
+    // window with --perf-orbit, saves a lossless PNG each time the orbit
+    // angle crosses the next k*0.01 rad boundary — pose-matched capture
+    // pairs across runs regardless of fps (the orbit is dt-driven, so
+    // frame-stepped captures would compare different pose deltas at
+    // different frame rates). Consecutive-capture luma difference vs the
+    // same-exe noise floor is the shimmer gate.
+    bool        mPerfSeq = false;
+    std::string mPerfSeqDir;
+    uint32_t    mPerfSeqCount = 24u;
+    uint32_t    mPerfSeqCaptured = 0u;
+    float       mPerfSeqNextAngle = 0.0f; // 0 = uninitialized (set at warmup end)
     void        _perfCollectFrame();
     void        _perfFinish();
 
-    // Non-perspective projection harness (docs/non_perspective_camera_report.md):
-    // --projection <perspective|equirect|cylindrical|fisheye|roomrig>
-    // [--res WxH] [--rig-preset <4wall|4wall_floor|cube>] [--rig-face-res N]
+    // Non-perspective projection harness: --projection
+    // <perspective|equirect|cylindrical|fisheye|roomrig> [--res WxH]
+    // [--rig-preset <4wall|4wall_floor|cube>] [--rig-face-res N]
     // [--fisheye-fov deg] [--accum N] [--shot path.png]
     // --accum enables progressive accumulation; --shot saves there (render
     // resolution) after N accumulated frames and quits.
@@ -195,21 +335,50 @@ private:
     std::optional<luisa::uint2> mResOverrideArg;
     uint32_t                mAccumFrames = 0u;
     std::string             mShotPath;
+    // --mutate <frame> re-loads the envmap and requests a light rebuild at
+    // that frame — the engine-slot re-registration (handle-identity sync)
+    // must make the next frame render correctly (no stale slots, no
+    // missing lights).
+    int                     mMutateAtFrame = -1;
+    bool                    mMutateDone = false;
+    // --shot-seq <prefix> [--seq-frames N]: save one screenshot per rendered
+    // frame (prefix_fNNN.png) for N frames, then quit. Per-frame reservoir
+    // diagnostics — the accumulated --shot average destroys exactly the
+    // per-frame selection/verdict correlation under investigation.
+    std::string             mShotSeqPrefix;
+    uint32_t                mShotSeqFrames = 0u;
+    uint32_t                mShotSeqCount = 0u;
+    bool                    mEnvSky = false;
+    int                     mDebugTagArg = -1;
+    bool                    mMvStats = false;
+    // Deferred window resize: WM_SIZE runs synchronously on the UI thread
+    // inside Cinder's pump. resize() only queues the dims; update() applies
+    // them at the frame boundary — never between beginFrame() and render(),
+    // and coalescing a drag's WM_SIZE storm into at most one GPU recreation
+    // per frame (the ~90 MB image-family destroy/recreate per step is the
+    // engine-side aggravator of the LC DX12 allocator/upload wedge).
+    bool                    mResizePending = false;
+    int                     mPendingWidth = 0;
+    int                     mPendingHeight = 0;
+    void                    _applyPendingResize();
     void                    _applyProjection(util::CameraProjection p,
                                              std::optional<luisa::uint2> resOverride);
 
-    // Timeline
     std::unique_ptr<timeline::Timeline> mTimeline;
+    // App-registered named event handlers (timeline::CustomActions) — demo
+    // stage cues; empty in non-DEMO builds.
+    timeline::CustomActions _timelineActions;
 
 #if NT_ENABLE_MEDIA_PLAYER
-    // Phase 6: continuous video playback. Decoder + bridge run per render
-    // thread update; the wrapped Luisa image is registered as a bindless slot
-    // in MaterialPool on setup() for future mesh binding.
+    // Continuous video playback. Decoder + bridge run per render thread
+    // update; the wrapped Luisa image is registered as a bindless slot in
+    // MaterialPool on setup() for future mesh binding.
     std::unique_ptr<media::VideoPlayer> mVideoPlayer;
     int                                  mVideoBindlessSlot = -1;
+    int                                  mVideoMipVerifyLevel = -1;
+    bool                                 mVideoMipVerified = false;
     uint64_t                             mVideoFrameCount   = 0u;
 #endif
-    std::unordered_map<std::string, scene::ShapeId> _shapeNameToId;
 
 #if PHYSICS_TEST
     // Physics (LCS solver) — multi-body capable
@@ -220,7 +389,6 @@ private:
     test::ScenePtr mScene;
     std::string    mSceneName;
 
-    // engine funcs
     void initGeometries();
     void initFeatures();
     void updatePipeline();
@@ -230,7 +398,7 @@ private:
     void saveScene();
     void loadScene();
 
-    void wireTimelineCallbacks();
+    void registerTimelineCustomActions();
 
 };
 
@@ -241,15 +409,11 @@ public:
         Float2 screen_uv, Float3 wo, Float time,
         const BindlessVar& tex_bindless,
         UInt screen_w, UInt screen_h) const noexcept override {
-        // Procedural checkerboard pattern modulating albedo (UV from s.uv)
         Float2 uv = s.uv;
         Float scale = 10.0f;
         Float2 grid = compute::fract(uv * scale);
         Float checker = ite((grid.x < 0.5f) ^ (grid.y < 0.5f), 1.0f, 0.0f);
         s.albedo = lerp(s.albedo, s.emission, checker);
-        //s.emission = def(make_float3(0.f));
-        //s.albedo_alpha = checker;
-        //s.alphacut = .5f;
     }
 };
 
@@ -276,23 +440,21 @@ void NewTypeEngine::initGeometries() {
     auto cardBnd  = cardGeom->calcBoundingBox();
     mCardBnd = cardBnd;
 
-    // first card need separate texture
     auto mainMat = render::make_diffuse();
     render::MaterialTextures textures;
     textures.albedo = render::TextureConverter::loadFile(
         app::getAssetPath("textures/logo_tex.jpg"), device, &matPool->stream(), true);
     render::TextureCompressionSettings compression;
-    compression.enableCompression = true;  // Master toggle
+    compression.enableCompression = true;
     auto mainMatIdx = matPool->createMaterial("custom", mainMat, std::move(textures), compression);
 
-    // cards as separate mesh
     auto mainTrans = scene::StaticTransform::create();
     auto mainCardMesh = scene::MeshShape::create(device, mainMatIdx);
     mainCardMesh->load_from(*cardGeom);
     mainCardMesh->build(stream);
     auto mainCardID = mPipeline->addShape(std::move(mainCardMesh), mainTrans.get());
 
-    _shapeNameToId["main"] = mainCardID;
+    mPipeline->setShapeName(mainCardID, "main");
     _transforms.push_back(std::move(mainTrans));
   
     for (uint32_t i = 0; i < 8; i++) {
@@ -314,20 +476,17 @@ void NewTypeEngine::initGeometries() {
             matID = mPipeline->addMaterial(cardname + "_mat",
                 render::make_subsurface());
         } else if (i == 5) {
-            // conductor + iridescence
             auto mat = render::make_conductor();
             mat.iridescence = 1.f;
             mat.iridescence_ior = 3.6f;
             mat.iridescence_thickness = 12.f;
             matID = mPipeline->addMaterial(cardname + "_mat", mat);
         } else if (i == 6) {
-            // plastic + sheen 
             auto mat = render::make_plastic();
             mat.sheen = 1.f;
             mat.sheen_tint = .9f;
             matID = mPipeline->addMaterial(cardname + "_mat", mat);
         } else if (i == 7) {
-            // subsurface + iridence
             auto mat = render::make_subsurface();
             mat.iridescence = 1.f;
             mat.iridescence_ior = 2.6f;
@@ -353,20 +512,18 @@ void NewTypeEngine::initGeometries() {
         cardMesh->build(stream);
         auto cardID = mPipeline->addShape(std::move(cardMesh), cardTrans.get());
 
-        _shapeNameToId[cardname] = cardID;
+        mPipeline->setShapeName(cardID, cardname);
         _transforms.push_back(std::move(cardTrans));
     }
     
-    // ground
     scene::StaticTransform gndTrans(tolc(glm::translate(vec3(0.f, -.3f, 0.f)) * glm::scale(vec3(50.f,1.f,50.f)))); 
     auto gndMatIdx = mPipeline->addMaterial("ground", render::make_diffuse());
     auto gndMesh = scene::MeshShape::create(device, gndMatIdx);
     gndMesh->load_from(ObjLoader(app::loadAsset("models/ground.obj")));
     gndMesh->build(stream);
     auto gndID = mPipeline->addShape(std::move(gndMesh), &gndTrans);
-    _shapeNameToId["ground"] = gndID;
+    mPipeline->setShapeName(gndID, "ground");
     
-    // box
     {
         render::MaterialTextures textures;
         textures.albedo = render::TextureConverter::loadFile(
@@ -374,7 +531,7 @@ void NewTypeEngine::initGeometries() {
         textures.normal = render::TextureConverter::loadFile(
             app::getAssetPath("textures/papernormal.jpg"), device, &matPool->stream());
         render::TextureCompressionSettings compression;
-        compression.enableCompression = true;  // Master toggle
+        compression.enableCompression = true;
 
         auto vatMat = render::make_diffuse();
         auto vatMatIdx = matPool->createMaterial("box_mat", vatMat, std::move(textures), compression);
@@ -390,29 +547,28 @@ void NewTypeEngine::initGeometries() {
     }
 
     {
-        // top light
         auto litMatIdx = mPipeline->addMaterial("lit",
             render::make_emissive(8.f * tolc(Color::hex(0xFFD5B8))));
         TriMesh whiteLightMesh = ObjLoader(app::loadAsset("models/demolit.obj"));
         auto whiteLight = scene::make_light(device, whiteLightMesh, litMatIdx);
 
         auto whiteLightTransform = scene::StaticTransform::create(tolc(glm::translate(vec3(0.f, .0f, 0.f))));
-        _shapeNameToId["lit"] = mPipeline->addLightShape(std::move(whiteLight), whiteLightTransform.get());
+        mPipeline->setShapeName(
+            mPipeline->addLightShape(std::move(whiteLight), whiteLightTransform.get()), "lit");
     }
 
     {
-        // side light
         auto litMatIdx = mPipeline->addMaterial("sidelit",
             render::make_emissive(tolc(10.f * Color::hex(0xFFD5B8))));
         TriMesh whiteLightMesh = ObjLoader(app::loadAsset("models/demolit2.obj"));
         auto whiteLight = scene::make_light(device, whiteLightMesh, litMatIdx);
 
         auto whiteLightTransform = scene::StaticTransform::create(tolc(glm::translate(vec3(0.f, .0f, 0.f))));
-        _shapeNameToId["sidelit"] = mPipeline->addLightShape(std::move(whiteLight), whiteLightTransform.get());
+        mPipeline->setShapeName(
+            mPipeline->addLightShape(std::move(whiteLight), whiteLightTransform.get()), "sidelit");
     }
 
     {
-        // wall light
         auto litMatIdx = mPipeline->addMaterial("walllit",
             render::make_emissive(tolc(5.f * Color::hex(0xFFD5B8))));
         TriMesh whiteLightMesh = ObjLoader(app::loadAsset("models/wall.obj"));
@@ -420,30 +576,27 @@ void NewTypeEngine::initGeometries() {
 
         auto whiteLightTransform = scene::StaticTransform::create(tolc(glm::translate(vec3(0.f, .0f, 0.f))));
         auto wallID = mPipeline->addLightShape(std::move(whiteLight), whiteLightTransform.get());
-        _shapeNameToId["wall"] = wallID;
+        mPipeline->setShapeName(wallID, "wall");
     }
 
     {
-        // side top light
         auto litMatIdx = mPipeline->addMaterial("boxlit",
             render::make_emissive(tolc(10.f * Color::hex(0xFFD5B8))));
         TriMesh whiteLightMesh = ObjLoader(app::loadAsset("models/demolit3.obj"));
         auto whiteLight = scene::make_light(device, whiteLightMesh, litMatIdx);
 
         auto whiteLightTransform = scene::StaticTransform::create(tolc(glm::translate(vec3(0.f, .0f, 0.f))));
-        _shapeNameToId["toplit"] = mPipeline->addLightShape(std::move(whiteLight), whiteLightTransform.get());
+        mPipeline->setShapeName(
+            mPipeline->addLightShape(std::move(whiteLight), whiteLightTransform.get()), "toplit");
     }
 
-    // instance mesh for flocking
     {
         auto flkMatIdx = mPipeline->addMaterial("flock", render::make_diffuse());
         auto sphere = scene::MeshShape::create(device, flkMatIdx);
         sphere->load_from(ObjLoader(app::loadAsset("models/flock.obj")));
         
-        // 2. Register as prototype
         auto handle = mPipeline->addPrototype(std::move(sphere));
 
-        // 3. Create instances with transforms
         luisa::vector<float4x4> transforms;
         const float side = .15f;
         for (uint i = 0; i < 8; ++i) {
@@ -466,7 +619,6 @@ void NewTypeEngine::initGeometries() {
         mPipeline->addPrototypeInstances(handle, transforms, _flockIDs);
     }
 
-    // lanterns as light
     {
         auto lanternMatIdx = mPipeline->addMaterial("lantern",
             render::make_emissive(tolc(3.f * Color::hex(0xFFD5B8))));
@@ -520,7 +672,6 @@ void NewTypeEngine::initGeometries() {
 
     mScene->build(*mPipeline);
 
-    // Scene material indices for the experimental blocks below
 #if NT_ALLOW_RASTER_FEATURES || NT_ENABLE_PROCEDURAL
     uint redMatIdx     = mScene->material("red");
     uint greenMatIdx   = mScene->material("green");
@@ -529,51 +680,102 @@ void NewTypeEngine::initGeometries() {
 #endif
 
 #if NT_ALLOW_RASTER_FEATURES
-    const uint num = 512 * 1024;// 128;
-    auto cloud = std::make_unique<feature::PointCloud>(
-        device, num, greenMatIdx,
-        luisa::float3{ -1.f }, luisa::float3{ 1.f }, 128u);
-    //cloud->setMesh(geom::Teapot());
-    _pc = cloud.get();
-    vector<luisa::float4> pos(num);
-    vector<luisa::float4> vel(num);
-    for (uint32_t i = 0; i < num; i++) {
-        pos[i] = luisa::make_float4(
-            util::randFloat(-.5f, .5f),
-            util::randFloat(-.5f, .5f),
-            util::randFloat(-.5f, .5f),
-            util::randFloat(.0005f, .0045f)
+    // Point-prim coverage exists only for the m11b_points scene, which
+    // publishes the parameterized materials the prims paint with by name;
+    // all other scenes stay byte-identical on a raster-on exe (no features
+    // created).
+    if (mSceneName == "m11b_points") {
+        uint greenMatIdx = mScene->material("green");
+        uint redMatIdx   = mScene->material("red");
+        uint thinMatIdx  = mScene->material("green11");
+        uint glassPtIdx  = mScene->material("greenglass");
+
+        const uint num = 512 * 1024;
+        auto cloud = std::make_unique<feature::PointCloud>(
+            device, num, greenMatIdx,
+            luisa::float3{ -1.f }, luisa::float3{ 1.f }, 128u);
+        _pc = cloud.get();
+        vector<luisa::float4> pos(num);
+        vector<luisa::float4> vel(num);
+        for (uint32_t i = 0; i < num; i++) {
+            pos[i] = luisa::make_float4(
+                util::randFloat(-.5f, .5f),
+                util::randFloat(-.5f, .5f),
+                util::randFloat(-.5f, .5f),
+                util::randFloat(.0005f, .0045f)
+            );
+            vel[i] = luisa::make_float4(0.f, 0.f, 0.f, .6f);  // w = alpha (1.0 = opaque)
+        }
+        cloud->upload_positions(stream, pos, vel, num);
+        cloud->setBlendMode(feature::RasterBase::BlendMode::Transparent);
+        mPipeline->addFeature(std::move(cloud));  // BEFORE buildScene
+
+        // ThinDielectric (bsdf_type 11) point prims — the lobe dispatch
+        // divergence. Spatially offset from the green cloud so the A/B diffs
+        // attribute pixels per material.
+        const uint num11 = 256 * 1024;
+        auto cloud11 = std::make_unique<feature::PointCloud>(
+            device, num11, thinMatIdx,
+            luisa::float3{ -1.f }, luisa::float3{ 1.f }, 128u);
+        vector<luisa::float4> pos11(num11);
+        vector<luisa::float4> vel11(num11);
+        for (uint32_t i = 0; i < num11; i++) {
+            pos11[i] = luisa::make_float4(
+                util::randFloat(-.2f, .2f) + 0.55f,
+                util::randFloat(-.2f, .2f) - 0.05f,
+                util::randFloat(-.2f, .2f) + 0.15f,
+                util::randFloat(.0015f, .006f)
+            );
+            vel11[i] = luisa::make_float4(0.f, 0.f, 0.f, .6f);
+        }
+        cloud11->upload_positions(stream, pos11, vel11, num11);
+        cloud11->setBlendMode(feature::RasterBase::BlendMode::Transparent);
+        mPipeline->addFeature(std::move(cloud11));
+
+        // Glass cluster: type-3 point prims — zero direct light on BOTH arms;
+        // these pixels must be unchanged between arms.
+        const uint numGlass = 96 * 1024;
+        auto cloudGlass = std::make_unique<feature::PointCloud>(
+            device, numGlass, glassPtIdx,
+            luisa::float3{ -1.f }, luisa::float3{ 1.f }, 128u);
+        vector<luisa::float4> posGlass(numGlass);
+        vector<luisa::float4> velGlass(numGlass);
+        for (uint32_t i = 0; i < numGlass; i++) {
+            posGlass[i] = luisa::make_float4(
+                util::randFloat(-.18f, .18f) - 0.55f,
+                util::randFloat(-.18f, .18f) - 0.05f,
+                util::randFloat(-.18f, .18f) + 0.15f,
+                util::randFloat(.002f, .008f)
+            );
+            velGlass[i] = luisa::make_float4(0.f, 0.f, 0.f, .6f);
+        }
+        cloudGlass->upload_positions(stream, posGlass, velGlass, numGlass);
+        cloudGlass->setBlendMode(feature::RasterBase::BlendMode::Transparent);
+        mPipeline->addFeature(std::move(cloudGlass));
+
+        auto trail = std::make_unique<feature::Trail>(
+            device, 1024u, redMatIdx,
+            luisa::float3{ -1.f }, // voxel bounds min
+            luisa::float3{ 1.f },  // voxel bounds max
+            128u                   // voxel resolution
         );
-        vel[i] = luisa::make_float4(0.f, 0.f, 0.f, .6f);  // w = alpha (1.0 = opaque)
+
+        luisa::vector<feature::TrailPoint> points;
+
+        for (int i = 0; i <= 100; i++) {
+            float t = float(i) / 100.f;
+            float x = cos(t * 6.f) * .6f;
+            float z = sin(t * 6.f) * .6f;
+            float y = (t - .5f) * 1.6f;
+            float w = 0.08f * (1.f - t);
+            points.push_back({luisa::make_float4(x, y, z, w)});
+        }
+
+        // Upload and register (must happen BEFORE buildScene)
+        _trail = trail.get();
+        trail->uploadPoints(stream, points, points.size());
+        mPipeline->addFeature(std::move(trail));
     }
-    cloud->upload_positions(stream, pos, vel, num);
-    cloud->setBlendMode(feature::RasterBase::BlendMode::Transparent);
-    mPipeline->addFeature(std::move(cloud));  // BEFORE buildScene
-
-    // Create trail feature: 1024 max segments, material index 3
-    auto trail = std::make_unique<feature::Trail>(
-        device, 1024u, redMatIdx,
-        luisa::float3{ -1.f }, // voxel bounds min
-        luisa::float3{ 1.f },  // voxel bounds max
-        128u                   // voxel resolution
-    );
-
-    // Build point data on CPU — N points define N-1 segments
-    luisa::vector<feature::TrailPoint> points;
-
-    for (int i = 0; i <= 100; i++) {  // 101 points → 100 segments
-        float t = float(i) / 100.f;
-        float x = cos(t * 6.f) * .6f;
-        float z = sin(t * 6.f) * .6f;
-        float y = (t - .5f) * 1.6f;
-        float w = 0.08f * (1.f - t);  // taper from thick to thin
-        points.push_back({luisa::make_float4(x, y, z, w)});
-    }
-
-    // Upload and register (must happen BEFORE buildScene)
-    _trail = trail.get();
-    trail->uploadPoints(stream, points, points.size());
-    mPipeline->addFeature(std::move(trail));
 #endif
 
 #if NT_ENABLE_PROCEDURAL
@@ -582,25 +784,9 @@ void NewTypeEngine::initGeometries() {
     if (mPipeline->proceduralGeom() == nullptr) {
     mProcMesh = scene::ProceduralGeometry::create(device);
 
-    // --- Test: Sphere procedural primitives ---
     {
-        // Two test spheres
-        //mProcMesh->add_sphere(luisa::make_float3(-0.8f, 0.5f, 0.5f), 0.12f, 0);
-        //mProcMesh->add_sphere(luisa::make_float3(0.8f, 0.0f, 0.5f), 0.08f, checkerMatIdx);
-        //mProcMesh->add_cube(luisa::make_float3(0.5f, 0.3f, 0.5f), 0.08f, redMatIdx);
     }
 
-    /* {
-        auto mesh = TriMesh(ObjLoader(app::loadAsset("models/lantern.obj")) >> geom::Scale(5.f));
-        auto deformId = mProcMesh->add_static_mesh(mesh);
-        mProcMesh->add_deformable_instances(deformId, 1, checkerMatIdx);
-        // Type-3 instances deform only with a shader registered in the
-        // ShaderManager (see the contract on set_deform_shader_id) — without
-        // one they render the rest-pose mesh.
-        // sm.registerShader<2>("my_deform", ...); mProcMesh->set_deform_shader_id("my_deform", 256u);
-    }*/
-
-    // --- Test: VAT procedural primitive (ginkgo) ---
     {
         auto vatPath = app::getAssetPath("models/ginkgo/ginkgo0.vat");
         if (std::filesystem::exists(vatPath)) {
@@ -628,8 +814,6 @@ void NewTypeEngine::initGeometries() {
         auto clothMatIdx = mPipeline->addMaterial(
             "physics_cloth", render::make_diffuse(luisa::float3(0.8f, 0.2f, 0.2f)));
 
-        // Same 32x2 grid topology as the old PhysicsBridge: a 1x1 plane in XZ
-        // (half-size 0.5) with 31 subdivisions per side -> 32x32 verts.
         ci::TriMesh clothTri(ci::geom::Plane()
                                  .size(glm::vec2(1.f))
                                  .subdivisions(glm::vec2(31.f, 31.f)));
@@ -661,284 +845,206 @@ void NewTypeEngine::initGeometries() {
 #endif
 }
 
-void NewTypeEngine::wireTimelineCallbacks() {
+void NewTypeEngine::registerTimelineCustomActions() {
 #if DEMO
-    if (!mTimeline) return;
-    for (auto& evt : mTimeline->events()) {
-        auto shapeIt = _shapeNameToId.find(evt->targetName);
-        auto shapeId = (shapeIt != _shapeNameToId.end())
-            ? std::optional<scene::ShapeId>(shapeIt->second)
-            : std::nullopt;
-        if (!shapeId) {
-            if (auto* curveEvt = dynamic_cast<timeline::CurveTrigger*>(evt.get())) {
-                if (evt->name == "initShowCurve") {
-                    evt->onUpdate = [this, curveEvt](float) {
-                        float val = curveEvt->evaluateValue(mTimeline->currentTime());
-                        float w = mCardBnd.getSize().x;
-                        for (uint32_t i = 0; i < 8; i++) {
-                            auto& cardTrans = _transforms[i + 1];
-                            float v = float(i + 1);
-                            auto trans = glm::translate(vec3(
-                                -w * v * val,
-                                -1.1f * v * mCardBnd.getSize().y,
-                                w * v * val
-                            ));
-                            cardTrans->set_matrix(tolc(trans));
+    // App-specific stage cues that cannot be expressed as a (target,
+    // property) timeline binding. Registered by name; timeline::
+    // wireTimeline falls back to them for events with no property.
+    // Generic bindings (transform channels, material params, visibility on
+    // named shapes) resolve through the timeline PropertyRegistry instead —
+    // adding one is a descriptor entry, not code here.
 
-                            std::string cardname = "card_" + toString(i);
-                            auto shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find(cardname)->second);
-                            mPipeline->setShapeTransform(*shapeId, cardTrans->matrix(), scene::Change::Affine);
-                        }
+    // Curve-value lookup for the curve-driven cues (actions receive only
+    // progress; curves re-evaluate at the timeline's current time).
+    auto curveValue = [this](const char* evtName) -> float {
+        auto evt = mTimeline->findEvent(evtName);
+        if (auto* curveEvt = dynamic_cast<timeline::CurveTrigger*>(evt.get()))
+            return curveEvt->evaluateValue(mTimeline->currentTime());
+        return 0.f;
+    };
 
-                    };
-                } else if (evt->name == "initRotCurve") {
-                    evt->onUpdate = [this, curveEvt](float) {
-                        float val = curveEvt->evaluateValue(mTimeline->currentTime());
-                        float w = mCardBnd.getSize().x;
-                        for (uint32_t i = 0; i < 8; i++) {
-                            auto& cardTrans = _transforms[i + 1];
-                            quat r; vec3 p, s;
-                            cardTrans->decompose(p, r, s);
-                            
-                            float v = float(i + 1);
-                            auto trans =
-                                glm::translate(
-                                    vec3(-w * v * .05f + mCardBnd.getMin().x, 
-                                         mCardBnd.getCenter().y - 1.1f * v * mCardBnd.getSize().y,
-                                        w * v * .05f + mCardBnd.getCenter().z)) *
-                                glm::rotate(-glm::min(2.f, 2.f * v * val) * (float)M_PI, vec3(0.f, 1.f, 0.f)) *
-                                glm::translate(vec3(-mCardBnd.getMin().x, mCardBnd.getCenter().y, mCardBnd.getCenter().z));
-                            cardTrans->set_matrix(trans);
+    _timelineActions.registerAction("initShowCurve", [this, curveValue](float) {
+        float val = curveValue("initShowCurve");
+        float w = mCardBnd.getSize().x;
+        for (uint32_t i = 0; i < 8; i++) {
+            auto& cardTrans = _transforms[i + 1];
+            float v = float(i + 1);
+            auto trans = glm::translate(vec3(
+                -w * v * val,
+                -1.1f * v * mCardBnd.getSize().y,
+                w * v * val
+            ));
+            cardTrans->set_matrix(tolc(trans));
 
-                            std::string cardname = "card_" + toString(i);
-                            auto shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find(cardname)->second);
-                            mPipeline->setShapeTransform(*shapeId, tolc(trans), scene::Change::Affine);
-                        }
+            std::string cardname = "card_" + toString(i);
+            auto shapeId = mPipeline->findShape(cardname);
+            mPipeline->setShapeTransform(shapeId, cardTrans->matrix(), scene::Change::Affine);
+        }
+    });
 
-                    };
-                } else if (evt->name == "flipRotCurve") {
-                    evt->onUpdate = [this, curveEvt](float) {
-                        float val = curveEvt->evaluateValue(mTimeline->currentTime());
-                        float w = mCardBnd.getSize().x;
-                        for (uint32_t i = 0; i < 8; i++) {
-                            auto& cardTrans = _transforms[i + 1];
-                            quat r; vec3 p, s;
-                            cardTrans->decompose(p, r, s);
+    _timelineActions.registerAction("initRotCurve", [this, curveValue](float) {
+        float val = curveValue("initRotCurve");
+        float w = mCardBnd.getSize().x;
+        for (uint32_t i = 0; i < 8; i++) {
+            auto& cardTrans = _transforms[i + 1];
+            float v = float(i + 1);
+            auto trans =
+                glm::translate(
+                    vec3(-w * v * .05f + mCardBnd.getMin().x,
+                         mCardBnd.getCenter().y - 1.1f * v * mCardBnd.getSize().y,
+                        w * v * .05f + mCardBnd.getCenter().z)) *
+                glm::rotate(-glm::min(2.f, 2.f * v * val) * (float)M_PI, vec3(0.f, 1.f, 0.f)) *
+                glm::translate(vec3(-mCardBnd.getMin().x, mCardBnd.getCenter().y, mCardBnd.getCenter().z));
+            cardTrans->set_matrix(trans);
 
-                            float v = float(i + 1);
-                            auto trans =
-                                glm::translate(
-                                    vec3(mCardBnd.getCenter().x,
-                                        mCardBnd.getCenter().y,
-                                        mCardBnd.getCenter().z)) *
-                                glm::rotate((.5f - 2.f * glm::min(1.f, v * val)) * (float)M_PI, 
-                                        vec3(1.f, 0.f, 0.f)) *
-                                glm::translate(vec3(- mCardBnd.getCenter().x, 
-                                    - 1.1f * v * mCardBnd.getSize().y - mCardBnd.getCenter().y, 
-                                    1.15f * mCardBnd.getSize().z));
-                            cardTrans->set_matrix(trans);
+            std::string cardname = "card_" + toString(i);
+            auto shapeId = mPipeline->findShape(cardname);
+            mPipeline->setShapeTransform(shapeId, tolc(trans), scene::Change::Affine);
+        }
+    });
 
-                            std::string cardname = "card_" + toString(i);
-                            auto shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find(cardname)->second);
-                            mPipeline->setShapeTransform(*shapeId, tolc(trans), scene::Change::Affine);
-                        }
-                    };
-                } else if (evt->name == "mainCardPush") {
-                    evt->onUpdate = [this, curveEvt](float) {
-                        float val = curveEvt->evaluateValue(mTimeline->currentTime());
-                        float h = mCardBnd.getSize().y;
+    _timelineActions.registerAction("flipRotCurve", [this, curveValue](float) {
+        float val = curveValue("flipRotCurve");
+        for (uint32_t i = 0; i < 8; i++) {
+            auto& cardTrans = _transforms[i + 1];
+            float v = float(i + 1);
+            auto trans =
+                glm::translate(
+                    vec3(mCardBnd.getCenter().x,
+                        mCardBnd.getCenter().y,
+                        mCardBnd.getCenter().z)) *
+                glm::rotate((.5f - 2.f * glm::min(1.f, v * val)) * (float)M_PI,
+                        vec3(1.f, 0.f, 0.f)) *
+                glm::translate(vec3(- mCardBnd.getCenter().x,
+                    - 1.1f * v * mCardBnd.getSize().y - mCardBnd.getCenter().y,
+                    1.15f * mCardBnd.getSize().z));
+            cardTrans->set_matrix(trans);
 
-                        auto shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find("main")->second);
-                        auto& mainTrans = _transforms[0];
+            std::string cardname = "card_" + toString(i);
+            auto shapeId = mPipeline->findShape(cardname);
+            mPipeline->setShapeTransform(shapeId, tolc(trans), scene::Change::Affine);
+        }
+    });
 
-                        auto trans = glm::translate(vec3(0.f, - h * val, 0.f));
-                        mainTrans->set_matrix(trans);
-                        mPipeline->setShapeTransform(*shapeId, tolc(trans), scene::Change::Affine);
-                    };
-                } else if (evt->name == "boxSize") {
-                    evt->onUpdate = [this, curveEvt](float) {
-                        float val = curveEvt->evaluateValue(mTimeline->currentTime());
-                        mVatMesh->set_scale(1.25f * luisa::lerp(luisa::float3(.3f, 1.f, .225f), luisa::float3(1.f), val));
-                    };
-                } else if (evt->name == "cardBlend") {
-                    evt->onUpdate = [this, curveEvt](float) {
-                        float val = curveEvt->evaluateValue(mTimeline->currentTime());
+    _timelineActions.registerAction("mainCardPush", [this, curveValue](float) {
+        float val = curveValue("mainCardPush");
+        float h = mCardBnd.getSize().y;
 
-                        auto shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find("main")->second);
-                        uint matIdx = mPipeline->getShape(*shapeId)->material_layers() & 0xFFu;
-                        auto matData = mPipeline->material()->getMaterial(matIdx).data;
-                        matData.meta = glm::clamp(val, .0f, .99f);
-                        mPipeline->material()->updateMaterialData(matIdx, matData);
-                    };
-                }
-            } else if (auto* baseEvt = dynamic_cast<timeline::EventTrigger*>(evt.get())) {
-                if (evt->name == "visible") {
-                    evt->onUpdate = [this, baseEvt](float prog) {
-                        mFlock = false;
-                        mVatMesh->reset();
-                        mVatMesh->set_playing(false);
-                        mVatMesh->set_visible(*mPipeline, false);
+        auto shapeId = mPipeline->findShape("main");
+        auto& mainTrans = _transforms[0];
 
-                        // just for testing so we reset things 
-                        mPipeline->loadConfig(app::getAssetPath("config.json"));
-                        
-                        auto shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find("main")->second);
-                        mPipeline->setShapeVisibility(*shapeId, true);
-                        auto& mainTrans = _transforms[0];
-                        
-                        uint matIdx = mPipeline->getShape(*shapeId)->material_layers() & 0xFFu;
-                        auto matData = mPipeline->material()->getMaterial(matIdx).data;
-                        matData.meta = 0.f;
-                        mPipeline->material()->updateMaterialData(matIdx, matData);
+        auto trans = glm::translate(vec3(0.f, - h * val, 0.f));
+        mainTrans->set_matrix(tolc(trans));
+        mPipeline->setShapeTransform(shapeId, tolc(trans), scene::Change::Affine);
+    });
 
-                        luisa::float4x4 idmat = make_float4x4(1.f);
-                        mainTrans->set_matrix(idmat);
-                        mPipeline->setShapeTransform(*shapeId, idmat);
-                        
-                        shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find("toplit")->second);
-                        mPipeline->setShapeVisibility(*shapeId, false);
-                        shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find("lit")->second);
-                        mPipeline->setShapeVisibility(*shapeId, true);
-                        shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find("sidelit")->second);
-                        mPipeline->setShapeVisibility(*shapeId, true);
-                        shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find("wall")->second);
-                        mPipeline->setShapeVisibility(*shapeId, true);
+    _timelineActions.registerAction("boxSize", [this, curveValue](float) {
+        float val = curveValue("boxSize");
+        mVatMesh->set_scale(1.25f * luisa::lerp(luisa::float3(.3f, 1.f, .225f), luisa::float3(1.f), val));
+    });
 
-                        const float side = .15f;
-                        uint32_t flkID = 0;
-                        for (uint i = 0; i < 8; ++i) {
-                            for (uint j = 0; j < 8; ++j) {
-                                vec3 p = vec3(
-                                    float(i) * side - 4.f * side,
-                                    0.0f,
-                                    float(j) * side - 4.f * side);
+    _timelineActions.registerAction("visible", [this](float) {
+        mFlock = false;
+        mVatMesh->reset();
+        mVatMesh->set_playing(false);
+        mVatMesh->set_visible(*mPipeline, false);
 
-                                auto& flk = _flockData[flkID++];
-                                flk.p     = p;
-                                flk.v     = .01f * toci(util::randVec3());
-                                flk.crowd = 1.f;
-                            }
-                        }
+        mPipeline->loadConfig(app::getAssetPath("config.json"));
 
-                        for (uint i = 0; i < 3; ++i) {
-                            auto p = luisa::make_float3(
-                                util::randFloat(-.5f, .5f),
-                                util::randFloat(.05f, .2f),
-                                util::randFloat(-.5f, .5f));
+        auto shapeId = mPipeline->findShape("main");
+        mPipeline->setShapeVisibility(shapeId, true);
+        auto& mainTrans = _transforms[0];
 
-                            auto& flk = _lanternData[i];
-                            flk.p = toci(p);
-                            flk.v = .01f * toci(util::randVec3());
-                        }
+        uint matIdx = mPipeline->getShape(shapeId)->material_layers() & 0xFFu;
+        auto matData = mPipeline->material()->getMaterial(matIdx).data;
+        matData.meta = 0.f;
+        mPipeline->material()->updateMaterialData(matIdx, matData);
 
-                        for (const auto id : _flockIDs)
-                            mPipeline->setShapeVisibility(id, false);
-                        for (const auto id : _lanternIDs)
-                            mPipeline->setShapeVisibility(id, false);
-                        
-                        for (uint32_t i = 0; i < 8; i++) {
-                            std::string cardname = "card_" + toString(i);
-                            shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find(cardname)->second);
-                            mPipeline->setShapeVisibility(*shapeId, true);
-                        }
-                    };
-                } else if (evt->name == "disable") {
-                    evt->onUpdate = [this, baseEvt](float prog) {
-                        for (uint32_t i = 0; i < 8; i++) {
-                            std::string cardname = "card_" + toString(i);
-                            auto shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find(cardname)->second);
-                            mPipeline->setShapeVisibility(*shapeId, false);
-                        }
-                    };
-                } else if (evt->name == "ShowVAT") {
-                    evt->onUpdate = [this, baseEvt](float) {
-                        mVatMesh->reset();
-                        mVatMesh->set_speed(1.f);
-                        mVatMesh->set_visible(*mPipeline, true);
-                        mVatMesh->set_playing(true);
+        luisa::float4x4 idmat = make_float4x4(1.f);
+        mainTrans->set_matrix(idmat);
+        mPipeline->setShapeTransform(shapeId, idmat);
 
-                        auto shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find("toplit")->second);
-                        mPipeline->setShapeVisibility(*shapeId, true);
-                    };
-                } else if (evt->name == "HideVAT") {
-                    evt->onUpdate = [this, baseEvt](float) {
-                        mVatMesh->set_playing(false);
-                        mFlock = true;
+        mPipeline->setShapeVisibility(mPipeline->findShape("toplit"), false);
+        mPipeline->setShapeVisibility(mPipeline->findShape("lit"), true);
+        mPipeline->setShapeVisibility(mPipeline->findShape("sidelit"), true);
+        mPipeline->setShapeVisibility(mPipeline->findShape("wall"), true);
 
-                        auto shapeId = std::optional<scene::ShapeId>(_shapeNameToId.find("main")->second);
-                        mPipeline->setShapeVisibility(*shapeId, false);
+        const float side = .15f;
+        uint32_t flkID = 0;
+        for (uint i = 0; i < 8; ++i) {
+            for (uint j = 0; j < 8; ++j) {
+                vec3 p = vec3(
+                    float(i) * side - 4.f * side,
+                    0.0f,
+                    float(j) * side - 4.f * side);
 
-                        for (const auto id : _flockIDs)
-                            mPipeline->setShapeVisibility(id, true);
-                        for (const auto id : _lanternIDs)
-                            mPipeline->setShapeVisibility(id, true);
-                    };
-                } else if (evt->name == "ResumeVAT") {
-                    evt->onUpdate = [this, baseEvt](float) {
-                        mVatMesh->set_speed(2.f/3.f);
-                        mVatMesh->set_playing(true);
-                    };
-                } else if (evt->name == "StopFlock") {
-                    evt->onUpdate = [this, baseEvt](float) {
-                        mFlock = false;
-                        for(const auto& id : _lanternIDs)
-                            mPipeline->setShapeVisibility(id, false);
-                    };
-                }
-            }
-        } else {
-            if (auto* pathEvt = dynamic_cast<timeline::PathTrigger*>(evt.get())) {
-                evt->onUpdate = [this, id = *shapeId, pathEvt](float) {
-                    auto pos = pathEvt->evaluatePosition(mTimeline->currentTime());
-                    auto mat = luisa::make_float4x4(
-                        luisa::translation(luisa::make_float3(pos.x, pos.y, pos.z)));
-                    mPipeline->setShapeTransform(id, mat);
-                };
-            } else if (auto* colorEvt = dynamic_cast<timeline::ColorTrigger*>(evt.get())) {
-                if (evt->name == "albedo") {
-                    evt->onUpdate = [this, id = *shapeId, colorEvt](float) {
-                        auto color = colorEvt->evaluateColor(mTimeline->currentTime());
-                        uint matIdx = mPipeline->getShape(id)->material_layers() & 0xFFu;
-                        auto matData = mPipeline->material()->getMaterial(matIdx).data;
-                        matData.albedo = luisa::make_float4(color.r, color.g, color.b, color.a);
-                        mPipeline->material()->updateMaterialData(matIdx, matData);
-                    };
-                } else {
-                    evt->onUpdate = [this, id = *shapeId, colorEvt](float) {
-                        auto color = colorEvt->evaluateColor(mTimeline->currentTime());
-                        uint matIdx = mPipeline->getShape(id)->material_layers() & 0xFFu;
-                        auto matData = mPipeline->material()->getMaterial(matIdx).data;
-
-                        util::setHDRColorTint(matData.emission, luisa::make_float3(color.r,color.g,color.b));
-                        mPipeline->material()->updateMaterialData(matIdx, matData);
-                    };
-                }
-            } else if (auto* curveEvt = dynamic_cast<timeline::CurveTrigger*>(evt.get())) {
-                if (evt->name == "lightIntensity") {
-                    evt->onUpdate = [this, id = *shapeId, curveEvt](float) {
-                        float val = curveEvt->evaluateValue(mTimeline->currentTime());
-                        uint matIdx = mPipeline->getShape(id)->material_layers() & 0xFFu;
-                        auto matData = mPipeline->material()->getMaterial(matIdx).data;
-                        util::setHDRColorIntensity(matData.emission, val);
-                        mPipeline->material()->updateMaterialData(matIdx, matData);
-                    };
-                } else if (evt->name == "cameraVisible") {
-                    // Light keeps illuminating; only camera-path visibility
-                    // (primary rays / mirror reflections / glass replays)
-                    // follows the curve. Falls through to full hide otherwise.
-                    evt->onUpdate = [this, id = *shapeId, curveEvt](float) {
-                        float val = curveEvt->evaluateValue(mTimeline->currentTime());
-                        mPipeline->setShapeCameraVisibility(id, val > 0.5f);
-                    };
-                } else {
-                    evt->onUpdate = [this, id = *shapeId, curveEvt](float) {
-                        float val = curveEvt->evaluateValue(mTimeline->currentTime());
-                        mPipeline->setShapeVisibility(id, val > 0.5f);
-                    };
-                }
+                auto& flk = _flockData[flkID++];
+                flk.p     = p;
+                flk.v     = .01f * toci(util::randVec3());
+                flk.crowd = 1.f;
             }
         }
-    }
+
+        for (uint i = 0; i < 3; ++i) {
+            auto p = luisa::make_float3(
+                util::randFloat(-.5f, .5f),
+                util::randFloat(.05f, .2f),
+                util::randFloat(-.5f, .5f));
+
+            auto& flk = _lanternData[i];
+            flk.p = toci(p);
+            flk.v = .01f * toci(util::randVec3());
+        }
+
+        for (const auto id : _flockIDs)
+            mPipeline->setShapeVisibility(id, false);
+        for (const auto id : _lanternIDs)
+            mPipeline->setShapeVisibility(id, false);
+
+        for (uint32_t i = 0; i < 8; i++) {
+            std::string cardname = "card_" + toString(i);
+            mPipeline->setShapeVisibility(mPipeline->findShape(cardname), true);
+        }
+    });
+
+    _timelineActions.registerAction("disable", [this](float) {
+        for (uint32_t i = 0; i < 8; i++) {
+            std::string cardname = "card_" + toString(i);
+            mPipeline->setShapeVisibility(mPipeline->findShape(cardname), false);
+        }
+    });
+
+    _timelineActions.registerAction("ShowVAT", [this](float) {
+        mVatMesh->reset();
+        mVatMesh->set_speed(1.f);
+        mVatMesh->set_visible(*mPipeline, true);
+        mVatMesh->set_playing(true);
+
+        mPipeline->setShapeVisibility(mPipeline->findShape("toplit"), true);
+    });
+
+    _timelineActions.registerAction("HideVAT", [this](float) {
+        mVatMesh->set_playing(false);
+        mFlock = true;
+
+        mPipeline->setShapeVisibility(mPipeline->findShape("main"), false);
+
+        for (const auto id : _flockIDs)
+            mPipeline->setShapeVisibility(id, true);
+        for (const auto id : _lanternIDs)
+            mPipeline->setShapeVisibility(id, true);
+    });
+
+    _timelineActions.registerAction("ResumeVAT", [this](float) {
+        mVatMesh->set_speed(2.f/3.f);
+        mVatMesh->set_playing(true);
+    });
+
+    _timelineActions.registerAction("StopFlock", [this](float) {
+        mFlock = false;
+        for(const auto& id : _lanternIDs)
+            mPipeline->setShapeVisibility(id, false);
+    });
 #endif
 }
 
@@ -955,6 +1061,7 @@ void NewTypeEngine::saveScene() {
     if(_pc) file["pc"] = _pc->toJson();
 #endif
     if (_fxaa)  file["fxaa"]  = _fxaa->toJson();
+    if (_presentation) file["presentation"] = _presentation->toJson();
 
     try {
         auto path = app::getAssetPath("") / "scene.json";
@@ -980,6 +1087,8 @@ void NewTypeEngine::loadScene() {
             if (_ca && config.contains("ca"))       _ca->load(config["ca"]);
 #endif
             if (_fxaa && config.contains("fxaa"))   _fxaa->load(config["fxaa"]);
+            if (_presentation && config.contains("presentation"))
+                _presentation->load(config["presentation"]);
             CI_LOG_I("Loaded config from " << path);
         } catch (const std::exception& e) {
             CI_LOG_E("Failed to load config: " << e.what());
@@ -1020,12 +1129,45 @@ void NewTypeEngine::initFeatures() {
         _fxaa = fxaa.get();
         mPipeline->addFeature(std::move(fxaa));
 
+        // Presentation uber pass (vignette + grain + dither) AFTER FXAA,
+        // BEFORE the gizmo (FIFO within AfterToneMap): grain runs on the AA'd
+        // image, and the editor gizmo overlay composited on top stays clean
+        // of grain. In-place RMW — never claims the tonemap temp route.
+        auto presentation = std::make_unique<feature::PresentationFeature>();
+        _presentation = presentation.get();
+        mPipeline->addFeature(std::move(presentation));
+
+        // NT_POST_FEATURES (repro/regression harness): comma-separated list
+        // of post features to enable at startup — dof, mb, bloom, ca, fxaa —
+        // e.g. NT_POST_FEATURES=dof NewTypeEngine.exe --scene room --accum 8
+        // --shot out.png. The UI checkbox is otherwise the only enable path
+        // in normal builds (the DEMO-gated scene.json loads are compiled
+        // out), which leaves the AfterGlassTint chain untestable headless.
+        if (const char* postEnv = std::getenv("NT_POST_FEATURES")) {
+            std::string list(postEnv);
+            for (char& c : list) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            auto on = [&list](std::string_view name) {
+                return list.find(name) != std::string::npos;
+            };
+            if (on("dof"))   _dof->setEnabled(true);
+            if (on("mb"))    _mb->setEnabled(true);
+            if (on("bloom")) _bloom->setEnabled(true);
+            if (on("ca"))    _ca->setEnabled(true);
+            CI_LOG_I("Post features enabled via NT_POST_FEATURES: " << list);
+        }
+
 #if NT_ENABLE_EDITOR
-        // Gizmo overlay AFTER FXAA (FIFO within AfterToneMap): editor debug
-        // drawing composited on top of the AA'd final image. Registering a
-        // second AfterToneMap feature intentionally disables FXAA's tonemap
-        // temp-route fast path (falls back to its copy path) — editor-only
-        // cost; production compiles this out.
+        // Manipulator BEFORE the gizmo overlay (FIFO within AfterToneMap): it
+        // stashes the frame camera and pushes handle/selection prims onto the
+        // Gizmo stack, which must drain the SAME frame. Same projection +
+        // temp-route contracts as GizmoFeature.
+        auto manipulator = std::make_unique<feature::ManipulatorFeature>();
+        _manipulator = manipulator.get();
+        mPipeline->addFeature(std::move(manipulator));
+
+        // Gizmo overlay AFTER presentation (FIFO within AfterToneMap): editor
+        // debug drawing composited on top of the final image. Never claims
+        // the tonemap temp route (see Gizmo.h).
         auto gizmo = std::make_unique<feature::GizmoFeature>();
         _gizmo = gizmo.get();
         mPipeline->addFeature(std::move(gizmo));
@@ -1040,19 +1182,25 @@ void NewTypeEngine::updatePipeline() {
     // (Pipeline::beginUpdate; render-stream shaders still read those buffers).
     mPipeline->beginUpdate();
 
-    // Timeline evaluates here — callbacks mutate transforms/materials before GPU upload
-    if (mTimeline)
+    // Timeline evaluates here — callbacks mutate transforms/materials before
+    // GPU upload. Wiring is automatic: any edit/load flags the timeline and
+    // events re-resolve (target name -> ShapeId, property -> setter).
+    if (mTimeline) {
+        if (mTimeline->consumeWiringDirty() && mPipeline)
+            timeline::wireTimeline(*mTimeline, *mPipeline, _timelineActions);
         mTimeline->evaluate(mDt);
+    }
 
-    // Sample scene per-frame animation (animated transforms are polled by the pipeline)
+    // Animated transforms are polled by the pipeline.
     if (mScene) mScene->update(mTime, mDt, *mPipeline);
 
 #if NT_ENABLE_MEDIA_PLAYER
-    // Phase 6: advance video media clock + decode due frames. Decoder writes
-    // to the shared texture under keyed mutex; bridge's Luisa Image<float>
-    // sees the new bytes via NativeResourceExt wrap. No explicit sync against
-    // Luisa's stream needed for v1 — read happens before beginFrame's stream
-    // synchronize, so the wrap is up-to-date before kernels sample it.
+    // Advance video media clock + decode due frames. Decoder writes to the
+    // shared texture under keyed mutex; bridge's Luisa Image<float> sees the
+    // new bytes via NativeResourceExt wrap. The shared-texture write itself
+    // is ordered against the render stream's reads inside Pipeline::beginFrame
+    // (frame-tail host wait before the publish hook), so the wrap is
+    // up-to-date before kernels sample it.
     if (mVideoPlayer) {
         if (mVideoPlayer->update()) ++mVideoFrameCount;
     }
@@ -1068,7 +1216,6 @@ void NewTypeEngine::render() {
 #if DEMO
     if(mTick) mVatMesh->update(*mPipeline, mDt);
 #endif
-
 
 #if NT_ALLOW_RASTER_FEATURES
     if (_pc && mTick) {
@@ -1092,6 +1239,12 @@ void NewTypeEngine::render() {
     }
 #endif
 
+#if NT_ENABLE_EDITOR
+    // Manipulator frame tick — the single pre-update boundary: consumes the
+    // viewport pick and issues the drag's setShapeTransform commits BEFORE
+    // Geometry::update flushes them, exactly like programmatic setters.
+    feature::Manipulator::get().onFrameUpdate(*mPipeline);
+#endif
     mPipeline->update(mTime, mDt);
 
     mPipeline->beginFrame(*renderer);
@@ -1104,13 +1257,32 @@ void NewTypeEngine::render() {
 #endif
 
     // Submit current frame's GPU work (no sync at end — deferred to next beginFrame)
-    mPipeline->render(*renderer, mCamera->cam(), core::Pipeline::DebugTag::None, mDt);
+    mPipeline->render(*renderer, mCamera->cam(),
+        mDebugTagArg >= 0 ? static_cast<core::Pipeline::DebugTag>(mDebugTagArg)
+                          : core::Pipeline::DebugTag::None, mDt);
 
     // Display previous frame (already synced in beginFrame)
     renderer->endFrame();
     profiler.end_profiling();
 
     if (mPerfMode) _perfCollectFrame();
+
+    // Mutation instrument: envmap reload + light rebuild at frame N. The
+    // envmap reload DEFERS to the next frame boundary
+    // (requestEnvMapReloadForValidation -> Pipeline::update) so it cannot
+    // race the in-flight frame. The reload rebuilds the CDF buffers -> the
+    // engine slot handles change -> the boundary sync re-registers them; the
+    // light rebuild exercises the matLightsDirty path against the
+    // re-registered slots.
+    if (!mMutateDone && mMutateAtFrame >= 0 &&
+        static_cast<int>(mPipeline->frameCount()) == mMutateAtFrame) {
+        CI_LOG_I("M27 mutation leg: frame " << mMutateAtFrame
+            << " - envmap reload (deferred to boundary) + light rebuild request");
+        mPipeline->requestEnvMapReloadForValidation(Surface32fRef(Surface32f::create(
+            loadImage(app::loadAsset("textures/colorful_studio_4k.hdr")))));
+        mPipeline->requestLightRebuildForValidation();
+        mMutateDone = true;
+    }
 
     // --accum/--shot export harness: once the target frame count has been
     // accumulated, save the render-res frame to the requested path and quit.
@@ -1125,6 +1297,25 @@ void NewTypeEngine::render() {
             renderer->updateRecorder();
         mShotPath.clear();
         quit();
+    }
+
+    // --shot-seq: per-frame capture (no accumulation — each PNG is exactly
+    // that frame's reservoir state under the active --debug-viz mode). Frame 0
+    // is the window clear (pipelined present), not a rendered frame — analyzers
+    // skip it; kept in the sequence purely because the loop doesn't special-case it.
+    if (!mShotSeqPrefix.empty() && mShotSeqCount < mShotSeqFrames) {
+        char name[16];
+        snprintf(name, sizeof(name), "_f%03u", mShotSeqCount);
+        auto path = mShotSeqPrefix + name + ".png";
+        renderer->recorder()->saveScreenshotTo(path);
+        if (renderer->isDx12Present())
+            renderer->updateRecorder();
+        mShotSeqCount++;
+        if (mShotSeqCount >= mShotSeqFrames) {
+            CI_LOG_I("Shot-seq complete: " << mShotSeqFrames << " frames -> "
+                     << mShotSeqPrefix << "_f*.png");
+            quit();
+        }
     }
 }
 
@@ -1157,7 +1348,7 @@ void NewTypeEngine::_applyProjection(util::CameraProjection p,
 
     mCamera->setProjection(p);
     mPipeline->setRenderResolutionOverride(res);
-    mCamera->setJitterResolution(res); // jitter at the render pixel grid
+    mCamera->setJitterResolution(res);
     mPipeline->requestProgressiveReset();
     CI_LOG_I("Projection: " << util::camera_projection_name(p)
         << (res ? std::string(" @ ") + std::to_string(res->x) + "x" + std::to_string(res->y)
@@ -1179,7 +1370,6 @@ void NewTypeEngine::_perfCollectFrame() {
     // Median at finish: one-off mid-run stalls (lazy shader JIT on a
     // specialization flip, OS hiccups) must not drag the result.
     if (mDt > 0.0) mPerfFpsSamples.push_back(1.0 / mDt);
-    // luisa::string (EASTL) → std::string for the accumulation maps.
     auto rowKey = [](const luisa::string& s) {
         return std::string(s.data(), s.size());
     };
@@ -1188,8 +1378,14 @@ void NewTypeEngine::_perfCollectFrame() {
     // CSV still carries CPU pass timings + fps.
     for (auto& kv : profiler.last_gpu_stats()) {
         for (auto& item : kv.second.stream_scopes) {
-            if (item->name == "Unknown") continue;
-            float dt = (item->finished_time - item->start_time) / 10.f;
+            // Both scope stamps are luisa::Clock::toc() MILLISECONDS (the start
+            // on the submit thread, the finish in the completion callback after
+            // the GPU fence) — the raw delta is the row value. The /10 divisor
+            // that stood here until P19a made every gpu, row a tenth of a
+            // millisecond: CSVs recorded before 2026-12-14 are 10x too small.
+            // The "Unknown" skip is gone too — unnamed commits are the frame's
+            // unattributed time and belong in gpu_total_ms.
+            float dt = (item->finished_time - item->start_time);
             mPerfGpuSum[rowKey(item->name)] += dt;
             mPerfGpuTotalSum += dt;
         }
@@ -1197,6 +1393,37 @@ void NewTypeEngine::_perfCollectFrame() {
     for (auto& kv : profiler.cpu_timings()) {
         mPerfCpuSum[rowKey(kv.first)] += kv.second;
         mPerfCpuTotalSum += kv.second;
+    }
+    // --perf-seq: capture at fixed orbit-angle steps so consecutive-capture
+    // pose deltas match across runs at different fps. The pending-flag +
+    // immediate Dx12 consume is the --shot harness pattern — the blocking
+    // download captures THIS frame's output. Without --perf-orbit the camera
+    // is static and the set becomes a temporal-stability sequence: one
+    // capture per measured frame, the per-pixel frame-to-frame delta being
+    // the flashing/flicker signal.
+    if (mPerfSeq && mPerfSeqCaptured < mPerfSeqCount) {
+        bool doCapture = false;
+        if (mPerfOrbit) {
+            if (mPerfSeqNextAngle <= 0.0f) {
+                std::filesystem::create_directories(mPerfSeqDir);
+                mPerfSeqNextAngle = mPerfOrbitAngle + 0.01f;
+            } else if (mPerfOrbitAngle >= mPerfSeqNextAngle) {
+                doCapture = true;
+                mPerfSeqNextAngle += 0.01f;
+            }
+        } else {
+            std::filesystem::create_directories(mPerfSeqDir);
+            doCapture = true;
+        }
+        if (doCapture) {
+            char name[16];
+            std::snprintf(name, sizeof(name), "f%03u.png", mPerfSeqCaptured);
+            renderer->recorder()->saveScreenshotTo(
+                std::filesystem::path(mPerfSeqDir) / name);
+            if (renderer->isDx12Present())
+                renderer->updateRecorder();
+            mPerfSeqCaptured++;
+        }
     }
     if (mPerfFrame - mPerfWarmup >= mPerfFrames) _perfFinish();
 }
@@ -1243,6 +1470,96 @@ void NewTypeEngine::_perfFinish() {
         out << "summary,diag_scopes," << scopes << "\n";
         out << "summary,diag_unknown," << unknown << "\n";
     }
+    // --mv-stats: decode this frame's motion vectors (HALF4 .zw = NDC
+    // deltas; px = |mv| * 0.5 * width, matching the TA's prevUV = uv + mv*0.5)
+    // and append magnitude stats — the object-motion evidence for animated
+    // scenes with a static camera (baseline camera-only MVs measure ~0).
+    if (mMvStats) {
+        const auto& img = mPipeline->gbufBaryMotionImage();
+        const auto res = img.size();
+        const size_t pxCount = static_cast<size_t>(res.x) * res.y;
+        luisa::vector<std::byte> raw(pxCount * 8u);
+        core::Renderer::stream() << img.copy_to(raw.data());
+        core::Renderer::stream().synchronize();
+        const auto* h = reinterpret_cast<const luisa::half*>(raw.data());
+        double sum = 0.0, nz = 0.0; float mx = 0.f;
+        for (size_t i = 0; i < pxCount; ++i) {
+            const float mvx = static_cast<float>(h[i * 4u + 2u]);
+            const float mvy = static_cast<float>(h[i * 4u + 3u]);
+            const float mag = std::sqrt(mvx * mvx + mvy * mvy) * 0.5f * res.x;
+            sum += mag;
+            if (mag > 0.25f) nz += 1.0;
+            mx = std::max(mx, mag);
+        }
+        out << "summary,mv_mean_px," << (sum / static_cast<double>(pxCount)) << "\n";
+        out << "summary,mv_max_px," << mx << "\n";
+        out << "summary,mv_frac_gt_0.25px," << (nz / static_cast<double>(pxCount)) << "\n";
+        // 2.5D evidence: |prev_viewz - depth| is 0 for static surfaces under
+        // a static camera; nonzero only where the producer overrode the
+        // static hypothesis (VAT prev pose / object motion / glass).
+        {
+            const auto& dz = mPipeline->gbufDepthImage();
+            const auto& pz = mPipeline->gbufPrevViewZImage();
+            luisa::vector<std::byte> dRaw(pxCount * 4u);
+            luisa::vector<std::byte> pRaw(pxCount * 4u);
+            core::Renderer::stream() << dz.copy_to(dRaw.data())
+                                     << pz.copy_to(pRaw.data());
+            core::Renderer::stream().synchronize();
+            const auto* df = reinterpret_cast<const float*>(dRaw.data());
+            const auto* pf = reinterpret_cast<const float*>(pRaw.data());
+            double moved = 0.0; float maxd = 0.f;
+            for (size_t i = 0; i < pxCount; ++i) {
+                if (df[i] > 1e30f) continue; // sky sentinel
+                const float d = std::abs(pf[i] - df[i]);
+                if (d > 0.005f) moved += 1.0;
+                maxd = std::max(maxd, d);
+            }
+            out << "summary,pvz_frac_moved," << (moved / static_cast<double>(pxCount)) << "\n";
+            out << "summary,pvz_max_delta," << maxd << "\n";
+            // Params-row dump: first float4 of every instance row (VAT gate
+            // evidence — row 0 = {seq_slot, vertex_count, prev_local, frames}).
+            {
+                const auto& pool = *mPipeline->material();
+                const auto& buf = pool.instanceParamsBuffer();
+                const auto rows = static_cast<uint>(buf.size());
+                luisa::vector<luisa::float4> host(rows);
+                core::Renderer::stream() << buf.copy_to(luisa::span<luisa::float4>{host});
+                core::Renderer::stream().synchronize();
+                uint nonzero = 0u;
+                for (uint i = 0u; i + 3u < rows; i += 4u)
+                    if (any(host[i] != luisa::float4(0.f))) ++nonzero;
+                out << "summary,params_instances," << (rows / 4u) << "\n";
+                out << "summary,params_vat_rows," << nonzero << "\n";
+                for (uint i = 0u; i + 3u < rows && nonzero > 0u; i += 4u) {
+                    if (any(host[i] != luisa::float4(0.f))) {
+                        const auto& r = host[i];
+                        out << "summary,params_row0_first,"
+                            << i / 4u << "," << r.x << "," << r.y << "," << r.z << "," << r.w << "\n";
+                        break;
+                    }
+                }
+                // Instance-id histogram (top 8) from gbufVis.x — on-screen
+                // coverage per TLAS instance.
+                {
+                    const auto& vis = mPipeline->gbufVisImage();
+                    const auto res = vis.size();
+                    const size_t vp = static_cast<size_t>(res.x) * res.y;
+                    luisa::vector<std::byte> vRaw(vp * 8u);
+                    core::Renderer::stream() << vis.copy_to(vRaw.data());
+                    core::Renderer::stream().synchronize();
+                    std::unordered_map<uint, size_t> hist;
+                    const auto* vi = reinterpret_cast<const uint*>(vRaw.data());
+                    for (size_t i = 0; i < vp; ++i) hist[vi[i * 2u]]++;
+                    std::vector<std::pair<uint, size_t>> top(hist.begin(), hist.end());
+                    std::sort(top.begin(), top.end(),
+                              [](const auto& a, const auto& b) { return a.second > b.second; });
+                    for (size_t k = 0; k < top.size() && k < 8; ++k)
+                        out << "summary,vis_instance_" << top[k].first << ","
+                            << (static_cast<double>(top[k].second) / static_cast<double>(vp)) << "\n";
+                }
+            }
+        }
+    }
     out.close();
     CI_LOG_I("Perf harness: wrote " << mPerfOut
              << " - fps_median " << (mPerfFpsSamples.empty() ? 0.0 :
@@ -1283,9 +1600,8 @@ void NewTypeEngine::_ensureUiTestImage() {
 void NewTypeEngine::drawUi() {
     if (!mDrawUi) return;
 
-    // Projection selector (docs/non_perspective_camera_report.md) — switching
-    // re-applies the camera projection + decoupled render resolution and
-    // resets accumulation histories.
+    // Projection selector — switching re-applies the camera projection +
+    // decoupled render resolution and resets accumulation histories.
     {
         ImGui::ScopedWindow scpWin("Projection", true);
         ImGui::SetWindowSize(ivec2(300, 220));
@@ -1351,8 +1667,10 @@ void NewTypeEngine::drawUi() {
         ImGui::SetWindowPos(ivec2(5, 5));
         mPipeline->drawUi();
         if (_fxaa) _fxaa->drawUi();
+        if (_presentation) _presentation->drawUi();
 #if NT_ENABLE_EDITOR
         if (_gizmo) _gizmo->drawUi();
+        if (_manipulator) _manipulator->drawUi();
 #endif
 #if NT_DEBUG_VIZ
         // ui_image smoke test — verifies SRV slot allocation, format mapping
@@ -1368,10 +1686,8 @@ void NewTypeEngine::drawUi() {
 #if PHYSICS_TEST
         if (mPhysics) mPhysics->drawUi();
 #endif
-        if (mTimeline) {
-            if(mTimeline->drawUi())
-                wireTimelineCallbacks();
-        }
+        if (mTimeline)
+            mTimeline->drawUi();
 
         if (mScene) mScene->drawUi();
 #if NT_ENABLE_MEDIA_PLAYER
@@ -1413,7 +1729,7 @@ void NewTypeEngine::drawUi() {
         if (_trail) _trail->drawUi();
 #endif
     }
-    // Timeline UI (now creates its own windows)
+    // Timeline UI (creates its own windows)
     if (mTimeline)
         mTimeline->drawTimeline(mTimeline->currentTime(), 500.f, 1280.f);
 }
@@ -1423,9 +1739,8 @@ void NewTypeEngine::setup() {
     // uncaught-exception what()) into a file — windowed apps have no console.
     ci::log::LogManager::instance()->addLogger(
         ci::log::LogManager::instance()->makeLogger<ci::log::LoggerFile>("build/app_log.txt"));
-    // Create renderer — change Backend::CUDA to Backend::DirectX to test DX12.
-    // --dx launch: hand Cinder's RendererD3d12 over so the Luisa device adopts
-    // its ID3D12Device and presentation goes through its swap chain.
+    // --dx launch: hand Cinder's RendererD3d12 over so the Luisa device
+    // adopts its ID3D12Device and presentation goes through its swap chain.
     constexpr core::Backend kBackend = core::Backend::DirectX;
     mDx12Renderer = std::dynamic_pointer_cast<ci::app::RendererD3d12>(getRenderer());
     renderer = core::Renderer::create(
@@ -1439,8 +1754,6 @@ void NewTypeEngine::setup() {
     ImGui::Initialize();
     mCamera = util::Camera::create(getWindow());
 
-    //util::SoundController::get().loadConfig(ci::fs::path("audio/sounds.json"));
-
     //==========================================================================
     // Create Pipeline (compiles shaders, creates G-Buffer + accumulation images)
     //==========================================================================
@@ -1449,8 +1762,28 @@ void NewTypeEngine::setup() {
 #if NT_ENABLE_MEDIA_PLAYER
     {
         namespace fs = std::filesystem;
+        // --video <path> / --video-pause / --video-mip-verify <level>:
+        // validation overrides parsed ahead of the main arg loop below (the
+        // player opens before it). --video-pause freezes frame 0 after open so
+        // A/B captures across builds show the identical published frame.
+        // --video-mip-verify runs the one-shot chain readback vs CPU replica on
+        // the first publish window.
         fs::path videoPath = "D:/Commercial Projects/HuarunVisualiser/assets/videos/cover_space.mp4";
-        // app::getAssetPath("videos/2026_06_23_01_07_22.mp4");
+        bool videoPauseAtStart = false;
+        {
+            const auto& preArgs = getCommandLineArgs();
+            for (size_t i = 0; i < preArgs.size(); ++i) {
+                if (preArgs[i] == "--video" && i + 1 < preArgs.size()) {
+                    videoPath = fs::path(preArgs[i + 1]);
+                    ++i;
+                } else if (preArgs[i] == "--video-pause") {
+                    videoPauseAtStart = true;
+                } else if (preArgs[i] == "--video-mip-verify" && i + 1 < preArgs.size()) {
+                    mVideoMipVerifyLevel = std::atoi(preArgs[i + 1].c_str());
+                    ++i;
+                }
+            }
+        }
         if (fs::exists(videoPath)) {
             mVideoPlayer = std::make_unique<media::VideoPlayer>();
             auto* luDevice = static_cast<ID3D12Device*>(core::Renderer::device().native_handle());
@@ -1459,11 +1792,31 @@ void NewTypeEngine::setup() {
                 mVideoBindlessSlot = static_cast<int>(
                     matPool->register_external_image(mVideoPlayer->image()));
                 // Publish prepared video frames at the post-synchronize point
-                // in beginFrame — see VideoPlayer::publish_due_frame().
+                // in beginFrame — see VideoPlayer::publish_due_frame(). The
+                // verify hook is a one-shot: fires on the first publish window
+                // (the open-site chain build already ran by then; verify_chain
+                // syncs the stream itself).
                 mPipeline->setVideoPublishHook(
-                    [this] { if (mVideoPlayer) mVideoPlayer->publish_due_frame(); });
+                    [this] {
+                        if (!mVideoPlayer) return;
+                        if (mVideoMipVerifyLevel >= 0 && !mVideoMipVerified) {
+                            mVideoMipVerified = true;
+                            mVideoPlayer->verify_chain(
+                                static_cast<uint32_t>(mVideoMipVerifyLevel));
+                        }
+                        mVideoPlayer->publish_due_frame();
+                    });
+                // Chain-refresh gate for the pipelined head. Raw pointer capture matches
+                // the hook's `this` capture lifetime (mVideoPlayer outlives the
+                // pipeline).
+                mPipeline->setVideoChainGate(
+                    &mVideoPlayer->chain_event(),
+                    [player = mVideoPlayer.get()]() noexcept {
+                        return player->chain_fence();
+                    });
                 CI_LOG_D("[Phase6] video player ready, bindless slot=" << mVideoBindlessSlot);
                 mVideoPlayer->set_looping(true);
+                if (videoPauseAtStart) mVideoPlayer->pause();
             }
             else {
                 mVideoPlayer.reset();
@@ -1476,7 +1829,8 @@ void NewTypeEngine::setup() {
 #endif
 
     //==========================================================================
-    // Sample scene selection: --scene cornell|material|room (default "material")
+    // Sample scene selection: --scene <name> (factory list in TestScenes.h;
+    // default = kDefaultScene, currently "testbed")
     //==========================================================================
     mSceneName = test::kDefaultScene;
     const auto& cmdArgs = getCommandLineArgs();
@@ -1489,7 +1843,7 @@ void NewTypeEngine::setup() {
 
     //==========================================================================
     // Perf harness args: --perf <frames> [--perf-out <path>]
-    // [--perf-warmup <n>] [--perf-orbit] (perf review R2 item 1)
+    // [--perf-warmup <n>] [--perf-orbit]
     //==========================================================================
     auto perfValue = [&](size_t i) -> std::string {
         return (i + 1 < cmdArgs.size() && !cmdArgs[i + 1].empty()
@@ -1512,8 +1866,18 @@ void NewTypeEngine::setup() {
             if (!v.empty()) mPerfWarmup = static_cast<uint32_t>(std::stoul(v));
         } else if (cmdArgs[i] == "--perf-orbit") {
             mPerfOrbit = true;
+        } else if (cmdArgs[i] == "--perf-orbit-rev") {
+            mPerfOrbit = true;
+            mPerfOrbitRev = true;
         } else if (cmdArgs[i] == "--perf-shot") {
             mPerfShot = true;
+        } else if (cmdArgs[i] == "--perf-seq") {
+            mPerfSeq = true;
+            mPerfSeqDir = perfValue(i);
+            if (mPerfSeqDir.empty()) {
+                CI_LOG_W("--perf-seq needs a directory argument");
+                mPerfSeq = false;
+            }
         } else if (cmdArgs[i] == "--projection") {
             mProjectionArg = perfValue(i);
         } else if (cmdArgs[i] == "--res") {
@@ -1534,15 +1898,64 @@ void NewTypeEngine::setup() {
         } else if (cmdArgs[i] == "--accum") {
             auto v = perfValue(i);
             if (!v.empty()) mAccumFrames = static_cast<uint32_t>(std::stoul(v));
+        } else if (cmdArgs[i] == "--mutate") {
+            if (i + 1 >= cmdArgs.size()) { CI_LOG_W("--mutate needs a frame argument"); }
+            else mMutateAtFrame = std::stoi(cmdArgs[++i]);
+#if NT_ENABLE_EDITOR
+        } else if (cmdArgs[i] == "--manip-smoke") {
+            // --manip-smoke legs: 'pick' = pick-assert leg, 'drag' = the no-reset
+            // gate (100-frame live drag, accum latch asserted never advancing), bare
+            // = full + TRS sequence + matrix assert. Exit code carries the verdict.
+            const auto isLeg = [](const std::string& a) {
+                return a == "pick" || a == "drag" || a == "remove" || a == "refuse";
+            };
+            const char* leg = (i + 1 < cmdArgs.size() && isLeg(cmdArgs[i + 1]))
+                                  ? cmdArgs[i + 1].c_str() : nullptr;
+            if (leg != nullptr) ++i;
+            const auto mode =
+                leg == nullptr        ? feature::Manipulator::SmokeMode::Full
+                : std::string_view(leg) == "pick"  ? feature::Manipulator::SmokeMode::PickOnly
+                : std::string_view(leg) == "drag"  ? feature::Manipulator::SmokeMode::Drag
+                : std::string_view(leg) == "remove" ? feature::Manipulator::SmokeMode::Remove
+                                                   : feature::Manipulator::SmokeMode::Refuse;
+            feature::Manipulator::get().beginSmoke(mode, 10);
+            CI_LOG_I("manip-smoke mode: " << (leg != nullptr ? leg : "full"));
+#endif
         } else if (cmdArgs[i] == "--shot") {
             mShotPath = perfValue(i);
+        } else if (cmdArgs[i] == "--shot-seq") {
+            mShotSeqPrefix = perfValue(i);
+            mShotSeqFrames = 40u;
+            if (mShotSeqPrefix.empty()) {
+                CI_LOG_W("--shot-seq needs a path prefix argument");
+            }
+        } else if (cmdArgs[i] == "--seq-frames") {
+            auto v = perfValue(i);
+            if (!v.empty()) mShotSeqFrames = static_cast<uint32_t>(std::stoul(v));
+        } else if (cmdArgs[i] == "--env-sky") {
+            // Procedural-sky env A/B hook: skip the default studio HDR so
+            // PipelineInit generates the Rayleigh/Mie sky (elevation/yaw/turbidity
+            // from config.json's "sky" section) and the analytic sun-disc candidate
+            // stream is active.
+            mEnvSky = true;
         } else if (cmdArgs[i] == "--debug-viz") {
             auto v = perfValue(i);
             if (!v.empty()) mPipeline->setShadeDebugVizMode(std::stoi(v));
+        } else if (cmdArgs[i] == "--di-debug-pass") {
+            auto v = perfValue(i);
+            if (!v.empty()) mPipeline->setDiDebugPass(std::stoi(v));
+            CI_LOG_I("DI debug pass bypass: " << v);
+        } else if (cmdArgs[i] == "--debug-tag") {
+            auto v = perfValue(i);
+            if (!v.empty()) mDebugTagArg = std::stoi(v);
+        } else if (cmdArgs[i] == "--mv-stats") {
+            mMvStats = true;
+        } else if (cmdArgs[i] == "--dll-test-shaders") {
+            mDllTestShaders = true;
         } else if (cmdArgs[i] == "--resolver-param") {
-            // Resolver params validation hook (docs/resolver_params_abi_plan.md):
             // --resolver-param <callable> <paramIndex> <value> — applied after
-            // buildScene() (params register during the callable DLL load there).
+            // buildScene() (params register during the callable DLL load in
+            // setup(); buildScene's load is a backstop).
             if (i + 3 < cmdArgs.size()) {
                 mPendingResolverParams.emplace_back(
                     cmdArgs[i + 1],
@@ -1559,6 +1972,24 @@ void NewTypeEngine::setup() {
                  << ", shot=" << mPerfShot
                  << ", out=" << mPerfOut);
     }
+    // Keep the ImGui dock out of per-frame diagnostic captures — the dock
+    // grows between runs and occludes the calibration ramp / probe pixels.
+    if (!mShotSeqPrefix.empty()) {
+        mDrawUi = false;
+        CI_LOG_I("Shot-seq: " << mShotSeqFrames << " per-frame captures -> "
+                 << mShotSeqPrefix << "_fNNN.png");
+    }
+    // P25b: the HUD state gates the SHARC occupancy polls (no consumer
+    // when the UI is hidden).
+    mPipeline->setHudVisible(mDrawUi);
+
+#if defined(_DEBUG)
+    // Load the custom material callable DLL BEFORE the scene builds, so
+    // scenes can resolve resolver tags by name at material-add time
+    // (Pipeline::customResolverTag). buildScene()'s internal call is an
+    // idempotent backstop after this.
+    mPipeline->loadCallableDLL();
+#endif
 
     initGeometries();
 #if !DEMO
@@ -1568,18 +1999,41 @@ void NewTypeEngine::setup() {
     getWindow()->setTitle("NewTypeEngine - realtime pathtracing with ReSTIR [" + mSceneName + "]"
         + newtype::render::kRelaxVizEpochTag);
 #endif
-    mPipeline->addEnvMap(Surface32f::create(
-        loadImage(app::loadAsset("textures/colorful_studio_4k.hdr"))));
+    if (!mEnvSky) {
+        mPipeline->addEnvMap(Surface32f::create(
+            loadImage(app::loadAsset("textures/colorful_studio_4k.hdr"))));
+    }
     // Build TLAS + LightSampler
     mPipeline->buildScene();
-    // Deferred --resolver-param application (params registered during
-    // buildScene's callable DLL load).
+    // Deferred --resolver-param application (params registered during the
+    // callable DLL load in setup(); buildScene's load is a backstop).
     for (const auto& [name, idx, value] : mPendingResolverParams) {
         if (!mPipeline->material()->setResolverParamValue(name, idx, value)) {
             CI_LOG_W("Resolver param apply failed: '" << name << "' idx " << idx);
         }
     }
     mPendingResolverParams.clear();
+
+#if defined(_DEBUG) && defined(RT_RUNTIME)
+    // Exercise the general shader-DLL lane with the two generators shipped
+    // in the .sln. No dispatch wiring: performReload (pumped from
+    // Pipeline::render) runs the full build/load/create/swap cycle, which is
+    // the machinery under test. Load failures log and continue (last-good
+    // guarantee).
+    if (mDllTestShaders) {
+        auto& sm = core::ShaderManager::instance();
+        sm.launch();
+        {
+            TestShader gen;
+            sm.loadShader(gen, /*hotReload=*/true);
+        }
+        {
+            SimpleTestShader gen;
+            sm.loadShader(gen, /*hotReload=*/true);
+        }
+    }
+#endif
+
     initFeatures();
     loadScene();
 
@@ -1594,16 +2048,30 @@ void NewTypeEngine::setup() {
     // Timeline
     //==========================================================================
     mTimeline = std::make_unique<timeline::Timeline>();
+    registerTimelineCustomActions();
+#if NT_ENABLE_TIMELINE_EDITOR
+    // Event-inspector pickers resolve through the pipeline's shape-name
+    // registry (set once; queried each UI frame).
+    mTimeline->setTargetNameProvider([this] {
+        std::vector<std::string> names;
+        for (const auto& ns : mPipeline->getShapeNames())
+            names.emplace_back(ns.name);
+        return names;
+    });
+    mTimeline->setTargetExists([this](const std::string& name) {
+        return mPipeline->findShape(name) != scene::kInvalidShapeId;
+    });
+#endif
     auto tlPath = app::getAssetPath("timeline.json");
     if (fs::exists(tlPath)) {
         mTimeline->load(tlPath);
-        wireTimelineCallbacks();
+        // Wiring happens on the first update via the timeline's dirty flag.
     }
 
     // Load saved engine config (parameters, feature toggles; materials now
     // load with the scene above)
     mPipeline->loadConfig(app::getAssetPath("config.json"));
-    //mCamera->camUi().disable();
+    mPipeline->setFramesInFlight(2u);
 
     // Non-perspective projection from --projection (after loadConfig so a
     // saved denoiser/renderScale config cannot fight the override/gates).
@@ -1633,7 +2101,6 @@ void NewTypeEngine::setup() {
     
     auto& sm = newtype::core::ShaderManager::instance();
 
-    // point cloud move shader
 #if NT_ALLOW_RASTER_FEATURES
     sm.registerShader<1>("PointCloudUpdate", [&](
         compute::BufferVar<luisa::float4> pos_buffer,
@@ -1664,14 +2131,20 @@ void NewTypeEngine::setup() {
             vel = make_float3(0.f);
         };
 
-        //auto tmp = clamp(pos.xyz() + vel * .0035f, make_float3(-1.f), make_float3(1.f));
         pos_buffer.write(i, make_float4(tmp, pos.w));
         vel_buffer.write(i, make_float4(vel, prev_alpha));
     });
     _pcUpdateShader.assign("PointCloudUpdate");
 #endif
 
+    // NT_FREEZE_TIME also pins the startup clock so frame 0 already renders
+    // the frozen pose (see the update-loop note).
     mTime = app::getElapsedSeconds();
+    {
+        const char* envFreeze = std::getenv("NT_FREEZE_TIME");
+        if (envFreeze)
+            mTime = static_cast<float>(std::atof(envFreeze));
+    }
 
     // Tear the engine down while the renderer is still alive on window close
     // (see shutdownEngine()). Connected after ImGui::Initialize() so the
@@ -1687,12 +2160,30 @@ void NewTypeEngine::shutdownEngine() {
     if (_engineDown)
         return;
     _engineDown = true;
+    // Destroy the pipeline FIRST: ~Pipeline syncs the render/compute/buffer
+    // streams and drains the graveyard, so scene-owned GPU resources
+    // (TetCageGeometry / VATMesh buffers) free only after queued work
+    // completes.
+    //
+    // The dtor runs explicitly and the storage is then released rather than
+    // deleted: freeing the Pipeline block through LC's mimalloc-backed
+    // allocator faults in mi_free at exit (segment-cache AV in luisa-core;
+    // the defect is specific to freeing this long-lived block). We are one
+    // step from process exit; the bounded leak is reclaimed by the OS.
+    if (mPipeline) {
+        mPipeline->~Pipeline();
+        mPipeline.release();
+    }
     mScene.reset();
-    mPipeline.release();
     renderer.reset();
 }
 
 void NewTypeEngine::update() {
+    // Frame-boundary resize application: the one point guaranteed outside
+    // the [beginFrame, render] bracket and ahead of every per-frame consumer
+    // (UI frame sizing, scene update, render).
+    _applyPendingResize();
+
     // Dx12 present mode: CinderImGui auto-render is disabled there, so the
     // ImGui frame must be opened before any UI code runs this app frame
     // (drawUi() at the end of update() builds inside it; DxPresent renders it
@@ -1706,27 +2197,40 @@ void NewTypeEngine::update() {
         renderer->beginUiFrame(uiDt, getWindowWidth(), getWindowHeight());
     }
 
+    if (mPipeline)
+        leak_churn_tick(*mPipeline, getElapsedFrames());
+
     // Advance time every frame regardless of mTick so the denoiser (and any
-    // other dt-dependent subsystem) always sees a valid delta. Previously
-    // mDt was frozen at 0 (or a stale value) when mTick was off, which made
-    // the denoiser's EMA alphas go to zero and produced misleading
-    // "frozen vs flickering" comparisons when toggling mTick to test physics.
+    // other dt-dependent subsystem) always sees a valid delta (dt = 0
+    // collapses the denoiser's EMA alphas).
     float currTime = app::getElapsedSeconds();
-    mDt = glm::clamp(currTime - mTime, 1.f / 90.f, 1.f / 30.f);
+    // NT_FREEZE_TIME repro harness — identical pose per frame; mDt stays live
+    static const float sFrozenTime = [] {
+        const char* env = std::getenv("NT_FREEZE_TIME");
+        return env ? static_cast<float>(std::atof(env)) : -1.0f;
+    }();
+    if (sFrozenTime >= 0.0f)
+        currTime = sFrozenTime;
+    // The 1/90 lower bound pins the sim clock near 90 fps on top of DWM
+    // composition — at most ~0.6 ms of any pipelining gain is visible
+    // through it. --perf drops the floor to 1 ms so measurements run
+    // uncapped (not 0: dt = 0 collapses the denoiser's EMA alphas).
+    const float dtMin = mPerfMode ? (1.f / 1000.f) : (1.f / 90.f);
+    mDt = glm::clamp(currTime - mTime, dtMin, 1.f / 30.f);
 
     if (mTick) {
 #if DEMO
         if (mFlock) {
             float dt = 30.f * mDt;
-            const float zoneRadius = .65f / 4.5f;// mix(120., 80., type);
+            const float zoneRadius = .65f / 4.5f;
             const float zoneRadiusSqrd = zoneRadius * zoneRadius;
-            const float minThresh = .36f;//mix(.5, .55, type); //.6
-            const float maxThresh = .81f;//mix(.9,  .8,  type);
-            const float crowdMulti = .4f;//mix(.3, .4,  type);
+            const float minThresh = .36f;
+            const float maxThresh = .81f;
+            const float crowdMulti = .4f;
             const float maxSpeed = .68f;
             const float minSpeed = .12f;
 
-            const float myRadius = .05f; //6.
+            const float myRadius = .05f;
             const float scale = 1.25f;
             float shrink = glm::clamp((mTimeline->currentTime() - 30.f) / 2.f, .0f, 1.f);
             float h = .25f * (1.f - shrink);
@@ -1801,17 +2305,14 @@ void NewTypeEngine::update() {
                         float percent = distSqrd / zoneRadiusSqrd + 0.0000001f;
                         crowded += (1.f - percent) * crowdMulti;
 
-                        // IF FISH IS CLOSE, REPEL
                         if (percent < minThresh) {
                             float F = glm::clamp(minThresh / percent - 1.f, .0f, 1.f);
                             acc += dirNorm * F * accMulti;
-                        // IF FISH IS IN THE SWEET SPOT, ALIGN	
                         } else if (percent < maxThresh) {
                             float threshDelta = maxThresh - minThresh;
                             float adjustedPercent = (percent - minThresh) / (threshDelta + 0.0000001f);
                             float F = (1.f - (glm::cos(adjustedPercent * 6.28318f) * -0.5f + 0.5f));
                             acc += glm::normalize(onode.v + vec3(.000001f)) * F * accMulti;
-                        // IF FISH IS FAR, BUT WITHIN THE ACCEPTABLE ZONE, ATTRACT	
                         } else if (dist < zoneRadius) {
                             float threshDelta = 1.f - maxThresh;
                             float adjustedPercent = (percent - maxThresh) / (threshDelta + 0.0000001f);
@@ -1828,11 +2329,9 @@ void NewTypeEngine::update() {
                     vec3 dirToLantern = my.p - lantern.p;
                     float distToLanternSqrd = glm::dot(dirToLantern, dirToLantern);
 
-                    // IF WITHIN THE ZONE, REACT TO THE LANTERN
                     if (distToLanternSqrd > minRad && distToLanternSqrd < maxRad) {
                         float per = (maxRad - minRad) / (distToLanternSqrd - .5f * minRad);
                         acc -= glm::normalize(dirToLantern + vec3(.000001f)) * per * .1275f * dt;
-                    // IF TOO CLOSE, MOVE AWAY MORE RAPIDLY
                     } else if (distToLanternSqrd < 16.f * myRadius * myRadius) {
                         acc += 3.25f * glm::normalize(dirToLantern + vec3(.000001f)); 
                     }
@@ -1884,23 +2383,25 @@ void NewTypeEngine::update() {
 
     mTime = currTime;
 
-    // Harness orbit (perf review R2 item 1): deterministic slow orbit around
-    // the camera UI pivot — exercises temporal/spatial reuse, motion vectors
-    // and ReLAX TA under motion. Runs before the cam() sync below.
+    // Harness orbit: deterministic slow orbit around the camera UI pivot —
+    // exercises temporal/spatial reuse, motion vectors and ReLAX TA under
+    // motion. Runs before the cam() sync below.
     if (mPerfMode && mPerfOrbit) {
         auto& ciCam = mCamera->ciCam();
         if (mPerfOrbitAngle == 0.f) {
             mPerfOrbitEye0 = ciCam.getEyePoint();
             mPerfOrbitAngle = 1e-6f; // mark initialized (never exactly 0 again)
-        } else {
+        } else if (!(mPerfOrbitRev && mPerfOrbitAngle >= 2.f * 3.14159265358979f)) {
             mPerfOrbitAngle += mDt * 0.3f; // ~0.3 rad/s
         }
-        float c = std::cos(mPerfOrbitAngle), s = std::sin(mPerfOrbitAngle);
-        glm::vec3 e0 = mPerfOrbitEye0;
-        glm::vec3 eye(e0.x * c + e0.z * s, e0.y, -e0.x * s + e0.z * c);
-        glm::vec3 target = ciCam.getPivotPoint();
-        ciCam.setEyePoint(eye);
-        ciCam.lookAt(eye, target);
+        if (!(mPerfOrbitRev && mPerfOrbitAngle >= 2.f * 3.14159265358979f - mDt * 0.3f)) {
+            float c = std::cos(mPerfOrbitAngle), s = std::sin(mPerfOrbitAngle);
+            glm::vec3 e0 = mPerfOrbitEye0;
+            glm::vec3 eye(e0.x * c + e0.z * s, e0.y, -e0.x * s + e0.z * c);
+            glm::vec3 target = ciCam.getPivotPoint();
+            ciCam.setEyePoint(eye);
+            ciCam.lookAt(eye, target);
+        }
     }
 
     const bool cameraMoved = mCamera->update();
@@ -1940,12 +2441,9 @@ void NewTypeEngine::draw() {
     }
 
     gl::clear(Color(0.1f, 0.1f, 0.15f));
-    //if(mTick)
     render();
     gl::draw(renderer->currentTexture(), getWindowBounds());
 
-    // Capture frame for recording/screenshot
-    //if (mTick && mTimeline->isPlaying() && renderer->recorder())
         renderer->recorder()->update(renderer->captureFbo());
 }
 
@@ -1960,8 +2458,10 @@ void NewTypeEngine::keyDown(KeyEvent event) {
         mTick = !mTick;
     else if (event.getCode() == KeyEvent::KEY_s)
         renderer->recorder()->saveScreenshot();
-    else if (event.getCode() == KeyEvent::KEY_u)
+    else if (event.getCode() == KeyEvent::KEY_u) {
         mDrawUi = !mDrawUi;
+        if (mPipeline) mPipeline->setHudVisible(mDrawUi);
+    }
     else if (event.getCode() == KeyEvent::KEY_c)
         mCamera->camUi().enable(!mCamera->camUi().isEnabled());
     else if (event.getCode() == KeyEvent::KEY_r)
@@ -1981,8 +2481,25 @@ void NewTypeEngine::keyDown(KeyEvent event) {
 }
 
 void NewTypeEngine::resize() {
+    // Deferred to the frame boundary: WM_SIZE (and Cinder's unconditional
+    // post-setup resize) runs synchronously on the UI thread inside the
+    // message pump. Applying the GPU recreation inline can land between
+    // beginFrame() and render() — invalidating the live command list — and
+    // turns every drag step into an immediate blocking sync + image-family
+    // recreation storm. Queue here; update() applies at the frame boundary
+    // and coalesces to at most one recreation per frame.
+    mResizePending = true;
+    mPendingWidth  = getWindowWidth();
+    mPendingHeight = getWindowHeight();
+}
+
+void NewTypeEngine::_applyPendingResize() {
+    if (!mResizePending)
+        return;
+    mResizePending = false;
     if (renderer) {
-        renderer->resize(getWindowWidth(), getWindowHeight());
+        renderer->resize(static_cast<uint32_t>(mPendingWidth),
+                         static_cast<uint32_t>(mPendingHeight));
     }
     // Aspect follows the RENDER resolution: with a decoupled size override
     // (non-perspective harness) the window ratio would squeeze the frustum —
@@ -1995,15 +2512,70 @@ void NewTypeEngine::resize() {
     else
         mCamera->ciCam().setAspectRatio(getWindowAspectRatio());
 
-    mPipeline->resize(getWindowWidth(), getWindowHeight());
+    mPipeline->resize(static_cast<uint32_t>(mPendingWidth),
+                      static_cast<uint32_t>(mPendingHeight));
 }
 
 void NewTypeEngine::mouseDown(MouseEvent event) {
+#if NT_ENABLE_EDITOR
+    // Manipulator routing, fixed order: (1) ImGui panel hit — the event
+    // belongs to the UI; (2) Manipulator consume (handle press or pick
+    // latch) — consumed events never orbit; (3) camera orbit. Only LEFT
+    // presses reach the manipulator (left-click picks/drags; right and
+    // middle stay pure camera).
+    if (ImGui::GetCurrentContext() != nullptr && ImGui::GetIO().WantCaptureMouse)
+        return;
+    if (event.isLeft() && feature::Manipulator::get().onMouseDown(event.getX(), event.getY(),
+            (event.isShiftDown() ? feature::Manipulator::kModShift : 0u) |
+            (event.isControlDown() ? feature::Manipulator::kModCtrl : 0u) |
+            (event.isAltDown() ? feature::Manipulator::kModAlt : 0u)))
+        return;
+#endif
     mCamera->mouseDown(event);
 }
 
 void NewTypeEngine::mouseDrag(MouseEvent event) {
+#if NT_ENABLE_EDITOR
+    if (ImGui::GetCurrentContext() != nullptr && ImGui::GetIO().WantCaptureMouse)
+        return;
+    // Drags feed the service; when a manipulator drag is active the camera
+    // must not orbit (the service consumed the original press).
+    feature::Manipulator::get().onMouseMove(event.getX(), event.getY(),
+        (event.isShiftDown() ? feature::Manipulator::kModShift : 0u) |
+        (event.isControlDown() ? feature::Manipulator::kModCtrl : 0u) |
+        (event.isAltDown() ? feature::Manipulator::kModAlt : 0u));
+    if (feature::Manipulator::get().hasSelection() && feature::Manipulator::get().dragActive())
+        return;
+#endif
     mCamera->mouseDrag(event);
+}
+
+void NewTypeEngine::mouseUp(MouseEvent event) {
+#if NT_ENABLE_EDITOR
+    if (ImGui::GetCurrentContext() != nullptr && ImGui::GetIO().WantCaptureMouse)
+        return;
+    // Left release confirms a pending pick click (right/middle releases
+    // never armed one).
+    if (event.isLeft()) {
+        feature::Manipulator::get().onMouseUp(event.getX(), event.getY(),
+            (event.isShiftDown() ? feature::Manipulator::kModShift : 0u) |
+            (event.isControlDown() ? feature::Manipulator::kModCtrl : 0u) |
+            (event.isAltDown() ? feature::Manipulator::kModAlt : 0u));
+    }
+#endif
+    // Cinder's CameraUi needs no mouseUp; nothing else to do.
+}
+
+void NewTypeEngine::mouseMove(MouseEvent event) {
+#if NT_ENABLE_EDITOR
+    if (ImGui::GetCurrentContext() != nullptr && ImGui::GetIO().WantCaptureMouse)
+        return;
+    feature::Manipulator::get().onMouseMove(event.getX(), event.getY(),
+        (event.isShiftDown() ? feature::Manipulator::kModShift : 0u) |
+        (event.isControlDown() ? feature::Manipulator::kModCtrl : 0u) |
+        (event.isAltDown() ? feature::Manipulator::kModAlt : 0u));
+#endif
+    // No camera behavior on plain hover.
 }
 
 void NewTypeEngine::mouseWheel(MouseEvent event) {
@@ -2024,16 +2596,21 @@ bool sUseDx12Present(const std::vector<std::string>& args) {
     }
     return useDx12;
 }
-} // namespace
+}
 
 CINDER_APP(NewTypeEngine, RendererGl, [](App::Settings* settings) {
-    settings->setWindowSize (1920, 1080);
+    settings->setWindowSize (1440, 1440);
     settings->setResizable  (true);
     settings->setTitle      ("NewTypeEngine - realtime pathtracing with ReSTIR");
     settings->setConsoleWindowEnabled();
 
     if (sUseDx12Present(ci::app::Platform::get()->getCommandLineArgs())) {
-        settings->setDefaultRenderer(ci::app::RendererD3d12::create(
-            ci::app::RendererD3d12::Options().vsync(false)));
+        ci::app::RendererD3d12::Options opts;
+        opts.vsync(false);
+        // NT_D3D12_DEBUG=1: D3D12 debug layer (requires the "Graphics Tools"
+        // Windows feature) — capture its OutputDebugString output with a DBWIN
+        // listener.
+        if (std::getenv("NT_D3D12_DEBUG")) opts.debugLayer(true);
+        settings->setDefaultRenderer(ci::app::RendererD3d12::create(opts));
     }
 })

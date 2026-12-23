@@ -24,12 +24,11 @@ namespace newtype::util {
 			return luisa::make_float3(v.x, v.y, v.z);
 		}
 
-		// Helper to convert vec2 to luisa::float2
 		luisa::float2 toFloat2(const ci::vec2& v) noexcept {
 			return luisa::make_float2(v.x, v.y);
 		}
 
-	} // namespace
+	}
 
 	luisa::compute::Mesh& Mesh::pack(ci::TriMesh& triMesh) {
 		auto& device = core::Renderer::device();
@@ -60,18 +59,17 @@ namespace newtype::util {
 		std::vector<Vertex> vertices(numVert);
 
 		for (uint32_t i = 0; i < numVert; i++) {
-			// Use Vertex::encode() for compact storage
 			vertices[i] = Vertex::encode(
-				toFloat3(positions[i]),      // position
-				toFloat3(normals[i]),         // normal
+				toFloat3(positions[i]),
+				toFloat3(normals[i]),
 				luisa::make_float4(1.f, 0.f, 0.f, 1.f),  // default tangent
-				texCoords ? toFloat2(texCoords[i]) : luisa::make_float2(0.0f, 0.0f)  // uv
+				texCoords ? toFloat2(texCoords[i]) : luisa::make_float2(0.0f, 0.0f)
 			);
 		}
 
 		//----------------------------------------------------------------------
-		// Triangles from the index stream, then weld bit-identical duplicates
-		// (A1) — bit-identical rendering, smaller buffers.
+		// Triangles from the index stream, then weld bit-identical duplicates —
+		// bit-identical rendering, smaller buffers.
 		//----------------------------------------------------------------------
 		std::vector<Triangle> triangles(numTri);
 		const auto& indices = triMesh.getIndices();
@@ -91,11 +89,10 @@ namespace newtype::util {
 		compute::Buffer<Triangle> triangleBuffer = device.create_buffer<Triangle>(numTri);
 		auto& stream = core::Renderer::stream();
 
-		// A2: upload stages through the active GPU layout (fp32 identity).
+		// Upload stages through the active GPU layout (fp32 identity).
 		util::upload_vertex_buffer(
 			mVertexBuffer, std::span<const Vertex>{vertices}, stream);
 
-		// Extract positions for legacy buffer
 		if (mRequirePosBuffer) {
 			mPositionBuffer = device.create_buffer<luisa::float3>(numVert);  // Legacy support
 			std::vector<luisa::float3> positionsOnly(numVert);
@@ -131,7 +128,6 @@ namespace newtype::util {
 
 	void Mesh::setMaterialIndex(uint primIdx, uint materialIdx) {
 		if (!mMaterialIndices) {
-			// Lazy initialization: create buffer on first use
 			auto& device = core::Renderer::device();
 			uint triangleCount = mMesh.triangle_count();
 			mMaterialIndices = device.create_buffer<uint>(triangleCount);
@@ -141,9 +137,6 @@ namespace newtype::util {
 			core::Renderer::stream() << mMaterialIndices.copy_from(indices.data()) << synchronize();
 		}
 
-		// Upload single index - need to copy entire buffer for this single update
-		// TODO: Implement a more efficient approach (e.g., Command::copy_to_buffer)
-		// For now, this is inefficient but functional
 		uint triangleCount = mMesh.triangle_count();
 		std::vector<uint> indices(triangleCount);
 		mMaterialIndices.copy_to(indices.data());

@@ -24,7 +24,6 @@
 /// Host provides this — the DLL calls it for each custom callable.
 using CallableRegisterFn = std::uint32_t(*)(const char* name, std::any resolve);
 
-/// Function pointer: clear all custom callables.
 using CallableClearFn = void(*)();
 
 // --- ABI v2: runtime tuning params (docs/resolver_params_abi_plan.md) --------
@@ -87,7 +86,7 @@ CUSTOM_MATERIAL_API void registerMaterialCallables2(
 CUSTOM_MATERIAL_API void unregisterMaterialCallables(CallableClearFn clearFn);
 
 /**
- * @brief Layout-ABI version the DLL was built against (track B2).
+ * @brief Layout-ABI version the DLL was built against.
  *
  * The engine compares this against newtype::render::kCallableAbiVersion and
  * force-rebuilds the DLL on mismatch or absence — SurfaceData / MaterialData
@@ -98,4 +97,4 @@ CUSTOM_MATERIAL_API void unregisterMaterialCallables(CallableClearFn clearFn);
  */
 CUSTOM_MATERIAL_API std::uint32_t ntCallableAbiVersion(void);
 
-} // extern "C"
+}

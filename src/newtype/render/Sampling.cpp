@@ -87,4 +87,4 @@ Float power_heuristic(Expr<float> fPdf, Expr<float> gPdf) noexcept {
     return power_heuristic(1u, fPdf, 1u, gPdf);
 }
 
-} // namespace newtype::render
+}

@@ -18,7 +18,6 @@
 #include "newtype/core/IShaderGenerator.h"
 
 {% if forward_declarations %}
-// Forward declarations
 {% for decl in forward_declarations %}
 {{ decl }}
 {% endfor %}
@@ -52,7 +51,6 @@ public:
     {{ class_name }}() = default;
     ~{{ class_name }}() override = default;
 
-    // IShaderGenerator interface
     [[nodiscard]] std::string getName() const override { return "{{ function_suffix }}"; }
     [[nodiscard]] std::string getTypeName() const override { return "{{ class_name }}"; }
 

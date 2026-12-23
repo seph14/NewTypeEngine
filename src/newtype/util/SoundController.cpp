@@ -27,7 +27,7 @@ bool isAudioFile(const fs::path& p) {
     for (auto&& e : kSupportedAudioExts) if (ext == e) return true;
     return false;
 }
-} // namespace
+}
 
 // ============================================================================
 // Construction / destruction
@@ -290,7 +290,6 @@ void SoundController::drawUi() {
     ImGui::Separator();
 #endif
 
-    // ----- BGM transport -----
     if (ImGui::CollapsingHeader("BGM", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::ScopedId bgmScope("bgm");
         if (!_bgm.node) {
@@ -306,7 +305,6 @@ void SoundController::drawUi() {
         }
     }
 
-    // ----- Effects -----
     for (auto& [id, def] : _effects) {
         ImGui::ScopedId idScope(id.c_str());
         if (!ImGui::CollapsingHeader(id.c_str())) continue;
@@ -328,7 +326,6 @@ void SoundController::drawUi() {
 #endif
         }
 
-        // Snapshot the uid list — erase happens inside the loop buttons below.
         vector<int> uids;
         uids.reserve(def.active.size());
         for (auto& [uid, n] : def.active) uids.push_back(uid);
@@ -348,6 +345,6 @@ void SoundController::drawUi() {
     }
 }
 
-} // namespace newtype::util
+}
 
-#endif // NT_ENABLE_AUDIO
+#endif

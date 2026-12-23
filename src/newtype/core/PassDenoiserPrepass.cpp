@@ -23,8 +23,10 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 	//==========================================================================
 	_relaxPrepass = device.compile<2>([&](
 		BufferVar<RelaxConstants> consts,
-		ImageFloat io_Diff,
-		ImageFloat io_Spec,
+		ImageFloat in_Diff,
+		ImageFloat in_Spec,
+		ImageFloat out_Diff,
+		ImageFloat out_Spec,
 		ImageFloat gIn_Normal_Roughness,
 		ImageFloat gIn_ViewZ,
 		ImageFloat gIn_Tiles
@@ -33,29 +35,36 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 		set_name("relax_prepass");
 		UInt2 pixelPos = dispatch_id().xy();
 		auto c = consts.read(0u);
-		// Compile-time projection tag (§9 perf fix): C++ constant — every
+		// Compile-time projection tag: C++ constant — every
 		// projection condition below folds in DXC, so the perspective build
 		// keeps the pre-projection instruction sequence.
 		const uint bakedProjection = _bakedProjection;
 
+		// Out-of-place: the raw input images are READ-ONLY here (the noisy
+		// consumers upstream of the prepass keep their raw content) and every
+		// rejected pixel PASSES THROUGH - an unwritten destination texel would
+		// hold stale heap content.
 		UInt rectW = cast<uint>(c.gRectSizeX);
 		UInt rectH = cast<uint>(c.gRectSizeY);
-		
-		// Tile-based early out
+
 		UInt2 tilePos = pixelPos >> 4u;
-		//Float isSky = gIn_Tiles.read(tilePos).x;
 		$if(Expr{ gIn_Tiles.read(tilePos).x != 0.0f } | pixelPos.x >= rectW | pixelPos.y >= rectH) {
+			out_Diff.write(pixelPos, in_Diff.read(pixelPos));
+			out_Spec.write(pixelPos, in_Spec.read(pixelPos));
 			$return();
 		};
 
 		Float2 rectSizeInv = make_float2(c.gRectSizeInvX, c.gRectSizeInvY);
 		Float denoisingRange = c.gDenoisingRange;
 		Float centerViewZ = luisa::compute::abs(gIn_ViewZ.read(pixelPos).x);
-		$if(centerViewZ > denoisingRange) { $return(); };
+		$if(centerViewZ > denoisingRange) {
+			out_Diff.write(pixelPos, in_Diff.read(pixelPos));
+			out_Spec.write(pixelPos, in_Spec.read(pixelPos));
+			$return();
+		};
 
-		// Read center data
-		Float4 centerDiff = io_Diff.read(pixelPos);
-		Float4 centerSpec = io_Spec.read(pixelPos);
+		Float4 centerDiff = in_Diff.read(pixelPos);
+		Float4 centerSpec = in_Spec.read(pixelPos);
 		Float4 centerNR = gIn_Normal_Roughness.read(pixelPos);
 
 		// Checkerboard bilateral resolve (NRD PrePass approach):
@@ -76,15 +85,15 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 			Float ws = wL + wR;
 			$if(ws > 0.0f) {
 				Float invWs = 1.0f / ws;
-				Float4 dL = io_Diff.read(make_uint2(nbLx, pixelPos.y));
-				Float4 dR = io_Diff.read(make_uint2(nbRx, pixelPos.y));
+				Float4 dL = in_Diff.read(make_uint2(nbLx, pixelPos.y));
+				Float4 dR = in_Diff.read(make_uint2(nbRx, pixelPos.y));
 				centerDiff = (dL * wL + dR * wR) * invWs;
-				Float4 sL = io_Spec.read(make_uint2(nbLx, pixelPos.y));
-				Float4 sR = io_Spec.read(make_uint2(nbRx, pixelPos.y));
+				Float4 sL = in_Spec.read(make_uint2(nbLx, pixelPos.y));
+				Float4 sR = in_Spec.read(make_uint2(nbRx, pixelPos.y));
 				centerSpec = (sL * wL + sR * wR) * invWs;
 			};
 		};
-		Float3 centerNormal = luisa::compute::normalize(centerNR.xyz() * 2.0f - 1.0f);
+		Float3 centerNormal = luisa::compute::normalize(centerNR.xyz());
 		Float centerRoughness = luisa::compute::fract(centerNR.w);  // unpack roughness from packed matID+roughness
 
 		// NRD PrePass clamps the specular hit distance to the denoising range
@@ -92,17 +101,14 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 		centerSpec.w = luisa::compute::clamp(centerSpec.w, 0.0f, denoisingRange);
 
 		// Center world position — NRD GetCurrentWorldPosFromClipSpaceXY form
-		// (RELAX_Common.hlsli:75-80): viewZ * (fwd + right·cx ± up·cy). NRD's
+		// (RELAX_Common.hlsli:75-80): viewZ * (fwd + right·cx + up·cy). NRD's
 		// minus sign assumes its Y-DOWN uv; this engine's texel uv is Y-UP
 		// (row 0 = screen bottom, the same space the TA reconstructs in), so
-		// the faithful engine form is +up·cy with cy = uv·2−1. The former −up
-		// mirrored every reconstructed position about the camera's horizontal
-		// axis (latent: internally-consistent plane gates masked it).
+		// the engine form is +up·cy with cy = uv·2−1.
 		Float2 clipXY = (make_float2(pixelPos) + 0.5f) * rectSizeInv * 2.0f - 1.0f;
 		Float3 frustumFwd = c.gFrustumForward.xyz();
 		Float3 frustumRight = c.gFrustumRight.xyz();
 		Float3 frustumUp = c.gFrustumUp.xyz();
-		// Point-origin projections: viewZ * pixel-direction(uv) (§5.4).
 		Float3 reconDir = def((frustumFwd + frustumRight * clipXY.x + frustumUp * clipXY.y));
 		if (bakedProjection != 0u) {
 			// Pano state: element 1 of the constants buffer (aliased members)
@@ -115,7 +121,6 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 
 		Float unproject = c.gUnproject;
 
-		// View vector for specular
 		Float3 V = luisa::compute::normalize(-centerWorldPos);
 		Float NoV = luisa::compute::abs(luisa::compute::dot(centerNormal, V));
 
@@ -131,7 +136,6 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 		Float specMagicCurve = (1.0f - luisa::compute::exp2(-200.0f * _smcR * _smcR))
 		                     * luisa::compute::sqrt(luisa::compute::sqrt(_smcR));
 
-		// Hit distance factors
 		Float diffHitDist = ite(centerDiff.w == 0.0f, 1.0f, centerDiff.w);
 		Float specHitDist = ite(centerSpec.w == 0.0f, 1.0f, centerSpec.w);
 		Float frustumSize = unproject * luisa::compute::abs(centerViewZ)
@@ -139,7 +143,6 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 		Float diffHitDistFactor = diffHitDist / (diffHitDist + frustumSize);
 		Float specHitDistFactor = (specHitDist * NoLobeDir) / (specHitDist * NoLobeDir + frustumSize);
 
-		// World-space blur radii
 		Float diffBlurRadius = c.gDiffBlurRadius * diffHitDistFactor;
 		Float specBlurRadius = c.gSpecBlurRadius * specHitDistFactor * specMagicCurve;
 
@@ -157,19 +160,13 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 		Float specLobeMinBlurRadius = lobeRadiusWorld / pixelWorldSizeAtHit;
 		specBlurRadius = luisa::compute::min(specBlurRadius, specLobeMinBlurRadius);
 
-		// Accumulation for diffuse
 		Float diffSumW = def(1.0f);
 		Float3 diffSum = centerDiff.xyz();
 		Float diffHdSumW = def(1.0f);
 		Float diffHdSum = centerDiff.w;
 
 		// Accumulation for specular — RGB is a weighted blur; the hit distance is
-		// a MIN over a fixed 1px ring (see the min block below). The former
-		// weighted-average .w systematically OVERSHOT along hit-distance
-		// discontinuities (highlight edges), displacing the virtual-motion ray
-		// beyond the true previous highlight position (RC2); the intermediate
-		// NRD-style wide stochastic min temporally flickered at the same
-		// discontinuities (RC2 follow-up, report §12 R2).
+		// a MIN over a fixed 1px ring (see the min block below).
 		Float specSumW = def(1.0f);
 		Float3 specSum = centerSpec.xyz();
 		// NRD: specularHitT = (.a == 0) ? gDenoisingRange : .a; minHitT init from it
@@ -211,9 +208,7 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 			Float rotCos = luisa::compute::cos(rotAngle);
 			Float rotSin = luisa::compute::sin(rotAngle);
 
-			// Poisson tap helper lambda - inlined 8 times
 			auto prepassSample = [&](Float2 pOff) noexcept {
-				// Rotate offset by per-frame rotator
 				Float2 rOff = make_float2(
 					pOff.x * rotCos - pOff.y * rotSin,
 					pOff.x * rotSin + pOff.y * rotCos);
@@ -233,10 +228,15 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 				UInt2 sp = make_uint2(samplePosInt);
 
 				Float sampleViewZ = luisa::compute::abs(gIn_ViewZ.read(sp).x);
-				$if(sampleViewZ > denoisingRange) { $return(); };
+				// Rejected taps fold into a 0 weight instead of a \$return(): a
+				// kernel-scope return here would skip the final out_* writes and
+				// leave the destination texel at stale heap content (BUG-18's
+				// out-of-place half). Everything between here and the
+				// accumulators is side-effect-free reads, so a 0-weight multiply
+				// is semantically identical to the early-out.
 
 				Float4 sampleNR = gIn_Normal_Roughness.read(sp);
-				Float3 sampleNormal = luisa::compute::normalize(sampleNR.xyz() * 2.0f - 1.0f);
+				Float3 sampleNormal = luisa::compute::normalize(sampleNR.xyz());
 				Float sampleRoughness = luisa::compute::fract(sampleNR.w);
 
 				Float2 sampleClipXY = (make_float2(sp) + 0.5f) * rectSizeInv * 2.0f - 1.0f;
@@ -259,7 +259,7 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 				Float gaussianW = luisa::compute::exp(-offsetLen * offsetLen * 2.0f);
 
 				Float baseW = geometryW * gaussianW;
-				$if(baseW < 1e-4f) { $return(); };
+				Float rejectW = ite(sampleViewZ <= denoisingRange & baseW >= 1e-4f, 1.0f, 0.0f);
 
 				Float angle = luisa::compute::acos(
 					luisa::compute::clamp(luisa::compute::dot(centerNormal, sampleNormal), -1.0f, 1.0f));
@@ -270,14 +270,14 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 					1.0f - luisa::compute::smoothstep(0.0f, 1.0f, angle * specNormWParam),
 					0.0f, 1.0f);
 
-				Float4 sampleDiff = io_Diff.read(sp);
-				Float4 sampleSpec = io_Spec.read(sp);
+				Float4 sampleDiff = in_Diff.read(sp);
+				Float4 sampleSpec = in_Spec.read(sp);
 				Float sampleDiffHd = ite(sampleDiff.w == 0.0f, 1.0f, sampleDiff.w);
 
 				Float diffHdW = luisa::compute::exp(
 					-luisa::compute::abs(diffHitDist - sampleDiffHd) / (diffHitDist + 1e-6f) * 4.0f);
 
-				Float dw = baseW * diffNormalW * diffHdW;
+				Float dw = baseW * diffNormalW * diffHdW * rejectW;
 				$if(dw > 1e-4f) {
 					diffSumW = diffSumW + dw;
 					diffSum = diffSum + dw * sampleDiff.xyz();
@@ -291,8 +291,8 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 					luisa::compute::abs(centerRoughness - sampleRoughness) * roughA);
 				Float roughnessW = 1.0f - _dR * _dR * (3.0f - 2.0f * _dR);
 
-				// (Hit-distance min moved out of this lambda: fixed 1px ring with
-				// deterministic gates — see the min block after the blur loop.)
+				// Hit-distance min lives in the fixed 1px ring with deterministic
+				// gates — see the min block after the blur loop.
 
 				// NRD RGB hit-distance weight (RELAX_PrePass.cs.hlsl:355 + Common.hlsli:529-532):
 				// lerp(specMinHitDistanceWeight, 1, ComputeExponentialWeight(sample.a, 9, -9*center.a))
@@ -311,8 +311,8 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 				Float sampleHitT = sampleSpec.w;
 				Float t = sampleHitT / (centerSpec.w + contactDist + 1e-6f);
 				Float roughnessFactor = luisa::compute::saturate(2.0f * centerRoughness - 1.0f);
-				Float contactW = lerp(luisa::compute::saturate(t), 1.0f, roughnessFactor);
-				sw = sw * contactW;
+					Float contactW = lerp(luisa::compute::saturate(t), 1.0f, roughnessFactor);
+					sw = sw * contactW * rejectW;
 
 				$if(sw > 1e-4f) {
 					specSumW = specSumW + sw;
@@ -338,7 +338,7 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 		// make the step boundary flicker — TA feeds this field straight into the
 		// virtual-motion ray, so the VMB fetch position jumps several px per
 		// frame at every reflection edge, a band history clamping cannot average
-		// out (report §12 R2: the ring band around the fixture reflection).
+		// out.
 		$if(specBlurActive > 0.0f) {
 			Float minDepthThreshold = c.gDepthThreshold * centerViewZ;
 			Float minCenterMat = luisa::compute::floor(centerNR.w);
@@ -349,15 +349,14 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 				Float mZ = luisa::compute::abs(gIn_ViewZ.read(mpp).x);
 				$if(mZ > 0.0f & mZ <= denoisingRange) {
 					Float4 mNR = gIn_Normal_Roughness.read(mpp);
-					Float4 mSpec = io_Spec.read(mpp);
+					Float4 mSpec = in_Spec.read(mpp);
 					$if(mSpec.w > 0.0f
 						& luisa::compute::max(luisa::compute::floor(mNR.w), c.gSpecMinMaterial)
 							== luisa::compute::max(minCenterMat, c.gSpecMinMaterial)) {
 					Float2 mClip = (make_float2(mpp) + 0.5f) * rectSizeInv * 2.0f - 1.0f;
-					// The tap's own world position at its own depth — the former
-					// code reused the CENTER's scaled depth along the neighbor ray,
-					// so the plane gate tested a phantom point (NRD PrePass:341
-					// reconstructs each sample at sampleViewZ).
+					// The tap's own world position at its own depth (NRD PrePass:341
+					// reconstructs each sample at sampleViewZ) — reusing the center
+					// depth would make the plane gate test a phantom point.
 					Float3 mWorld = mZ
 						* (frustumFwd + frustumRight * mClip.x + frustumUp * mClip.y);
 						Float mPlane = luisa::compute::abs(
@@ -378,15 +377,14 @@ void RelaxDenoiser::compilePrepass(Device& device) {
 			minTap(-1, 1);
 		};
 
-		// Normalize and write
 		Float invDiffW = 1.0f / diffSumW;
 		Float invDiffHdW = 1.0f / luisa::compute::max(diffHdSumW, 1e-6f);
-		io_Diff.write(pixelPos, make_float4(diffSum * invDiffW, diffHdSum * invDiffHdW));
+		out_Diff.write(pixelPos, make_float4(diffSum * invDiffW, diffHdSum * invDiffHdW));
 
 		Float invSpecW = 1.0f / specSumW;
 		// Specular .w is the fixed-ring min (NRD RELAX_PrePass.cs.hlsl:375 analog).
 		Float specHitTOut = ite(minHitT >= denoisingRange, 0.0f, minHitT);
-		io_Spec.write(pixelPos, make_float4(specSum * invSpecW, specHitTOut));
+		out_Spec.write(pixelPos, make_float4(specSum * invSpecW, specHitTOut));
 	});
 }
 }

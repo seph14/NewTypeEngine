@@ -111,6 +111,6 @@ private:
     bool mWasDry = true;
 };
 
-} // namespace newtype::media
+}
 
 #endif // NT_ENABLE_MEDIA_PLAYER && NT_ENABLE_AUDIO

@@ -63,41 +63,27 @@ namespace cinder {
 						bool		getHardwareAccelerationEnabled() { return mHardwareAcceleration; }
 
 						//! Returns the overall quality for encoding in the range of [\c 0,\c 1.0] for the JPEG codec. Defaults to \c 0.99. \c 1.0 corresponds to lossless.
-						//float		getJpegQuality() const { return mJpegQuality; }
 						//! Sets the overall quality for encoding when using the JPEG codec. Must be in a range of [\c 0,\c 1.0]. Defaults to \c 0.99. \c 1.0 corresponds to lossless.
-						//Format&		jpegQuality(float quality);
 						//! Returns the standard duration of a frame, measured in seconds. Defaults to \c 1/30 sec, meaning \c 30 FPS.
 						float		getDefaultFrameDuration() const { return mDefaultFrameDuration; }
 						//! Sets the default duration of a frame, measured in seconds. Defaults to \c 1/30 sec, meaning \c 30 FPS.
 						Format&		defaultFrameDuration( float defaultDuration ) { mDefaultFrameDuration = defaultDuration; return *this; }
 						//! Returns the integer base value for the encoding time scale. Defaults to \c 600
-						//long		getTimeScale() const { return mTimeBase; }
 						//! Sets the integer base value for encoding time scale. Defaults to \c 600.
-						//Format&		setTimeScale(long timeScale) { mTimeBase = timeScale; return *this; }
 
 						//! Returns the average bits per second for H.264 encoding. Defaults to no limit.
-						//float		getAverageBitsPerSecond() const { return mH264AverageBitsPerSecond; }
 						//! Sets the average bits per second for H.264 encoding. Defaults to no limit.
-						//Format&		averageBitsPerSecond(float avgBitsPerSecond) { mH264AverageBitsPerSecondSpecified = true; mH264AverageBitsPerSecond = avgBitsPerSecond; return *this; }
 						//! Resets the average bits per second to no limit.
-						//void		unspecifyAverageBitsPerSecond() { mH264AverageBitsPerSecondSpecified = false; }
 						//! Returns whether the average bits per second for H.264 have been specified. If \c false, no limit is imposed.
-						//bool		isAverageBitsPerSecondSpecified() const { return mH264AverageBitsPerSecond; }
 
 					private:
 						Codec		mCodec;
 						FileType	mFileType;
-						//long		mTimeBase;
 						float		mDefaultFrameDuration;
-						//float		mJpegQuality;
 						UINT32		mFPS;
 						GUID		mVideoInputFormat;
 						UINT32		mVideoBitRate;
 						bool		mHardwareAcceleration;
-						// H.264 only
-						//bool		mFrameReorderingEnabled;
-						//bool		mH264AverageBitsPerSecondSpecified;
-						//float		mH264AverageBitsPerSecond;
 
 						friend class MovieWriter;
 				};
@@ -126,7 +112,6 @@ namespace cinder {
 				//! Appends a frame to the Movie. The optional \a duration parameter allows a frame to be inserted for a durationtime other than the Format's default duration.
 				void addFrame( Surface imageSource, float duration = -1.0f );
 				void addFrame( gl::TextureRef textureSource, float duration = -1.0f );
-				//void addFrame(float duration = -1.0f);
 
 				//! Returns the number of frames in the movie
 				uint32_t	getNumFrames() const { return mNumFrames; }
@@ -139,7 +124,6 @@ namespace cinder {
 				IMFSinkWriter*	mSinkWriter;
 				DWORD			mStreamIndex;
 				bool			mSinkCorrect;
-				//LONGLONG		rtStart;
 
 				uint32_t		mNumFrames;
 				LONGLONG		mCurrentSeconds;

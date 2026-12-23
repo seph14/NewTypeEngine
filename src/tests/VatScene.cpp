@@ -29,6 +29,7 @@
 #include "newtype/util/TypeConv.h"
 
 #include <filesystem>
+#include <cstdlib>
 
 using namespace luisa;
 using namespace luisa::compute;
@@ -47,9 +48,21 @@ public:
         auto& device = core::Renderer::device();
         auto& stream = core::Renderer::stream();
 
-        auto vatFolder = app::getAssetPath("models/northwall");
-        if (!fs::exists(vatFolder / "NorthWall.vat")) {
-            CI_LOG_E("--scene vat: NorthWall.vat not found under " << vatFolder.string());
+        // NT_VAT_ASSET=<folder>/<base> selects different packed VAT content
+        // (e.g. unfold/unfold0) — the shipped NorthWall asset is large and
+        // not always deployed; mirrors TetCageScene's NT_TETCAGE_ASSET.
+        std::string vatAsset = "northwall/NorthWall";
+        if (const char* env = std::getenv("NT_VAT_ASSET")) vatAsset = env;
+        const auto slash = vatAsset.find_last_of('/');
+        const std::string folder = slash == std::string::npos
+            ? vatAsset : vatAsset.substr(0, slash);
+        const std::string base = slash == std::string::npos
+            ? vatAsset : vatAsset.substr(slash + 1);
+
+        auto vatFolder = app::getAssetPath("models/" + folder);
+        if (!fs::exists(vatFolder / (base + ".vat"))) {
+            CI_LOG_E("--scene vat: " << base << ".vat not found under " << vatFolder.string()
+                << " (set NT_VAT_ASSET=<folder>/<base> to pick other content)");
             return;
         }
 
@@ -57,7 +70,7 @@ public:
         // Materials
         //======================================================================
         auto wallMatIdx = pipeline.addMaterial("vat_wall",
-            render::make_conductor());// luisa::make_float3(0.65f, 0.62f, 0.58f)));
+            render::make_conductor());
         auto groundMatIdx = pipeline.addMaterial("vat_ground",
             render::make_diffuse(luisa::make_float3(0.4f)));
         _litMatIdx = pipeline.addMaterial("vat_light",
@@ -81,12 +94,11 @@ public:
         // frames while playing.
         //======================================================================
         _vat = scene::VATMesh::create(device);
-        if (!_vat->load_folder(vatFolder, "NorthWall")) {
-            CI_LOG_E("--scene vat: failed to load NorthWall.vat");
+        if (!_vat->load_folder(vatFolder, base)) {
+            CI_LOG_E("--scene vat: failed to load " << base << ".vat");
             _vat.reset();
             return;
         }
-        //_vat->set_double_sided(true);
         _vat->set_play_mode(scene::VATPlayMode::Loop);
         _vat->build(pipeline, stream, wallMatIdx);
         _vat->set_speed(1.f);
@@ -115,6 +127,16 @@ public:
     }
 
     void applyCamera(newtype::util::Camera& camera) override {
+        // NT_VAT_CAM="ox,oy,oz,tx,ty,tz" overrides the NorthWall-authored
+        // default (small assets like unfold0 sit at the origin and need the
+        // frame centered on them to exercise the VAT paths).
+        if (const char* camEnv = std::getenv("NT_VAT_CAM")) {
+            float v[6];
+            if (sscanf(camEnv, "%f,%f,%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6) {
+                camera.ciCam().lookAt(vec3(v[0], v[1], v[2]), vec3(v[3], v[4], v[5]));
+                return;
+            }
+        }
         camera.ciCam().lookAt(vec3(14.f, 4.f, 10.f), vec3(-8.f, .5f, 0.f));
     }
 
@@ -125,8 +147,8 @@ private:
     uint                     _litMatIdx;
 };
 
-} // anonymous namespace
+}
 
 namespace newtype::test {
 ScenePtr createVatScene() { return std::make_unique<VatScene>(); }
-} // namespace newtype::test
+}

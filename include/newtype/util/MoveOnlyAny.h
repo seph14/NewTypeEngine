@@ -21,7 +21,6 @@ namespace newtype::core {
         MoveOnlyAny(MoveOnlyAny&& other) noexcept = default;
         MoveOnlyAny& operator=(MoveOnlyAny&& other) noexcept = default;
 
-        // Non-copyable
         MoveOnlyAny(const MoveOnlyAny&) = delete;
         MoveOnlyAny& operator=(const MoveOnlyAny&) = delete;
 

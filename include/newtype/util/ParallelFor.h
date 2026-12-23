@@ -40,4 +40,4 @@ void parallel_for(uint64_t count, uint64_t grain, F&& fn) {
     for (auto& t : threads) t.join();
 }
 
-} // namespace newtype::util
+}

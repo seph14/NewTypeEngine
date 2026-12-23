@@ -12,6 +12,12 @@
   tools/package_dist.py (the solution maps it ActiveCfg-only, so normal
   Debug/Release solution builds skip it). No /GL/LTCG: consumers link the
   same .lib from both VS and msbuild without PGO/LTCG toolchain coupling.
+
+  Appends NT_ENGINE_FILE_LOG=0: the prebuilt lib must not attach the
+  build/luisa_log.txt mirror to Luisa's logger inside consumer apps (it
+  would create a build/ dir next to their exe). Dev/source builds keep the
+  mirror via the Config.h default. Layout-neutral, so not fingerprinted
+  (docs/prebuilt_dist.md frozen-macro policy).
 -->
 <Project DefaultTargets="Build" ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
@@ -62,11 +68,17 @@
     <TargetName>NewTypeEngine</TargetName>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <PreprocessorDefinitions>NT_ENGINE_FILE_LOG=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <Lib>
       <AdditionalOptions>/IGNORE:4221 %(AdditionalOptions)</AdditionalOptions>
     </Lib>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ClCompile>
+      <PreprocessorDefinitions>NT_ENGINE_FILE_LOG=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <Lib>
       <AdditionalOptions>/IGNORE:4221 %(AdditionalOptions)</AdditionalOptions>
     </Lib>
@@ -96,6 +108,7 @@
     <ClCompile Include="..\..\src\newtype\feature\DoFFeature.cpp" />
     <ClCompile Include="..\..\src\newtype\feature\FxaaFeature.cpp" />
     <ClCompile Include="..\..\src\newtype\feature\Gizmo.cpp" />
+    <ClCompile Include="..\..\src\newtype\feature\Manipulator.cpp" />
     <ClCompile Include="..\..\src\newtype\feature\MotionBlurFeature.cpp" />
     <ClCompile Include="..\..\src\newtype\feature\PointCloud.cpp" />
     <ClCompile Include="..\..\src\newtype\feature\RasterContext.cpp" />
@@ -126,6 +139,7 @@
     <ClCompile Include="..\..\src\newtype\scene\ModelLoader.cpp" />
     <ClCompile Include="..\..\src\newtype\scene\ProceduralGeometry.cpp" />
     <ClCompile Include="..\..\src\newtype\scene\Shape.cpp" />
+    <ClCompile Include="..\..\src\newtype\scene\TetCageGeometry.cpp" />
     <ClCompile Include="..\..\src\newtype\scene\Transform.cpp" />
     <ClCompile Include="..\..\src\newtype\scene\VATLoader.cpp" />
     <ClCompile Include="..\..\src\newtype\scene\VATMesh.cpp" />
@@ -135,7 +149,9 @@
     <ClCompile Include="..\..\src\newtype\timeline\EventTrigger.cpp" />
     <ClCompile Include="..\..\src\newtype\timeline\Gradient.cpp" />
     <ClCompile Include="..\..\src\newtype\timeline\PathHelper.cpp" />
+    <ClCompile Include="..\..\src\newtype\timeline\PropertyBinding.cpp" />
     <ClCompile Include="..\..\src\newtype\timeline\Timeline.cpp" />
+    <ClCompile Include="..\..\src\newtype\timeline\TimelineBinder.cpp" />
     <ClCompile Include="..\..\src\newtype\ngx\NgxContext.cpp" />
     <ClCompile Include="..\..\src\newtype\ngx\DlssRayReconstruction.cpp" />
     <ClCompile Include="..\..\src\newtype\upscal\DlssSrBackend.cpp" />
@@ -168,6 +184,7 @@
     <ClInclude Include="..\..\include\newtype\core\FeatureContext.h" />
     <ClInclude Include="..\..\include\newtype\core\FeaturePoint.h" />
     <ClInclude Include="..\..\include\newtype\core\FrameContext.h" />
+    <ClInclude Include="..\..\include\newtype\core\GpuGraveyard.h" />
     <ClInclude Include="..\..\include\newtype\core\IFeature.h" />
     <ClInclude Include="..\..\include\newtype\core\IShaderGenerator.h" />
     <ClInclude Include="..\..\include\newtype\core\IVoxelGridUser.h" />
@@ -180,6 +197,7 @@
     <ClInclude Include="..\..\include\newtype\feature\DoFFeature.h" />
     <ClInclude Include="..\..\include\newtype\feature\FxaaFeature.h" />
     <ClInclude Include="..\..\include\newtype\feature\Gizmo.h" />
+    <ClInclude Include="..\..\include\newtype\feature\Manipulator.h" />
     <ClInclude Include="..\..\include\newtype\feature\MotionBlurFeature.h" />
     <ClInclude Include="..\..\include\newtype\feature\PointCloud.h" />
     <ClInclude Include="..\..\include\newtype\feature\RasterBase.h" />
@@ -232,6 +250,7 @@
     <ClInclude Include="..\..\include\newtype\scene\ModelLoader.h" />
     <ClInclude Include="..\..\include\newtype\scene\ProceduralGeometry.h" />
     <ClInclude Include="..\..\include\newtype\scene\Shape.h" />
+    <ClInclude Include="..\..\include\newtype\scene\TetCageGeometry.h" />
     <ClInclude Include="..\..\include\newtype\scene\Transform.h" />
     <ClInclude Include="..\..\include\newtype\scene\VATLoader.h" />
     <ClInclude Include="..\..\include\newtype\scene\VATMesh.h" />
@@ -241,7 +260,9 @@
     <ClInclude Include="..\..\include\newtype\timeline\EventTrigger.h" />
     <ClInclude Include="..\..\include\newtype\timeline\Gradient.h" />
     <ClInclude Include="..\..\include\newtype\timeline\PathHelper.h" />
+    <ClInclude Include="..\..\include\newtype\timeline\PropertyBinding.h" />
     <ClInclude Include="..\..\include\newtype\timeline\Timeline.h" />
+    <ClInclude Include="..\..\include\newtype\timeline\TimelineBinder.h" />
     <ClInclude Include="..\..\include\newtype\ngx\NgxContext.h" />
     <ClInclude Include="..\..\include\newtype\ngx\DlssRayReconstruction.h" />
     <ClInclude Include="..\..\include\newtype\upscal\DlssSrBackend.h" />

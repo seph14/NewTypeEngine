@@ -2,6 +2,8 @@
 #include "newtype/feature/RasterBase.h"
 #include "newtype/core/Pipeline.h"
 #include "newtype/core/FeatureContext.h"
+#include "newtype/core/GpuGraveyard.h"
+#include <algorithm>
 
 namespace newtype::feature {
 
@@ -56,15 +58,31 @@ void RasterContext::resize(Device& device, uint width, uint height) {
     _width  = width;
     _height = height;
 
+    // dispatchBatch() calls this mid-frame — the old targets are still bound
+    // by the previous batch's raster work on _rasterStream (chained into the
+    // render stream via _featureGbufEvent, so the beginFrame drain covers
+    // them). Retire instead of eager-free; no-ops on first allocation.
+    core::GpuGraveyard::instance().retire(std::move(_depthBuffer));
+    core::GpuGraveyard::instance().retire(std::move(_rasterDepth));
+    core::GpuGraveyard::instance().retire(std::move(_rasterVis));
+    core::GpuGraveyard::instance().retire(std::move(_rasterBary));
+
     _depthBuffer = device.create_depth_buffer(DepthFormat::D32, luisa::make_uint2(width, height));
-    _rasterDepth = device.create_image<float>(PixelStorage::FLOAT2, width, height, 1u, false, true);
+    // .z = prevViewZ (NRD 2.5D channel for raster points, fp32 — no packing,
+    // unlike the 16:16 motion pair in .y; LC has no FLOAT3 storage so the
+    // target widens to FLOAT4 with .w unused). Written by the point shaders,
+    // forwarded to gbuf_prev_viewz by _relaxMotionCopy.
+    // These are render targets — the DX backend FORCES
+    // simultaneous_access=false for raster targets (LCDevice.cpp:277), so
+    // cross-queue ordering here is by event fences (the 2c shade-done wait
+    // in dispatchBatch; the head/compute W3 gates), not resource flags.
+    _rasterDepth = device.create_image<float>(PixelStorage::FLOAT4, width, height, 1u, false, true);
     _rasterVis   = device.create_image<float>(PixelStorage::FLOAT4, width, height, 1u, false, true);
     _rasterBary  = device.create_image<float>(PixelStorage::HALF4,  width, height, 1u, false, true);
 
-    // OIT images will be re-allocated lazily when first transparent pass runs
+    core::GpuGraveyard::instance().retire(std::move(_oitAccum));
+    core::GpuGraveyard::instance().retire(std::move(_oitLogReveal));
     _hasOIT = false;
-    _oitAccum = {};
-    _oitLogReveal = {};
 }
 
 void RasterContext::dispatchBatch(Stream& computeStream,
@@ -75,8 +93,17 @@ void RasterContext::dispatchBatch(Stream& computeStream,
 
     _hasTransparency = _needsTransparentPass(features);
 
-    // Allocate OIT images on demand
+    // Something actually rasterizes into the G-buffer this frame iff at
+    // least one feature in the batch is not idle (empty clouds etc. report
+    // idleThisFrame()). Consumed by Pipeline's denoiser gate via
+    // consumeDrewThisFrame() later in the same frame.
+    _drewThisFrame = !features.empty() &&
+        std::any_of(features.begin(), features.end(),
+                    [](const RasterBase* f) { return !f->idleThisFrame(); });
+
     if (_hasTransparency && !_hasOIT) {
+        // Render targets — the backend forces simultaneous_access false;
+        // ordering vs the compute composite is by event fences.
         _oitAccum     = _device.create_image<float>(PixelStorage::HALF4, w, h, 1u, false, true);
         _oitLogReveal = _device.create_image<float>(PixelStorage::FLOAT1, w, h, 1u, false, true);
         _hasOIT = true;
@@ -84,11 +111,9 @@ void RasterContext::dispatchBatch(Stream& computeStream,
 
     uint64_t fence = ++_timelineFrame;
 
-    // 1. All features voxelize on compute stream (both opaque + transparent)
     for (auto* feat : features)
         feat->onVoxelize(computeStream, ctx);
 
-    // 2. Signal compute done -> raster stream can start
     computeStream << _computeDoneEvent.signal(fence);
     _rasterStream << _computeDoneEvent.wait(fence);
 
@@ -99,7 +124,13 @@ void RasterContext::dispatchBatch(Stream& computeStream,
     if (ctx.pipeline.renderReadyFence() != 0u)
         _rasterStream << ctx.pipeline.renderReadyEvent().wait(ctx.pipeline.renderReadyFence());
 
-    // 3. Opaque pass (guarded — skip if no opaque features)
+    // 2c. Wait for the previous frame's shade (compute tail) as well —
+    // the draws read the material textures shade also reads; the validation
+    // layer requires a non-simultaneous texture's prior compute read to be
+    // fenced before a graphics-stream read.
+    if (ctx.pipeline.shadeDoneFence() != 0u)
+        _rasterStream << ctx.pipeline.shadeDoneEvent().wait(ctx.pipeline.shadeDoneFence());
+
     if (_needsOpaquePass(features)) {
         auto* rasterExt = _device.extension<RasterExt>();
         _rasterStream << rasterExt->clear_render_target(_rasterDepth.view(), make_float4(0.0f));
@@ -125,7 +156,6 @@ void RasterContext::dispatchBatch(Stream& computeStream,
         }
     }
 
-    // 4. Transparent pass (guarded — skip if no transparent features)
     if (_hasTransparency && _hasOIT) {
         auto* rasterExt = _device.extension<RasterExt>();
         _rasterStream << rasterExt->clear_render_target(_oitAccum.view(),     make_float4(0.0f));
@@ -137,11 +167,11 @@ void RasterContext::dispatchBatch(Stream& computeStream,
         }
     }
 
-    // 5. Signal raster done. _featureGbufEvent signal is deferred to the
-    // caller so post-transparent work (voxel grid dilate/summary) can run
-    // on _rasterStream before the main stream is unblocked.
+    // _featureGbufEvent signal is deferred to the caller so post-transparent
+    // work (voxel grid dilate/summary) can run on _rasterStream before the
+    // main stream is unblocked.
     _rasterStream << _rasterDoneEvent.signal(fence);
     ctx.pipeline.setFeatureGbufFence(fence);
 }
 
-} // namespace newtype::feature
+}

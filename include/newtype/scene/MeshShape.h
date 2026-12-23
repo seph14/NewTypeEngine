@@ -1,6 +1,3 @@
-//
-// Created by Claude on 2026/03/24.
-//
 
 #pragma once
 
@@ -46,20 +43,17 @@ protected:
     luisa::unique_ptr<Transform> _transform;
     uint32_t _material_layers;    // 4 × 8-bit material indices (layer 0 = base, layers 1-3 = modifiers)
 
-    // Geometry data
     luisa::vector<Vertex>   _vertices;
     luisa::vector<Triangle> _triangles;
     Buffer<GpuVertex>       _vertex_buffer;
     Buffer<Triangle>        _triangle_buffer;
 
-    // LuisaCompute resources
     luisa::unique_ptr<Mesh> _mesh;
 
     // Bindless array slots (set by Geometry during build)
     uint _vertex_bindless_slot = ~0u;
     uint _triangle_bindless_slot = ~0u;
 
-    // Build state
     bool _built = false, _has_cpu_data = false;
     uint32_t _numTriangle, _numVertices;
 
@@ -75,62 +69,47 @@ public:
 
     virtual ~MeshShape() = default;
 
-    /// Load from Cinder TriMesh (preserves existing util::Mesh functionality)
     bool load_from(ci::TriMesh &triMesh) noexcept;
 
-    /// Load from Cinder geom::Source
     bool load_from(const ci::geom::Source& geom) noexcept;
 
-    /// Direct vertex/triangle data upload
     void set_data(luisa::span<const Vertex> vertices,
                   luisa::span<const Triangle> triangles) noexcept;
 
-    // Unload cpu side data 
     void unloadCPUData() noexcept;
     [[nodiscard]] bool has_cpu_data() const noexcept { return _has_cpu_data; }
 
-    // Shape interface
     [[nodiscard]] bool is_mesh() const noexcept override { return true; }
     [[nodiscard]] MeshView mesh() const noexcept override {
         return MeshView{_vertices, _triangles};
     }
 
-    /// Get base material ID (layer 0) — backward compatible
     [[nodiscard]] uint material_id() const noexcept { return _material_layers & 0xFFu; }
-    /// Set base material ID (layer 0)
     void set_material_id(uint id) noexcept {
         _material_layers = (_material_layers & ~0xFFu) | (id & 0xFFu);
     }
 
-    /// Get full 4-layer packed uint32
     [[nodiscard]] uint32_t material_layers() const noexcept { return _material_layers; }
-    /// Set full 4-layer packed uint32
     void set_material_layers(uint32_t layers) noexcept { _material_layers = layers; }
 
-    /// Get material index for a specific layer (0-3)
     [[nodiscard]] uint8_t layer_material(uint i) const noexcept {
         return static_cast<uint8_t>((_material_layers >> (i * 8u)) & 0xFFu);
     }
-    /// Set material index for a specific layer (0-3)
     void set_layer(uint i, uint8_t idx) noexcept {
         _material_layers = (_material_layers & ~(0xFFu << (i * 8u)))
                          | (static_cast<uint32_t>(idx) << (i * 8u));
     }
-    /// Check if a specific layer has a material (index != 0xFF)
     [[nodiscard]] bool has_layer(uint i) const noexcept {
         return layer_material(i) != 0xFFu;
     }
-    /// Set multiple layers at once. Inactive layers default to 0xFF.
     void set_layers(uint8_t base, uint8_t l1 = 0xFF, uint8_t l2 = 0xFF, uint8_t l3 = 0xFF) noexcept {
         _material_layers = static_cast<uint32_t>(base)
                          | (static_cast<uint32_t>(l1) << 8u)
                          | (static_cast<uint32_t>(l2) << 16u)
                          | (static_cast<uint32_t>(l3) << 24u);
     }
-    /// Get base material index (layer 0)
     [[nodiscard]] uint8_t base_material() const noexcept { return layer_material(0u); }
 
-    /// Get transform
     [[nodiscard]] Transform* transform() noexcept { return _transform.get(); }
     [[nodiscard]] const Transform* transform() const noexcept { return _transform.get(); }
 
@@ -169,7 +148,6 @@ public:
     [[nodiscard]] virtual Mesh* mesh_resource() noexcept { return _mesh.get(); }
     [[nodiscard]] virtual const Mesh* mesh_resource() const noexcept { return _mesh.get(); }
 
-    /// Get vertex/triangle buffers
     [[nodiscard]] virtual const Buffer<GpuVertex>& vertex_buffer() const noexcept { return _vertex_buffer; }
     [[nodiscard]] const Buffer<Triangle>& triangle_buffer() const noexcept { return _triangle_buffer; }
 
@@ -185,8 +163,14 @@ public:
     /// Get CPU-side triangle data (mirrors vertices() for physics/external access)
     [[nodiscard]] const luisa::vector<Triangle>& triangles() const noexcept { return _triangles; }
 
-    /// Build BLAS
     virtual void build(luisa::compute::Stream &stream) noexcept;
+
+    /// Move all owned LC resources (BLAS, vertex/triangle buffers) into the
+    /// GpuGraveyard so their backend frees wait for the beginFrame drain
+    /// instead of firing while queued GPU work still references them.
+    /// Called by Geometry::remove_shape just before the shape is destroyed;
+    /// destroys the object into a hollow shell (only safe on a doomed shape).
+    virtual void retireGpuResources() noexcept;
 
     /// Check if BLAS has been built
     [[nodiscard]] bool built() const noexcept { return _built; }
@@ -208,4 +192,4 @@ inline luisa::unique_ptr<MeshShape> make_mesh(
     return mesh;
 }
 
-} // namespace newtype::scene
+}

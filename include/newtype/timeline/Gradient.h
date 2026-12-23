@@ -37,7 +37,7 @@ private:
     ci::ColorA m_cachedValues[256];
 };
 
-} // namespace newtype::timeline
+}
 
 namespace ImGui {
     bool GradientButton(newtype::timeline::Gradient* gradient);

@@ -1,18 +1,17 @@
 //==============================================================================
 // AliasTableTest — LightSampler alias table distribution self-check
-// (src/tests/AliasTableTest.cpp)
 //
 // Runs the pure-CPU Vose builder (LightSampler::build_alias_table_cpu) and
 // verifies the property every light-sampling consumer depends on: the table's
 // exact selection probability per entry equals weight / sum(weights).
 // Cases: single entry, equal weights, extreme skew, hidden (zero-power)
-// entries, the dim-lights-plus-bright-light sweep from the brightness-drop
-// bug report, a deterministic random fuzz, and uniform-sampling mode.
+// entries, the dim-lights-plus-bright-light sweep, a deterministic random
+// fuzz, and uniform-sampling mode.
 // Results go to alias_selfcheck.log next to the exe (GUI subsystem has no
 // console).
 //
 // Run with: NewTypeEngine.exe --scene alias
-//==============================================================================
+//==============================================================================" (drops the "(src/tests/AliasTableTest.cpp)" self-reference and "from the brightness-drop bug report")
 
 #include "cinder/app/App.h"
 #include "cinder/Log.h"
@@ -98,11 +97,6 @@ CheckResult run_case(const char *name, luisa::vector<float> weights,
     return r;
 }
 
-//------------------------------------------------------------------------------
-// The bug-report scenario: N dim lights + one new light whose emission is
-// swept across the reported threshold. Verifies every sweep step realizes
-// power/total exactly (the old builder skewed up to ~2x around it).
-//------------------------------------------------------------------------------
 bool check_brightness_sweep(double &worst_err) {
     constexpr uint kDimCount = 6;
     constexpr float kDimEmission[kDimCount] = {10.f, 12.f, 14.f, 16.f, 18.f, 20.f};
@@ -147,7 +141,7 @@ public:
             floor->load_from(geom::Cube().size(vec3(6.f, .1f, 6.f)));
             floor->build(stream);
             (void)pipeline.addShape(std::move(floor), &floorTrans);
-            /*
+            
             TriMesh lightMesh = ObjLoader(app::loadAsset("models/arealight.obj"));
             auto light = scene::make_light(device, lightMesh, lightMatIdx);
             auto lightTrans = scene::StaticTransform::create(tolc(
@@ -158,7 +152,6 @@ public:
             auto lightTrans2 = scene::StaticTransform::create(tolc(
                 glm::translate(vec3(0.f, -1.2f, 0.f)) * glm::scale(vec3(1.2f))));
             (void)pipeline.addLightShape(std::move(light2), lightTrans2.get());
-            */
         }
 
         run_selfcheck();
@@ -169,35 +162,28 @@ private:
         struct NamedCheck { const char *name; CheckResult result; };
         luisa::vector<NamedCheck> checks;
 
-        // 1. Single entry
         checks.push_back({"single", run_case("single", {1.0f})});
 
-        // 2. Equal weights (mild-skew regime where the old builder skewed most)
         checks.push_back({"equal_8",
             run_case("equal_8", {5.f, 5.f, 5.f, 5.f, 5.f, 5.f, 5.f, 5.f})});
 
-        // 3. Extreme skew
         checks.push_back({"skew_1_10_100",
             run_case("skew_1_10_100", {1.f, 10.f, 100.f})});
 
-        // 4. Hidden (zero-power) lights mixed with visible ones
         checks.push_back({"hidden_zeros",
             run_case("hidden_zeros", {0.f, 15.f, 0.f, 20.f, 0.f, 12.f})});
 
-        // 5. count=0 edge (table must come back empty, no crash)
         {
             auto table = render::LightSampler::build_alias_table_cpu(nullptr, 0u, false);
             checks.push_back({"empty", {table.empty(), 0.0}});
         }
 
-        // 6. Bug-report sweep: dims at 10-20, new light 20 -> 1000
         {
             double worst = 0.0;
             bool ok = check_brightness_sweep(worst);
             checks.push_back({"brightness_sweep", {ok, worst}});
         }
 
-        // 7. Deterministic fuzz: sizes 2..64, log-uniform weights + zeros
         {
             std::mt19937 rng(1234u);
             std::uniform_int_distribution<size_t> size_dist(2, 64);
@@ -260,4 +246,4 @@ private:
 
 namespace newtype::test {
 ScenePtr createAliasTableScene() { return std::make_unique<AliasTableScene>(); }
-} // namespace newtype::test
+}

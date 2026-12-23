@@ -112,10 +112,9 @@ namespace newtype::render {
 
     Bool f0_ok = abs(luminance(f0_a) - luminance(f0_b)) <= f0Thresh;
 
-    // Albedo luminance
     Bool albedo_ok = abs(luminance(a.albedo.xyz()) - luminance(b.albedo.xyz())) <= albedoThresh;
 
     return rough_ok & f0_ok & albedo_ok;
 }
 
-} // namespace newtype::render
+}

@@ -15,4 +15,4 @@ constexpr uint kSlot_ProcDeformState  = 5u;
 // as a kernel parameter to the VAT interpolate + deform shaders.
 constexpr uint kProcSlotCount         = 6u;
 
-} // namespace newtype::render
+}

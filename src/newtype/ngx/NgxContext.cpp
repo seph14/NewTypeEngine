@@ -18,8 +18,6 @@ namespace ngx {
 
 namespace {
 
-// Dev placeholder (donut's default). Register an application ID with NVIDIA
-// and switch to the rel DLLs before shipping.
 constexpr unsigned long long kNgxApplicationId = 231313132ull;
 
 void NVSDK_CONV ngx_log(const char* message, NVSDK_NGX_Logging_Level level,
@@ -30,7 +28,7 @@ void NVSDK_CONV ngx_log(const char* message, NVSDK_NGX_Logging_Level level,
     CI_LOG_W("NGX: " << (message ? message : "<null>"));
 }
 
-} // anonymous namespace
+}
 
 NgxContext NgxContext::_instance;
 
@@ -40,7 +38,6 @@ bool NgxContext::acquire(ID3D12Device* device) {
         return _instance._initialized;
     }
     if (!_instance.init(device)) {
-        // init() already logged the reason; do not keep a half-open state.
         return false;
     }
     _instance._refs = 1;
@@ -134,5 +131,5 @@ void NgxContext::shutdown() {
     _initialized = false;
 }
 
-} // namespace ngx
-} // namespace newtype
+}
+}

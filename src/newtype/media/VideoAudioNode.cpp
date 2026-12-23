@@ -79,8 +79,8 @@ double VideoAudioNode::position_sec() const {
 }
 
 void VideoAudioNode::process(cinder::audio::Buffer* buffer) {
-    // Flush handshake first: render thread published (epoch, flag) — drain the
-    // ring and latch the new epoch before pulling anything.
+    // Flush handshake: render thread published (epoch, flag) — latch it
+    // before pulling anything.
     if (mFlushRequested.exchange(false, std::memory_order_seq_cst)) {
         mEpochFrames.store(mPendingEpochFrames.load(std::memory_order_relaxed),
                            std::memory_order_release);
@@ -92,13 +92,9 @@ void VideoAudioNode::process(cinder::audio::Buffer* buffer) {
     size_t const numFrames = frameRange.second - frameRange.first;
     uint32_t const channels = getNumChannels();
 
-    // Stage the ring's interleaved frames, then de-interleave into the planar
-    // process buffer (per-channel planes — see BufferT::getChannel).
     size_t const filled = mRing.read(mScratch.data(), numFrames);
     bool const dry = filled < numFrames;
 
-    // Click guards at data<->silence boundaries only; interior blocks of
-    // continuous data pass through with unity gain.
     size_t const fadeIn  = (mWasDry && filled > 0) ? std::min(mFadeFrames, filled) : 0;
     size_t const fadeOut = (dry && filled > 0)     ? std::min(mFadeFrames, filled) : 0;
 
@@ -131,6 +127,6 @@ void VideoAudioNode::process(cinder::audio::Buffer* buffer) {
     mFramesSinceEpoch.fetch_add(filled, std::memory_order_acq_rel);
 }
 
-} // namespace newtype::media
+}
 
-#endif // NT_ENABLE_MEDIA_PLAYER && NT_ENABLE_AUDIO
+#endif

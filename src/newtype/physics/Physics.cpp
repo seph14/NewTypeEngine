@@ -101,7 +101,6 @@ void apply_base_material(lcs::Material::MaterialVariant& var,
     }, var);
 }
 
-// Extract LCS-format positions/faces from a ci::TriMesh.
 struct TriMeshArrays {
     std::vector<std::array<float, 3>> positions;
     std::vector<std::array<uint, 3>>  faces;
@@ -124,7 +123,7 @@ TriMeshArrays extract_arrays(const ci::TriMesh& tri) {
     return out;
 }
 
-} // namespace
+}
 
 //==============================================================================
 // Physics::Impl
@@ -150,7 +149,7 @@ struct Physics::Impl {
         // three vertex indices, so the kernel doesn't need a separate
         // triangle-buffer binding.
         compute::Buffer<uint>      adj_offsets;  // size vertex_count + 1
-        compute::Buffer<uint3>     adj_tris;     // total adjacent-triangle count
+        compute::Buffer<uint3>     adj_tris;
     };
     vector<Body> bodies;
 
@@ -165,11 +164,11 @@ struct Physics::Impl {
     // legitimately has regions facing any direction.
     // Tangents/UVs are preserved from the existing buffer contents.
     compute::Shader<1,
-        compute::BufferView<float3>,              // lcs_pos (src positions)
-        compute::BufferView<util::ActiveVertex>,  // next_vertex_buffer (dst)
-        compute::BufferView<uint>,                // adj_offsets
-        compute::BufferView<uint3>,               // adj_tris (i0,i1,i2 per adjacent triangle)
-        uint>                                     // vertex count
+        compute::BufferView<float3>,
+        compute::BufferView<util::ActiveVertex>,
+        compute::BufferView<uint>,
+        compute::BufferView<uint3>,
+        uint>
         copy_positions;
 };
 
@@ -188,7 +187,6 @@ Physics::Physics()
         reinterpret_cast<uintptr_t>(&device),
         reinterpret_cast<uintptr_t>(&_impl->stream));
 
-    // Default config — mirrors PhysicsBridge's gravity-drop setup.
     auto& config = _impl->solver->get_config();
     config.implicit_dt          = 1.f / 60.f;
     config.use_floor            = false;
@@ -196,9 +194,6 @@ Physics::Physics()
     config.nonlinear_iter_count = 3u;
     config.pcg_iter_count       = 11u;
 
-    // Async copy kernel — topology-agnostic; reads existing buffer for
-    // tangent/UV attributes, overwrites positions from LCS, and recomputes
-    // normals from the deformed positions via the adjacency lists.
     _impl->copy_positions = device.compile<1>(
         [](compute::Var<compute::BufferView<float3>> lcs_pos,
            compute::Var<compute::BufferView<util::ActiveVertex>> next_verts,
@@ -258,7 +253,6 @@ void Physics::dump_profile() const {
 
 namespace {
 
-// Common LCS WorldData builder for all three add_body overloads.
 lcs::Initializer::WorldData build_world_data(
     const TriMeshArrays&       arrays,
     const ClothBodyConfig&     cfg) {
@@ -410,7 +404,6 @@ void upload_adjacency(compute::Buffer<uint>&   adj_offsets,
                       uint                     vertex_count,
                       const std::vector<std::array<uint, 3>>& faces,
                       compute::Stream&         stream) {
-    // Bucket adjacent triangle vertex-triples per vertex.
     std::vector<std::vector<luisa::uint3>> per_vertex(vertex_count);
     for (const auto& f : faces) {
         luisa::uint3 tri{f[0], f[1], f[2]};
@@ -419,7 +412,6 @@ void upload_adjacency(compute::Buffer<uint>&   adj_offsets,
         per_vertex[f[2]].push_back(tri);
     }
 
-    // Flatten to CSR: offsets[vertex_count + 1] + packed triples.
     std::vector<uint> offsets(vertex_count + 1u, 0u);
     for (uint i = 0u; i < vertex_count; ++i) {
         offsets[i + 1u] = offsets[i] + static_cast<uint>(per_vertex[i].size());
@@ -437,7 +429,7 @@ void upload_adjacency(compute::Buffer<uint>&   adj_offsets,
            << adj_tris.copy_from(tris.data());
 }
 
-} // namespace
+}
 
 DeformableMesh* Physics::add_body(
     const ci::geom::Source& geom, const ClothBodyConfig& cfg, uint material_id) {
@@ -720,7 +712,6 @@ void Physics::prepare() {
 
 void Physics::restart() noexcept {
     if (_impl->prepared) {
-        // Drain any in-flight work before tearing down solver state.
         _impl->stream << compute::synchronize();
     }
     _impl->solver = make_unique<lcs::NewtonSolver>();
@@ -763,8 +754,6 @@ void Physics::step() {
         _impl->solver->get_curr_vertices_to_host(_impl->host_positions);
     }
 
-    // GPU kernel: LCS sa_x -> next_vertex_buffer (positions) + recompute
-    // area-weighted normals via per-body adjacency.
     for (auto& body : _impl->bodies) {
         auto src = _impl->solver->get_curr_positions_device(body.reg_id);
         _impl->stream << _impl->copy_positions(
@@ -777,7 +766,6 @@ void Physics::step() {
         body.mesh->mark_buffer_dirty();
     }
 
-    // Signal completion — downstream waits via wait_for_step().
     _impl->stream << _impl->stepDoneEvent.signal(++_impl->stepFence);
 }
 
@@ -862,4 +850,4 @@ void Physics::drawUi() {
     }
 }
 
-} // namespace newtype::physics
+}

@@ -44,6 +44,11 @@
 // palette via setShapeMaterial (instance-row re-upload + light rebuild).
 // A first-frame self-check verifies the rows took; churn cycles log the
 // surviving mesh's layers to prove swap-and-pop preserves them.
+//
+// Twin-transform pair: two prototype instances registered on ONE
+// AnimatedTransform. A multi-frame self-check in update() sets two poses
+// in turn and asserts BOTH TLAS rows follow each one (the poll must flush
+// every instance carrying the shared pointer, not just the first).
 //==============================================================================
 
 #include "cinder/app/App.h"
@@ -163,14 +168,12 @@ public:
         _sat->set_parent(_arm.get());   // static leaf under animated ancestors
         _moon->set_parent(_arm.get());
 
-        // Pivot hub
         {
             auto hub = scene::MeshShape::create(device, goldMatIdx);
             hub->load_from(geom::Sphere().radius(0.12f));
             hub->build(stream);
             (void)pipeline.addShape(std::move(hub), _pivot.get());
         }
-        // Arm bar
         {
             auto bar = scene::MeshShape::create(device, grayMatIdx);
             bar->load_from(geom::Cube().size(vec3(1.1f, 0.06f, 0.06f)));
@@ -186,7 +189,6 @@ public:
             sat->build(stream);
             (void)pipeline.addShape(std::move(sat), _sat.get());
         }
-        // Moon: animated locally with the O(1) set_local_* path
         {
             auto moon = scene::MeshShape::create(device, redMatIdx);
             moon->load_from(ObjLoader(app::loadAsset("models/obj1.obj")));
@@ -195,10 +197,10 @@ public:
         }
 
         //======================================================================
-        // Prototype instance parented into the tree
-        // B1: born with its own material (red) — the gold prototype and any
-        // sibling instances are unaffected.
-        //======================================================================
+                // Prototype instance parented into the tree. Born with its own
+                // material (red) — the gold prototype and any sibling instances are
+                // unaffected.
+                //======================================================================
         {
             auto protoMesh = scene::MeshShape::create(device, goldMatIdx);
             protoMesh->load_from(geom::Sphere().radius(0.07f));
@@ -213,11 +215,11 @@ public:
         }
 
         //======================================================================
-        // B1: emissive prototype pair — the left instance inherits the
-        // prototype's white emission, the right one overrides to warm at
-        // birth. Both must glow with their OWN tint and light the scene
-        // (LightSampler reads per-instance layers).
-        //======================================================================
+                // Emissive prototype pair — the left instance inherits the
+                // prototype's white emission, the right one overrides to warm at
+                // birth. Both must glow with their OWN tint and light the scene
+                // (LightSampler reads per-instance layers).
+                //======================================================================
         {
             auto emisMesh = scene::MeshShape::create(device, cyanMatIdx);
             emisMesh->load_from(geom::Sphere().radius(0.09f));
@@ -234,11 +236,30 @@ public:
         }
 
         //======================================================================
-        // GPU transform rows — orbiting cube ring animated by a device kernel
-        // (docs/TLAS-instance-transform-updates.md). NT_XFORM_GPU_COUNT=0
-        // disables; NT_XFORM_CPU_PATH=1 animates the same ring through CPU
-        // setShapeTransform (A/B baseline).
+                // Twin-transform pair: two prototype instances registered on ONE
+                // AnimatedTransform. The self-check in update() drives two pose
+                // changes and asserts BOTH TLAS rows follow.
+                //======================================================================
+        {
+            auto twinMesh = scene::MeshShape::create(device, redMatIdx);
+            twinMesh->load_from(geom::Cube().size(vec3(0.16f)));
+            twinMesh->build(stream);
+            auto twinProto = pipeline.addPrototype(std::move(twinMesh));
+
+            _twin = scene::AnimatedTransform::create(tolc(
+                glm::translate(vec3(-1.6f, 1.6f, 0.8f))));
+            _twinA = pipeline.addPrototypeInstance(twinProto, _twin.get(),
+                                                   layer0(grayMatIdx));
+            _twinB = pipeline.addPrototypeInstance(twinProto, _twin.get(),
+                                                   layer0(goldMatIdx));
+        }
+
         //======================================================================
+                // GPU transform rows — orbiting cube ring animated by a device
+                // kernel. NT_XFORM_GPU_COUNT=0 disables; NT_XFORM_CPU_PATH=1
+                // animates the same ring through CPU setShapeTransform (A/B
+                // baseline).
+                //======================================================================
         if (const char* env = std::getenv("NT_XFORM_FREEZE_AFTER"))
             _ringFreezeAfter = std::max(0.f, static_cast<float>(atof(env)));
         // Deformable churn (see the file header): two DeformableMeshes cycled
@@ -271,8 +292,8 @@ public:
             auto ringProto = pipeline.addPrototype(std::move(ringMesh));
 
             const luisa::float4x4 identity = luisa::make_float4x4(1.f);
-            // B1: per-instance palette — one shared BLAS, three materials
-            // (gray/red/gold by index).
+            // Per-instance palette — one shared BLAS, three materials
+                        // (gray/red/gold by index).
             const uint32_t palette[3] = {
                 layer0(grayMatIdx), layer0(redMatIdx), layer0(goldMatIdx) };
             _ringIds.reserve(_ringCount);
@@ -280,9 +301,9 @@ public:
                 _ringIds.push_back(pipeline.addPrototypeInstance(
                     ringProto, identity, palette[i % 3u]));
 
-            // B2: author per-instance custom data on two ring instances
-            // (readable shader-side via instance_params); verified by the
-            // one-shot update() self-check below.
+            // Author per-instance custom data on two ring instances
+                        // (readable shader-side via instance_params); verified by the
+                        // one-shot update() self-check below.
             if (_ringCount >= 2u) {
                 pipeline.setInstanceUserData(_ringIds[0], 0u,
                     luisa::float4(0.125f, 0.25f, 0.5f, 1.f));
@@ -361,18 +382,16 @@ public:
         // static satellite and the prototype instance) must re-flush.
         _pivot->set_local_rotation(glm::angleAxis(t * 0.6f, vec3(0.f, 1.f, 0.f)));
 
-        // O(1) local animation on a child
         _moon->set_local_position(vec3(0.f, -0.35f + 0.12f * glm::sin(t * 2.f), 0.f));
 
-        // Local animation on the parented prototype instance
         _protoInst->set_local_position(vec3(
             0.9f * glm::cos(t * 0.8f), 0.25f * glm::sin(t * 1.3f),
             0.9f * glm::sin(t * 0.8f)));
 
-        // B1: every 3 s, rotate ring instance 0 through the palette via the
-        // runtime setter — exercises the per-instance row re-upload and the
-        // light-table dirty path (first tick re-sets its birth value; the
-        // set is a no-op then).
+        // Every 3 s, rotate ring instance 0 through the palette via the
+                // runtime setter — exercises the per-instance row re-upload and the
+                // light-table dirty path (first tick re-sets its birth value; the
+                // set is a no-op then).
         if (!_ringIds.empty()) {
             int mslot = static_cast<int>(t / 3.f) % 3;
             if (mslot != _ringMatSlot) {
@@ -424,8 +443,6 @@ public:
             }
         }
 
-        // One-shot B1 self-check: the per-instance material rows took at
-        // birth and are readable back through Geometry.
         static bool matChecked = false;
         if (!matChecked) {
             matChecked = true;
@@ -460,9 +477,9 @@ public:
             }
         }
 
-        // One-shot B2 self-check: authored per-instance user-params rows read
-        // back exactly, untouched rows/slots read zeros, and invalid ids are
-        // rejected (getter zero, setter false).
+        // One-shot self-check: authored per-instance user-params rows read
+                // back exactly, untouched rows/slots read zeros, and invalid ids are
+                // rejected (getter zero, setter false).
         static bool paramChecked = false;
         if (!paramChecked) {
             paramChecked = true;
@@ -498,11 +515,63 @@ public:
             }
         }
 
-        // One-shot A1 check: release static CPU mirrors once the scene is
-        // built and checked. By construction the churn deformables (seeded
-        // above), the light, and the emissive prototype (per-instance warm
-        // override) keep their CPU data; everything static releases. Later
-        // churn cycles + material swaps must still run clean.
+        // Multi-frame twin-transform flush check: two instances on ONE
+                // transform must both re-flush on every mutation. Each stage asserts
+                // both TLAS rows one Pipeline::update after the pose was set.
+        if (_twin && _twinStage < 3) {
+            const luisa::float4x4 poseA = tolc(
+                glm::translate(vec3(-1.6f, 1.6f, 0.8f)) * glm::scale(vec3(1.35f)));
+            const luisa::float4x4 poseB = tolc(
+                glm::translate(vec3(1.7f, 1.8f, -0.9f)) * glm::scale(vec3(0.65f)));
+            auto mat_eq = [](const luisa::float4x4 &a, const luisa::float4x4 &b) {
+                return !any(a.cols[0] != b.cols[0]) && !any(a.cols[1] != b.cols[1]) &&
+                       !any(a.cols[2] != b.cols[2]) && !any(a.cols[3] != b.cols[3]);
+            };
+            if (_twinStage == 0) {
+                _twin->set_local_matrix(poseA);   // marks the shared flag
+                ++_twinStage;
+            } else {
+                // update() runs before Pipeline::update: the previous
+                // frame's poll flushed the pose set one stage ago and the
+                // sweep cleared the flag.
+                const scene::Geometry *g = pipeline.geometry();
+                luisa::float4x4 rowA{}, rowB{};
+                const bool haveA = g->instance_transform_cpu_row(
+                    pipeline.geometryTlasRow(_twinA), rowA);
+                const bool haveB = g->instance_transform_cpu_row(
+                    pipeline.geometryTlasRow(_twinB), rowB);
+                const luisa::float4x4 &want = _twinStage == 1 ? poseA : poseB;
+                const bool aOk = haveA && mat_eq(rowA, want);
+                const bool bOk = haveB && mat_eq(rowB, want);
+                const bool clean = !_twin->is_dirty();
+                const bool ok = aOk && bOk && clean;
+                if (ok) {
+                    CI_LOG_I("TransformTreeTest: twin flush stage " << _twinStage
+                             << " OK — both shared-transform rows track the pose");
+                } else {
+                    CI_LOG_E("TransformTreeTest FAILED: twin flush stage "
+                             << _twinStage << " rowA_ok=" << aOk
+                             << " rowB_ok=" << bOk << " flag_clean=" << clean);
+                }
+                if (std::ofstream out{"xform_selfcheck.log", std::ios::app}) {
+                    out << (ok ? "PASS" : "FAIL") << " twin_flush stage="
+                        << _twinStage << " rowA=" << aOk << " rowB=" << bOk
+                        << " flag_clean=" << clean << std::endl;
+                }
+                if (_twinStage == 1) {
+                    _twin->set_local_matrix(poseB);
+                    ++_twinStage;
+                } else {
+                    _twinStage = 3;
+                }
+            }
+        }
+
+        // One-shot check: release static CPU mirrors once the scene is
+                // built and checked. By construction the churn deformables (seeded
+                // above), the light, and the emissive prototype (per-instance warm
+                // override) keep their CPU data; everything static releases. Later
+                // churn cycles + material swaps must still run clean.
         static bool cpuUnloaded = false;
         if (!cpuUnloaded) {
             cpuUnloaded = true;
@@ -566,7 +635,6 @@ private:
                 pipeline.setShapeTransform(_ringIds[i], ring_matrix_cpu(i, _ringCount, _ringTime),
                                            scene::Change::Affine);
         } else {
-            // Topology watch: re-resolve rows after any post-build add/remove.
             if (!_ringGpuActive || pipeline.topologyGeneration() != _ringTopologyGen) {
                 if (!register_ring_rows(pipeline)) {
                     CI_LOG_W("TransformTreeTest: ring rows no longer contiguous - "
@@ -664,9 +732,9 @@ private:
         const scene::ShapeId id = rec.id;
         ++_churnAdds;
         _churnLive.push_back(std::move(rec));
-        // B2: a user-params row on every churn mesh so the churn log can
-        // verify rows survive remove_shape's swap-and-pop row move (the
-        // survivor's InstanceData — params included — is the moved element).
+        // A user-params row on every churn mesh so the churn log can
+                // verify rows survive remove_shape's swap-and-pop row move (the
+                // survivor's InstanceData — params included — is the moved element).
         pipeline.setInstanceUserData(id, 1u,
             luisa::float4(0.5f, 1.f, 2.f, 3.f));
         deform_churn_mesh(_churnLive.back(), stream, 0.f); // seed the first BLAS
@@ -731,12 +799,12 @@ private:
         }
         add_churn_mesh(pipeline, static_cast<uint>(_churnAdds & 1u));
         if (std::ofstream out{"xform_selfcheck.log", std::ios::app}) {
-            // B1: the surviving churn mesh was moved by swap-and-pop — its
-            // per-instance material row must have moved with it.
+            // The surviving churn mesh was moved by swap-and-pop — its
+                        // per-instance material row must have moved with it.
             const uint32_t survivor_mats =
                 pipeline.geometry()->material_layers(_churnLive.front().id);
-            // B2: same check for the per-instance user-params row (slot 1,
-            // authored at add_churn_mesh birth).
+            // Same check for the per-instance user-params row (slot 1,
+                        // authored at add_churn_mesh birth).
             const luisa::float4 survivor_params =
                 pipeline.geometry()->instance_user_param(_churnLive.front().id, 1u);
             const bool params_ok =
@@ -758,7 +826,11 @@ private:
     core::Pipeline::PrototypeHandle _proto{};
     int _satSlot = -1;
 
-    // B1 per-instance material coverage (see the file header).
+    nt::scene::AnimTransPtr _twin;
+    scene::ShapeId _twinA = scene::kInvalidShapeId;
+    scene::ShapeId _twinB = scene::kInvalidShapeId;
+    int _twinStage = 0;
+
     uint _matGray = 0u, _matRed = 0u, _matGold = 0u;
     uint _matCyan = 0u, _matWarm = 0u;
     scene::ShapeId _protoInstId = scene::kInvalidShapeId;
@@ -790,4 +862,4 @@ private:
 
 namespace newtype::test {
 ScenePtr createTransformTreeScene() { return std::make_unique<TransformTreeScene>(); }
-} // namespace newtype::test
+}

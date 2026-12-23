@@ -2,6 +2,7 @@
 #include "newtype/render/Shading.h"
 #include "newtype/render/ProceduralTrace.h"
 #include "newtype/core/FrameContext.h"
+#include "newtype/core/GpuGraveyard.h"
 #include "newtype/core/Renderer.h"
 #include "newtype/util/Rng.h"
 #include "newtype/util/Profiler.h"
@@ -14,6 +15,7 @@
 #include <luisa/dsl/sugar.h>
 #include <luisa/runtime/rtx/accel.h>
 #include <luisa/runtime/rtx/mesh.h>
+#include "newtype/render/EngineBindlessSlots.h"
 
 namespace newtype {
 namespace core {
@@ -50,12 +52,26 @@ template<bool UseLock = SharcEngineCache::uses_lock_buffer>
 }// anonymous namespace
 
 //==============================================================================
-// compile
+// compile / recompileCallables
 //==============================================================================
 void PassSharc::compile(luisa::compute::Device& device,
                         scene::Geometry& geom,
                         const SurfaceResolverPoly& resolver) {
     _geom = &geom;
+    compileImpl(device, resolver, /*resolverOnly=*/false);
+}
+
+// Callable-DLL hot-reload arm: Sharc_Update resolves every path hit with no
+// material-type gate, so a reload that swaps resolver bodies must rebuild it
+// or the cache keeps training the pre-edit look (the reload's full accum
+// reset clears the cache, then the stale kernel re-trains it wrong).
+void PassSharc::recompileCallables(luisa::compute::Device& device,
+                                   const SurfaceResolverPoly& resolver) {
+    compileImpl(device, resolver, /*resolverOnly=*/true);
+}
+
+void PassSharc::compileImpl(luisa::compute::Device& device,
+                            const SurfaceResolverPoly& resolver, bool resolverOnly) {
 
     //==========================================================================
     // Update kernel: sparse (1 pixel per downscaleFactor^2 tile) multi-bounce
@@ -71,13 +87,19 @@ void PassSharc::compile(luisa::compute::Device& device,
         UInt                    frame_count,
         AccelVar                accel,
         Var<util::CameraData>   camera,
-        Var<SceneGeometryResources> scene,
+        BindlessVar engine_bindless,
+        BufferVar<LightSampler::TriangleLight> triangle_lights,
+        BufferVar<luisa::uint4> instance_buffer,
+        BufferVar<luisa::float4x4> instance_transform_buffer,
+        BufferVar<MaterialData> material_buffer,
+        Var<SceneGeometryParams> scene_params,
         BindlessVar             vertex_bindless,
         BindlessVar             tex_bindless,
-        Var<LightSamplingResources> lights,
-        Var<EnvLightResources>  env,
+        Var<LightSamplingParams> light_params,
+        Var<EnvLightParams> env_params,
+        ImageFloat envmap,
         Float                   env_exposure_val,
-        BufferVar<render::PresampledCandidate> presample_env_tiles,
+        BufferVar<render::PresampledEnvCandidate> presample_env_tiles,
         UInt                    presample_env_total_entries,
         UInt                    hasTransparentShadowCasters,
         UInt                    res_x,
@@ -88,6 +110,25 @@ void PassSharc::compile(luisa::compute::Device& device,
 #endif
     ) noexcept {
         set_name("Sharc_Update");
+Float   env_integral         = env_params.env_integral;
+        Float   env_integral_excl    = env_params.env_integral_excl;
+        UInt    sun_stream_on        = env_params.sun_stream_on;
+        Float3  sun_dir_local        = env_params.sun_dir_local;
+        Float   sun_cos_radius       = env_params.sun_cos_radius;
+        Float   sun_inv_omega        = env_params.sun_inv_omega;
+        UInt    env_width            = env_params.env_width;
+        UInt    env_height           = env_params.env_height;
+        Float3x3 env_rotation        = env_params.env_rotation;
+            auto triangle_vertices    = newtype::render::engine_buffer<newtype::render::LightSampler::TriangleVertexData>(engine_bindless, newtype::render::kSlot_TriangleVertices);
+            auto alias_table          = newtype::render::engine_buffer<newtype::render::AliasEntry>(engine_bindless, newtype::render::kSlot_AliasTable);
+            UInt emissive_count       = light_params.emissive_count;
+            Float total_power_inv     = light_params.total_power_inv;
+            Float emissive_count_inv  = light_params.emissive_count_inv;
+            // M28: instance/transform/material are direct Buffer args again (slots
+            // 0/1/3 signature-retired; the array KEEPS them populated - no holes:
+            // the LC array semantics are slot-population-sensitive, M28 P1 record);
+            // the dead prev hoist is deleted (temporal kernels only).
+            Float tex_lod_bias                  = scene_params.tex_lod_bias;
         set_block_size(16u, 16u, 1u);
         set_warp_size(32u); // SM6.6 for the native 64-bit CAS insert route
 
@@ -96,12 +137,6 @@ void PassSharc::compile(luisa::compute::Device& device,
                              p.sceneScale, p.levelBias};
         SharcEngineCache cache = make_sharc_cache(std::move(entries), std::move(locks), std::move(accum), std::move(resolved), p.capacity, p.radianceScale);
 
-        // Tile-sparse dispatch: one thread per NxN screen tile, mapped to the
-        // same frame-varied hash-selected pixel the former full-screen W×H
-        // dispatch activated (full-frustum coverage over time at ~1/N^2 pixel
-        // rate, N=5 => ~4%). The other N^2-1 threads of the old dispatch
-        // early-outed without side effects, so this is bit-exact with a 25×
-        // smaller launch.
         UInt d = max(p.downscaleFactor, 1u);
         UInt2 tile = dispatch_id().xy();
         UInt sel = util::xxhash32(make_uint3(tile.x, tile.y, frame_count));
@@ -126,6 +161,12 @@ void PassSharc::compile(luisa::compute::Device& device,
 
         SharcState state;
         sharc_init(state);
+#if NT_ENABLE_RAYCONES
+        // Cone state for the update walk (camera re-init; the per-pixel
+        // jitter is a sampling offset, not the footprint).
+        Float cone_ang = camera_cone_spread_angle(radians(camera->fov), resolution.y);
+        Float cone_w = def(0.0f);
+#endif
 
         $for(b, 0u, p.updateBounces) {
             auto hit = render::trace_closest(accel, make_ray(origin, dir, 0.001f, 1e10f)
@@ -134,13 +175,17 @@ void PassSharc::compile(luisa::compute::Device& device,
 #endif
             );
             $if(hit->miss()) {
-                sharc_update_miss(cache, state,
-                    eval_envmap_radiance(dir, env.envmap, env.env_width, env.env_height,
-                                         env.env_rotation, env_exposure_val));
+                // The callee drops bounce-0 misses (no voxel yet to
+                // back-propagate into) — skip the environment evaluation
+                // that would only feed it.
+                $if(state.path_length > 0u) {
+                    sharc_update_miss(cache, state,
+                        eval_envmap_radiance(dir, envmap, env_width, env_height,
+                                             env_rotation, env_exposure_val));
+                };
                 $break;
             };
 
-            // Procedural hits are out of Phase-1 scope (NT_ENABLE_PROCEDURAL=0).
 #if NT_ENABLE_PROCEDURAL
             $if(hit.is_procedural) { $break; };
 #endif
@@ -148,39 +193,38 @@ void PassSharc::compile(luisa::compute::Device& device,
             UInt hit_inst = hit.inst;
             UInt hit_prim = hit.prim;
             Float hit_t = hit.committed_ray_t;
+#if NT_ENABLE_RAYCONES
+            cone_w = cone_propagate(cone_w, cone_ang, hit_t);
+#endif
 
-            UInt4 inst_data = scene.instance_buffer.read(hit_inst);
-            Var<MaterialData> mat = scene.material_buffer.read(Expr{ inst_data.y & 0xFFu });
+            UInt4 inst_data = instance_buffer.read(hit_inst);
+            Var<MaterialData> mat = material_buffer.read(Expr{ inst_data.y & 0xFFu });
 
             SurfaceData surface = resolve_surface_from_instance(
                 resolver, vertex_bindless, tex_bindless,
                 inst_data, hit_prim, hit.bary,
-                scene.material_buffer, wo,
-                scene.instance_transform_buffer.read(hit_inst),
-                                0.0f, make_float2(0.0f), 0u, 0u, hit_inst);
+                material_buffer, wo,
+                instance_transform_buffer.read(hit_inst),
+                                0.0f, make_float2(0.0f), 0u, 0u, hit_inst
+#if NT_ENABLE_RAYCONES
+            , cone_apply_lod_bias(cone_w, tex_lod_bias)
+#endif
+            );
 
             // SHARC gate: roughness floored at update-path hits so the cache
             // only ever sees non-delta lobes (delta transport is not cacheable).
             Float roughness = max(surface.roughness, p.roughnessMin);
 
-            // ---- NEE at the hit (single candidate: alias-table triangle, else
-            // presampled env tile; one shadow ray) ----
             Float3 direct = def(make_float3(0.0f));
+            // One composed BSDF per bounce (M11d): the resolved surface's
+            // view with the roughnessMin floor preserved — the cache's
+            // non-delta gate — shared by the NEE arms below and the
+            // scatter tail.
+            MaterialBSDF bsdf = make_bsdf_roughened(surface.make_bsdf(), p.roughnessMin);
             $if(Expr{ mat.type == 12u } & Expr{ mat.meta < 0.5f }) {
                 // Unlit/emissive: radiance is the emissive albedo.
                 direct = surface.albedo;
             } $elif(surface.bsdf_type != 3u) {
-                // Hoisted NEE BSDF (bit-identical to the PassGI gi_bounce
-                // construction: bsdf_type pinned to 0, layered params zeroed).
-                MaterialBSDF nee_bsdf = make_material_bsdf(
-                    surface.albedo, roughness, surface.metallic, surface.ior,
-                    0.f, 0.f,
-                    0.f, 0.5f,
-                    0.f, 1.3f, 0.f,
-                    0.f, 0.f,
-                    luisa::compute::make_float3(1.f, 0.f, 0.f), 1.f,
-                    surface.attenuation, surface.conductor_k,
-                    surface.ns);
 
                 Float3 sel_dir = def(make_float3(0.0f, 1.0f, 0.0f));
                 Float sel_dist = def(0.0f); // 0 = env (infinite)
@@ -196,15 +240,15 @@ void PassSharc::compile(luisa::compute::Device& device,
                 seed = util::lcg_ui(seed);
                 Float u_tri_y = util::uniform_uint_to_float(seed);
 
-                $if(lights.emissive_count > 0u) {
-                    Float u_scaled = u_select * cast<Float>(lights.emissive_count);
+                $if(emissive_count > 0u) {
+                    Float u_scaled = u_select * cast<Float>(emissive_count);
                     UInt idx = cast<uint>(u_scaled);
-                    idx = min(idx, lights.emissive_count - 1u);
-                    Var<AliasEntry> entry = lights.alias_table.read(idx);
+                    idx = min(idx, emissive_count - 1u);
+                    Var<AliasEntry> entry = alias_table.read(idx);
                     UInt light_idx = ite(u_scaled - cast<Float>(idx) < entry.pdf,
                                          entry.triangle_index, entry.alias_index);
-                    light_idx = min(light_idx, lights.emissive_count - 1u);
-                    auto verts = lights.triangle_vertices.read(light_idx);
+                    light_idx = min(light_idx, emissive_count - 1u);
+                    auto verts = triangle_vertices.read(light_idx);
                     Float su = sqrt(u_tri_x);
                     Float2 bary_light = make_float2(1.0f - su, u_tri_y * su);
                     Float3 light_point = bary_light.x * verts.v0
@@ -214,36 +258,39 @@ void PassSharc::compile(luisa::compute::Device& device,
                     Float light_dist = length(to_light);
                     Float3 light_dir = to_light * (1.0f / max(light_dist, 1e-6f));
                     Float cos_hit = max(0.0f, dot(surface.ns, light_dir));
-                    $if(cos_hit > 0.0f & Expr{ light_dist > 0.05f }) {
-                        auto tri_light = lights.triangle_lights.read(light_idx);
-                        Float source_pdf = tri_light.pdf / tri_light.area;
-                        source_pdf = max(source_pdf, 1e-10f);
-                        Float3 light_normal = tri_light->normal();
-                        Float cos_light = max(0.0f, dot(light_normal, -light_dir));
-                        Float dist_sq = light_dist * light_dist;
-                        Float3 illum = evaluate_direct_illuminance_with_geometry(
-                            nee_bsdf, tri_light->emission(), light_dir, dist_sq,
-                            cos_hit, cos_light, surface.ns, wo);
-                        sel_mc = illum / source_pdf;
-                        sel_dir = light_dir;
-                        sel_dist = light_dist;
-                        have = true;
-                    };
+	                    $if(cos_hit > 0.0f & Expr{ light_dist > 0.05f }) {
+	                        auto tri_light = triangle_lights.read(light_idx);
+	                        // Hidden lights carry pdf == 0: gate before the divide or
+	                        // the 1e-10 floor makes sel_mc = illum * 1e10.
+	                        $if(tri_light.pdf > 0.0f & tri_light.area > 0.0f) {
+	                            Float source_pdf = tri_light.pdf / tri_light.area;
+	                            source_pdf = max(source_pdf, 1e-10f);
+	                            Float3 light_normal = tri_light->normal();
+	                            Float cos_light = max(0.0f, dot(light_normal, -light_dir));
+	                            Float dist_sq = light_dist * light_dist;
+	                            Float3 illum = evaluate_direct_illuminance_with_geometry(
+	                                bsdf, tri_light->emission(), light_dir, dist_sq,
+	                                cos_hit, cos_light, surface.ns, wo);
+	                            sel_mc = illum / source_pdf;
+	                            sel_dir = light_dir;
+	                            sel_dist = light_dist;
+	                            have = true;
+	                        };
+	                    };
                 };
 
-                $if(!have & Expr{ env.env_integral > 0.0f } &
+                $if(!have & Expr{ env_integral > 0.0f } &
                     Expr{ presample_env_total_entries > 0u }) {
                     UInt eseed = util::xxhash32(make_uint3(seed, 0xabcdefu, 0x1234u));
                     UInt entry_idx = eseed % presample_env_total_entries;
                     auto pc = presample_env_tiles.read(entry_idx);
-                    Float3 env_dir = uv_to_direction(pc.bary_u, pc.bary_v,
-                        env.env_width, env.env_height, env.env_rotation);
-                    Float3 env_rad = eval_envmap_from_uv(pc.bary_u, pc.bary_v,
-                        env.envmap, env.env_width, env.env_height, env_exposure_val);
+                    // P20b: direction and raw texel ride the pool entry.
+                    Float3 env_dir = pc.dir;
+                    Float3 env_rad = pc.radiance * env_exposure_val;
                     Float cos_hit = max(0.0f, dot(surface.ns, env_dir));
                     $if(cos_hit > 0.0f) {
                         Float3 contrib = evaluate_env_contribution(
-                            nee_bsdf, env_rad, env_dir, surface.ns, wo);
+                            bsdf, env_rad, env_dir, surface.ns, wo);
                         sel_mc = contrib * pc.inv_source_pdf;
                         sel_dir = env_dir;
                         sel_dist = 0.0f;
@@ -282,13 +329,13 @@ void PassSharc::compile(luisa::compute::Device& device,
                                     .buffer<scene::ProcInstanceData>(render::kSlot_ProcInstances)
                                     .read(shadow_hit.prim);
                                 Var<MaterialData> s_mat =
-                                    scene.material_buffer.read(Expr{ s_proc.material_layers & 0xFFu });
+                                    material_buffer.read(Expr{ s_proc.material_layers & 0xFFu });
                                 visible = (s_mat.type == 5u);
                             } $else {
 #endif
-                                UInt4 s_inst_data = scene.instance_buffer.read(shadow_hit.inst);
+                                UInt4 s_inst_data = instance_buffer.read(shadow_hit.inst);
                                 Var<MaterialData> s_mat =
-                                    scene.material_buffer.read(Expr{ s_inst_data.y & 0xFFu });
+                                    material_buffer.read(Expr{ s_inst_data.y & 0xFFu });
                                 visible = (s_mat.type == 5u) |
                                     is_alpha_cutout(s_mat, vertex_bindless, tex_bindless,
                                                     s_inst_data, shadow_hit.prim, shadow_hit.bary);
@@ -306,17 +353,19 @@ void PassSharc::compile(luisa::compute::Device& device,
             Float dl = luminance(direct);
             direct = ite(dl > p.maxRadiance, direct * (p.maxRadiance / max(dl, 1e-8f)), direct);
 
-            // Resampling coin for SharcUpdateHit (cache resampling on).
             UInt resample_seed = util::xxhash32(
                 make_uint3(base_seed ^ cast<UInt>(b), hit_prim, frame_count));
             Float u_resample = util::uniform_uint_to_float(resample_seed);
 
             Bool cont = sharc_update_hit(cache, grid, state, surface.position,
                                          surface.ns, direct, u_resample);
-            $if(!cont) { $break; };
+            // Break also on the last bounce: the scatter tail below only
+            // feeds the next iteration, and state has no readers after
+            // the loop.
+            $if(!cont | (b + 1u == p.updateBounces)) { $break; };
 
-            // ---- Sample the next segment (roughness floored => non-delta) ----
-            MaterialBSDF bsdf = surface.make_bsdf_roughened(p.roughnessMin);
+            // ---- Sample the next segment (roughness floored => non-delta; the
+            // hoisted per-bounce construction) ----
             UInt bseed = util::xxhash32(make_uint3(base_seed, cast<UInt>(b) + 7919u, hit_prim));
             auto pcg = util::pcg2d(make_uint2(bseed, bseed ^ 0x68bc21ebu));
             Float2 u_brdf = make_float2(util::uniform_uint_to_float(pcg.x),
@@ -328,6 +377,10 @@ void PassSharc::compile(luisa::compute::Device& device,
 
             Float3 seg_throughput = bsdf.evaluate(wo, wi, surface.ns) *
                                     max(cos_wi, 0.0f) / brdf_pdf;
+#if NT_ENABLE_RAYCONES
+            cone_ang = min(cone_ang + cone_growth_by_scatter_pdf(brdf_pdf),
+                6.28318530718f);
+#endif
             sharc_set_throughput(state, seg_throughput);
 
             Float offset = max(0.001f * hit_t, 1e-4f);
@@ -341,76 +394,78 @@ void PassSharc::compile(luisa::compute::Device& device,
             util::xxhash32(make_uint2(coord.x * 1973u + coord.y * 9277u, base_seed))));
     });
 
-    //==========================================================================
-    // Resolve kernel: 1 thread/entry — EWMA + eviction + probe-window recovery
-    // + adjacent-level blending (ported sharc_resolve_entry).
-    //==========================================================================
-    _resolveShader = device.compile<1>([&](
-        BufferVar<SharcParams> params,
-        BufferVar<SharcKeyHost> entries,
-        BufferVar<uint>         locks,
-        BufferVar<uint4>        accum,
-        BufferVar<SharcPackedData> resolved,
-        Var<util::CameraData>   camera
-    ) noexcept {
-        set_name("Sharc_Resolve");
-        set_block_size(256u, 1u, 1u);
-        set_warp_size(32u);
+    if (!resolverOnly) {
+        //==========================================================================
+        // Resolve kernel: 1 thread/entry — EWMA + eviction + probe-window recovery
+        // + adjacent-level blending (ported sharc_resolve_entry).
+        //==========================================================================
+        _resolveShader = device.compile<1>([&](
+            BufferVar<SharcParams> params,
+            BufferVar<SharcKeyHost> entries,
+            BufferVar<uint>         locks,
+            BufferVar<uint4>        accum,
+            BufferVar<SharcPackedData> resolved,
+            Var<util::CameraData>   camera
+        ) noexcept {
+            set_name("Sharc_Resolve");
+            set_block_size(256u, 1u, 1u);
+            set_warp_size(32u);
 
-        auto p = params.read(0u);
-        SharcGridParams grid{camera->position, kSharcGridLogarithmBase,
-                             p.sceneScale, p.levelBias};
-        SharcResolveParams resolve{camera->prev_position,
-                                   p.accumulationFrameNum, p.staleFrameNumMax};
-        SharcEngineCache cache = make_sharc_cache(std::move(entries), std::move(locks), std::move(accum), std::move(resolved), p.capacity, p.radianceScale);
+            auto p = params.read(0u);
+            SharcGridParams grid{camera->position, kSharcGridLogarithmBase,
+                                 p.sceneScale, p.levelBias};
+            SharcResolveParams resolve{camera->prev_position,
+                                       p.accumulationFrameNum, p.staleFrameNumMax};
+            SharcEngineCache cache = make_sharc_cache(std::move(entries), std::move(locks), std::move(accum), std::move(resolved), p.capacity, p.radianceScale);
 
-        sharc_resolve_entry(cache, grid, resolve, dispatch_id().x);
-    });
+            sharc_resolve_entry(cache, grid, resolve, dispatch_id().x);
+        });
 
-    //==========================================================================
-    // Clear kernel: reset all buffers to the empty-entry state (scene edits,
-    // toggles, first frame).
-    //==========================================================================
-    _clearShader = device.compile<1>([&](
-        BufferVar<SharcKeyHost> entries,
-        BufferVar<uint>         locks,
-        BufferVar<uint4>        accum,
-        BufferVar<SharcPackedData> resolved,
-        UInt                    capacity
-    ) noexcept {
-        set_name("Sharc_Clear");
-        set_block_size(256u, 1u, 1u);
-        set_warp_size(32u);
+        //==========================================================================
+        // Clear kernel: reset all buffers to the empty-entry state (scene edits,
+        // toggles, first frame).
+        //==========================================================================
+        _clearShader = device.compile<1>([&](
+            BufferVar<SharcKeyHost> entries,
+            BufferVar<uint>         locks,
+            BufferVar<uint4>        accum,
+            BufferVar<SharcPackedData> resolved,
+            UInt                    capacity
+        ) noexcept {
+            set_name("Sharc_Clear");
+            set_block_size(256u, 1u, 1u);
+            set_warp_size(32u);
 
-        UInt i = dispatch_id().x;
-        $if(i < capacity) {
-            entries.write(i, def<SharcKeyHost>(static_cast<SharcKeyHost>(0)));
-            locks.write(i, 0u);
-            accum.write(i, make_uint4(0u));
-            resolved.write(i, sharc_zero_packed_data());
-        };
-    });
-
-    //==========================================================================
-    // Occupancy counter kernel: atomic count of valid entries.
-    //==========================================================================
-    _countShader = device.compile<1>([&](
-        BufferVar<SharcKeyHost> entries,
-        BufferVar<uint>         stats,
-        UInt                    capacity
-    ) noexcept {
-        set_name("Sharc_Count");
-        set_block_size(256u, 1u, 1u);
-        set_warp_size(32u);
-
-        UInt i = dispatch_id().x;
-        $if(i < capacity) {
-            auto key = entries.read(i);
-            $if(key != def<SharcKeyHost>(static_cast<SharcKeyHost>(0))) {
-                stats.atomic(0u).fetch_add(1u);
+            UInt i = dispatch_id().x;
+            $if(i < capacity) {
+                entries.write(i, def<SharcKeyHost>(static_cast<SharcKeyHost>(0)));
+                locks.write(i, 0u);
+                accum.write(i, make_uint4(0u));
+                resolved.write(i, sharc_zero_packed_data());
             };
-        };
-    });
+        });
+
+        //==========================================================================
+        // Occupancy counter kernel: atomic count of valid entries.
+        //==========================================================================
+        _countShader = device.compile<1>([&](
+            BufferVar<SharcKeyHost> entries,
+            BufferVar<uint>         stats,
+            UInt                    capacity
+        ) noexcept {
+            set_name("Sharc_Count");
+            set_block_size(256u, 1u, 1u);
+            set_warp_size(32u);
+
+            UInt i = dispatch_id().x;
+            $if(i < capacity) {
+                auto key = entries.read(i);
+                $if(key != def<SharcKeyHost>(static_cast<SharcKeyHost>(0))) {
+                    stats.atomic(0u).fetch_add(1u);
+                };
+            };
+        });
+    } // end resolverOnly gate (Sharc_Resolve/Clear/Count - resolver-free)
 
     //==========================================================================
     // Debug view: colored hash of the primary surface's cache entry, or the
@@ -425,12 +480,23 @@ void PassSharc::compile(luisa::compute::Device& device,
         ImageUInt               gbuf_vis,
         ImageFloat              gbuf_bary_motion,
         Var<util::CameraData>   camera,
-        Var<SceneGeometryResources> scene,
+        BufferVar<luisa::uint4> instance_buffer,
+        BufferVar<luisa::float4x4> instance_transform_buffer,
+        BufferVar<MaterialData> material_buffer,
+        Var<SceneGeometryParams> scene_params,
+        ImageFloat gbuf_ray_cone,
         BindlessVar             vertex_bindless,
         BindlessVar             tex_bindless,
         UInt                    mode
     ) noexcept {
         set_name("Sharc_Debug");
+            // M28: instance/transform/material are direct Buffer args again (slots
+            // 0/1/3 signature-retired; the array KEEPS them populated - no holes:
+            // the LC array semantics are slot-population-sensitive, M28 P1 record);
+            // the dead prev hoist is deleted (temporal kernels only). M29: the dead
+            // simkey hoist and the engine-array ARG are pruned too (DXIL audit:
+            // declared-but-unread; population/ensures unchanged).
+            Float tex_lod_bias                  = scene_params.tex_lod_bias;
         set_block_size(16u, 16u, 1u);
 
         UInt2 coord = dispatch_id().xy();
@@ -454,17 +520,20 @@ void PassSharc::compile(luisa::compute::Device& device,
             auto ray = camera->generate_ray(ndc);
             Float3 wo = -normalize(ray->direction());
 
-            UInt4 inst_data = scene.instance_buffer.read(inst_id);
+            UInt4 inst_data = instance_buffer.read(inst_id);
             SurfaceData surface = resolve_surface_from_instance(
                 resolver, vertex_bindless, tex_bindless,
                 inst_data, prim_id, bary,
-                scene.material_buffer, wo,
-                scene.instance_transform_buffer.read(inst_id),
+                material_buffer, wo,
+                instance_transform_buffer.read(inst_id),
                 0.0f, (make_float2(coord) + 0.5f) / make_float2(resolution),
-                                resolution.x, resolution.y, inst_id);
+                                resolution.x, resolution.y, inst_id
+                                #if NT_ENABLE_RAYCONES
+                                , cone_apply_lod_bias(gbuf_ray_cone.read(coord).x, tex_lod_bias)
+                                #endif
+                                );
 
             $if(mode == 1u) {
-                // HashGrid_DebugColoredHash: entry identity flicker-check.
                 color = sharc_debug_colored_hash<SharcEngineLayout>(
                     surface.position, surface.ns, grid);
             } $elif(mode == 2u) {
@@ -487,7 +556,7 @@ void PassSharc::compile(luisa::compute::Device& device,
 
         target.write(coord, make_float4(color, 1.0f));
     });
-#endif // NT_DEBUG_VIZ
+#endif
 }
 
 //==============================================================================
@@ -503,12 +572,25 @@ void PassSharc::createResources(luisa::compute::Device& device, uint entriesNum)
         _entriesNum = kSharcDefaultEntriesNum;
     }
 
+    // Retire the previous generation (no-ops on first allocation): the
+    // previous frame's SHARC passes may still be reading these.
+    GpuGraveyard::instance().retire(std::move(_entriesBuf));
+    GpuGraveyard::instance().retire(std::move(_locksBuf));
+    GpuGraveyard::instance().retire(std::move(_accumBuf));
+    GpuGraveyard::instance().retire(std::move(_resolvedBuf));
+    GpuGraveyard::instance().retire(std::move(_statsBuf));
+    GpuGraveyard::instance().retire(std::move(_queryStatsBuf));
+    GpuGraveyard::instance().retire(std::move(_paramsBuf));
+
     _entriesBuf  = device.create_buffer<SharcKeyHost>(_entriesNum);
     _locksBuf    = device.create_buffer<uint>(_entriesNum);
     _accumBuf    = device.create_buffer<uint4>(_entriesNum);
     _resolvedBuf = device.create_buffer<SharcPackedData>(_entriesNum);
     _statsBuf    = device.create_buffer<uint>(1u);
-    _queryStatsBuf = device.create_buffer<uint>(5u);  // GI hit/miss, gather hit/miss, gather refl fallbacks
+    // Slots 0-4: GI hit/miss, gather hit/miss, gather refl fallbacks. (The
+    // M11c census extension to 12 slots died with its instrument at M31 —
+    // docs/m31-config-flag-sunset-plan.md.)
+    _queryStatsBuf = device.create_buffer<uint>(5u);
     _paramsBuf   = device.create_buffer<SharcParams>(1u);
 
     _entriesBuf.set_name("sharc_entries");
@@ -541,7 +623,6 @@ void PassSharc::createResources(luisa::compute::Device& device, uint entriesNum)
         Renderer::stream() << _queryStatsBuf.copy_from(kQueryZero);
     }
 
-    // Plan §7 defaults / §5 tuning
     _paramsCpu.sceneScale           = 10.0f;
     _paramsCpu.levelBias            = 0.0f;
     _paramsCpu.radianceScale        = 1e3f;
@@ -593,9 +674,9 @@ void PassSharc::_populateParams(luisa::compute::CommandList& cmdlist) noexcept {
 void PassSharc::renderUpdate(luisa::compute::CommandList& cmdlist, const FrameContext& ctx) {
     if (_entriesNum == 0u || _geom == nullptr) return;
 
-    // Cache reset: scene edits / accum resets invalidate every entry; the
+    // Cache reset: scene edits / tiered resets invalidate every entry; the
     // query miss fallback (Phase 2) covers the refill window by design.
-    if (ctx.accumReset || _needsReset) {
+    if (hasTier(ctx.accumResetMask, AccumReset::Sharc) || _needsReset) {
         cmdlist << _clearShader(_entriesBuf, _locksBuf, _accumBuf, _resolvedBuf,
                                 _entriesNum).dispatch(_entriesNum);
         _needsReset = false;
@@ -608,25 +689,13 @@ void PassSharc::renderUpdate(luisa::compute::CommandList& cmdlist, const FrameCo
     auto& ls = ctx.lightSampler;
     auto& geom = ctx.geometry;
 
-    SceneGeometryResources scene_resources {
-        geom.instance_buffer(),
-        geom.instance_transform_buffer(),
-        geom.instance_transform_prev_buffer(),
-        ctx.materialPool.buffer(),
-        ctx.materialPool.simKeyBuffer()
-    };
-    LightSamplingResources light_resources {
-        ls.triangle_buffer(), ls.vertex_buffer(),
-        ls.alias_table(), ls.emissive_triangle_count(),
-        ls.total_power_inv(), ls.emissive_count_inv(),
-        ls.instance_to_light_base()
-    };
-    EnvLightResources env_resources {
-        ls.envmap_image(), ls.env_cdf_marginal(),
-        ls.env_cdf_conditional(), ls.env_integral(),
-        ls.env_width(), ls.env_height(),
-        ls.env_rotation_matrix()
-    };
+    SceneGeometryParams scene_params{ ctx.texLodBias };
+    LightSamplingParams light_params{ ls.emissive_triangle_count(), ls.total_power_inv(), ls.emissive_count_inv() };
+    EnvLightParams env_params{ ls.env_integral(), ls.env_integral_excl(),
+        ls.env_sun_stream_valid() ? 1u : 0u,
+        ls.env_sun_dir_local(), ls.env_sun_cos_radius(), ls.env_sun_inv_omega(),
+        ls.env_width(), ls.env_height(), ls.env_rotation_matrix() };
+    const auto& envmap = ls.envmap_image();
 
     // Tile-sparse grid: ceil(W/d) × ceil(H/d) threads, one per NxN tile (the
     // kernel re-derives the active pixel from the tile hash). _paramsCpu is
@@ -642,11 +711,14 @@ void PassSharc::renderUpdate(luisa::compute::CommandList& cmdlist, const FrameCo
         ctx.frameCount,
         geom.tlas(),
         ctx.camera,
-        scene_resources,
+        *ctx.engineBindless,
+        ls.triangle_buffer(),
+        ctx.geometry.instance_buffer(), ctx.geometry.instance_transform_buffer(), ctx.materialPool.buffer(),
+        scene_params,
         geom.vertex_bindless(),
         ctx.materialPool.textures(),
-        light_resources,
-        env_resources,
+        light_params,
+        env_params, envmap,
         ls.env_exposure(),
         *_presampleEnvTilesPtr,
         _presampleEnvTotalEntries,
@@ -665,6 +737,11 @@ void PassSharc::renderUpdate(luisa::compute::CommandList& cmdlist, const FrameCo
 //==============================================================================
 void PassSharc::renderResolve(luisa::compute::CommandList& cmdlist, const FrameContext& ctx) {
     if (_entriesNum == 0u) return;
+    // Full-capacity dispatch is deliberate: LuisaCompute DOES expose
+    // ExecuteIndirect, but an indirect-dispatch resolve variant was A/B
+    // tested and showed no measurable gain (2026-10) — empty/untouched
+    // threads early out cheaply. Don't re-examine without new evidence;
+    // see docs/Architectural Performance Review §2.
     cmdlist << _resolveShader(
         _paramsBuf,
         _entriesBuf,
@@ -688,13 +765,7 @@ void PassSharc::renderDebug(luisa::compute::CommandList& cmdlist, const FrameCon
     }
 
     auto& geom = ctx.geometry;
-    SceneGeometryResources scene_resources {
-        geom.instance_buffer(),
-        geom.instance_transform_buffer(),
-        geom.instance_transform_prev_buffer(),
-        ctx.materialPool.buffer(),
-        ctx.materialPool.simKeyBuffer()
-    };
+    SceneGeometryParams scene_params{ ctx.texLodBias };
 
     cmdlist << _debugShader(
         _paramsBuf,
@@ -704,13 +775,14 @@ void PassSharc::renderDebug(luisa::compute::CommandList& cmdlist, const FrameCon
         ctx.gbufVis,
         ctx.gbufBaryMotion,
         ctx.camera,
-        scene_resources,
+        ctx.geometry.instance_buffer(), ctx.geometry.instance_transform_buffer(), ctx.materialPool.buffer(),
+        scene_params, ctx.gbufRayCone,
         geom.vertex_bindless(),
         ctx.materialPool.textures(),
         static_cast<uint>(_debugView)
     ).dispatch(ctx.width, ctx.height);
 }
-#endif // NT_DEBUG_VIZ
+#endif
 
 //==============================================================================
 // submitPolls — enqueue the occupancy count + query-stat readbacks at the END
@@ -723,12 +795,24 @@ void PassSharc::submitPolls(luisa::compute::Stream& stream) {
     if (_entriesNum == 0u) return;
     static const uint kZero = 0u;
     static const uint kQueryZero[5] = {0u, 0u, 0u, 0u, 0u};
-    stream << _statsBuf.copy_from(&kZero)
-           << _countShader(_entriesBuf, _statsBuf, _entriesNum).dispatch(_entriesNum)
-           << _statsBuf.copy_to(&_entryCountHost)
-           << _queryStatsBuf.copy_to(_queryStatsHost)
-           << _queryStatsBuf.copy_from(kQueryZero);
+    // Slots 0-4 (subview — the whole buffer since the M31 census-slot
+    // deletion; the view spelling kept as the poll contract).
+    // P19a row naming: StatsExt consumes one set_pass name per commit, and
+    // the old per-op `stream <<` chain left every commit unnamed ("Unknown"
+    // rows in the profiler CSV). The command ops fold into one CommandList
+    // commit (same commands, same in-order execution); the event signal is a
+    // stream-level op that cannot ride a CommandList, so it stays its own
+    // commit under the same name.
+    luisa::compute::CommandList cl;
+    cl << _statsBuf.copy_from(&kZero)
+       << _countShader(_entriesBuf, _statsBuf, _entriesNum).dispatch(_entriesNum)
+       << _statsBuf.copy_to(&_entryCountHost)
+       << _queryStatsBuf.view(0u, 5u).copy_to(_queryStatsHost)
+       << _queryStatsBuf.view(0u, 5u).copy_from(kQueryZero);
+    util::Profiler::instance().set_pass("SHARC/Poll");
+    stream << cl.commit();
     ++_pollFence;
+    util::Profiler::instance().set_pass("SHARC/Poll");
     stream << _pollEvent.signal(_pollFence);
     _pollQueued = true;
 }
@@ -748,6 +832,7 @@ void PassSharc::readPolls() {
     _gatherMissesHost = _queryStatsHost[3];
     _gatherFallbackHost = _queryStatsHost[4];
 }
+
 
 //==============================================================================
 // drawUi
@@ -808,5 +893,5 @@ void PassSharc::drawUi() {
     }
 }
 
-} // namespace core
-} // namespace newtype
+}
+}

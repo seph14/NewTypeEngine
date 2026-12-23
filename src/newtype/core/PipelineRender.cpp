@@ -1,6 +1,7 @@
 #include "newtype/core/Pipeline.h"
 #include "newtype/core/FeatureContext.h"
 #include "newtype/core/ShaderManager.h"
+#include "newtype/core/GpuGraveyard.h"
 #include "newtype/render/Shading.h"
 // Dispersion-rings debug tag traces the first glass interface (the 2-arg
 // fallback overload serves non-procedural builds, same as Shading.h's guard).
@@ -12,12 +13,43 @@
 
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/sugar.h>
+#include <cassert>
+#include <cmath>
+#include "newtype/render/EngineBindlessSlots.h"
 
 namespace newtype::core {
 using namespace luisa;
 using namespace luisa::compute;
 using namespace newtype::scene;
 using namespace newtype::render;
+
+#if NT_ENABLE_EDITOR
+//==============================================================================
+// Editor viewport pick readback.
+// LC exposes no sub-rect image views, so the tail step stages the WHOLE
+// RG32U vis image into a device buffer (a GPU-side copy, per click only)
+// and then DMAs the 2-uint pixel slice to the host — event-signaled, the
+// PassSharc submitPolls/readPolls idiom. Zero new kernels.
+//==============================================================================
+void Pipeline::_submitViewportPickReadback() noexcept {
+    if (!_gbufVis) return;
+    auto& stream = Renderer::stream();
+    const size_t pxCount = static_cast<size_t>(_width) * static_cast<size_t>(_height);
+    if (!_pickStaging || _pickStaging.size() < pxCount * 2u) {
+        // Grow with headroom; the previous generation may still be read by
+        // the last queued DMA — defer the free via the graveyard.
+        GpuGraveyard::instance().retire(std::move(_pickStaging));
+        _pickStaging = Renderer::device().create_buffer<uint>(pxCount * 2u);
+    }
+    if (!_pickEvent) _pickEvent = Renderer::device().create_timeline_event();
+    const size_t idx = (static_cast<size_t>(_pickPy) * _width + _pickPx) * 2u;
+    stream << _gbufVis.view().copy_to(_pickStaging)
+           << _pickStaging.view(static_cast<uint>(idx), 2u).copy_to(_pickHost);
+    ++_pickFence;
+    stream << _pickEvent.signal(_pickFence);
+    _pickQueued = true;
+}
+#endif
 
 //==============================================================================
 // Render
@@ -37,18 +69,23 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
         return;
     }
     // GPU-GPU ordering with this frame's compute-stream writes (TLAS/BLAS
-    // builds, instance uploads, light-sampler rewrites, env rotation upload).
-    // The CPU no longer stalls for those — the render queue fences on the
-    // signal instead (replaces the former per-animated-frame CPU sync).
-    if (_geomUpdatePending) {
-        Renderer::stream() << _geomUpdateEvent.wait(_geomUpdateFence);
-        _geomUpdatePending = false;
-    }
+    // builds, instance uploads, light-sampler rewrites, env rotation
+    // upload): the consuming queues fence on the signal instead of a CPU
+    // stall. With the pipelined head both streams read the updated
+    // state, so the value is captured once here and waited on each
+    // stream before its first scene-state consumer: the head stream
+    // gates the G-buffer (below); without the head, the render stream
+    // gates at this top-of-frame point.
+    const uint64_t geomFence = _geomUpdatePending ? _geomUpdateFence : 0u;
+    _geomUpdatePending = false;
+    // Head routing as decided by this frame's beginFrame ring rotation —
+    // the rotation and the dispatch stream must agree (see _rotateFrameRing).
+    const bool headOn = _frameHeadOn;
+    if (!headOn && geomFence != 0u)
+        Renderer::stream() << _geomUpdateEvent.wait(geomFence);
     auto& frame = *_currentFrame;
     DebugTag debugTagResolved = (_debugTag != DebugTag::None) ? _debugTag : debugTag;
 
-    // Check for custom material callable DLL hot-reload (Debug builds with
-    // the DLL actually loaded)
 #ifdef _DEBUG
     if (_callableDLL.isLoaded() && _callableDLL.checkAndReload()) {
         CI_LOG_I("Pipeline: Custom material callables reloaded, recompiling shaders...");
@@ -60,14 +97,34 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
     // only sets a flag; performReload (which this calls) syncs the stream,
     // destroys the old shader, rebuilds, and recompiles. Running on the render
     // thread guarantees the render loop is paused and no in-flight stream
-    // commands hold the shader's pointer when we delete it.
-    ShaderManager::instance().processPendingReloads(_computeStream);
+    // commands hold the shader's pointer when we delete it. Pipelined
+    // submission caveat: the previous frame's tail executes on the
+    // render stream — query first and drain that tail before the reload
+    // destroys anything (the query is free; the drain would otherwise stall
+    // every frame).
+    if (ShaderManager::instance().hasPendingReloads())
+        _drainRenderTail();
+    if (ShaderManager::instance().processPendingReloads(_computeStream))
+        // Structural (shader swap): intentional full reset — temporal history
+        // from the old kernel must not blend with the new one. A failed
+        // reload that restored the last-good DLL returns false (same code,
+        // history stays valid).
+        requestAccumReset();
 #endif
 
     // Checkerboard field: 0=off, 1 or 2 = active field (alternates each frame)
     uint cbField = _checkerboardEnabled ? ((_frameCount & 1u) ? 1u : 2u) : 0u;
 
-    // Primary jitter gate (docs/primary_jitter_plan.md): when disabled, zero
+#if NT_ALLOW_RASTER_FEATURES
+    // L7 shadow-cache rotation gate: whether this frame dispatched shade —
+    // viz-tag frames (Pass 8's debug branches) skip the shade dispatch but
+    // still reach the end-of-frame rotation site; flipping there would
+    // rotate the read slot away from the last-written slot (the copy it
+    // replaces was merely idempotent on those frames).
+    bool shadeDispatched = false;
+#endif
+
+    // Primary jitter gate: when disabled, zero
     // the incoming jitter on a local copy so every consumer downstream of the
     // FrameContext sees a fully deterministic primary ray — generate_ray stops
     // offsetting, the `ndc - jitter` unjittered reconstructions become
@@ -75,7 +132,7 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
     // prev_jitter is zeroed too so the delta terms are exactly 0 and the
     // on→off toggle costs at most one frame of swim. Zero shader changes.
     //
-    // FSR/DLSS exception (perf R2 item 14): at renderScale < 1 the upscaler
+    // FSR/DLSS exception: at renderScale < 1 the upscaler
     // is the jitter resolver and expects jittered input, so let the Halton
     // pattern through (it feeds generate_ray AND the upscaler's
     // jitterOffset below) while the full-res TAA-style jitter stays off.
@@ -100,10 +157,24 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
     _passDI.setVisAgeDerivation(_passGI.giAccumulationTimeEnabled(),
                                 _passGI.giAccumulationTime());
 
+    // Sun-stream specialization: track the active env (procedural sky with
+    // sun above horizon) so the candidate kernel's sun arm compiles in/out —
+    // the refresh below recompiles on a flip (env load / sky regen).
+    _passDI.setSunStreamActive(_lightSampler->env_sun_stream_valid());
+
+    // Upscaler-input specialization: the G-buffer velocity / depth-upscale
+    // stores compile in only while a consumer stage can read them — the
+    // upscaler (upscalerActive()) or the DLSS-RR denoiser (rrDenoiserActive()).
+    // Both are stable mode-level predicates; the per-frame rrActive
+    // (perspective/progressive conditions, PipelineRender.cpp:944) is
+    // deliberately NOT used — this OR is a conservative superset of every
+    // actual read, so the bake cannot churn frame to frame.
+    _passDI.setUpscalerActive(upscalerActive() || rrDenoiserActive());
+
 #if NT_ENABLE_SHARC
     // The GI query hook follows the SHARC runtime state — cache maintenance
-    // off means no fresh data, so queries stay off too (the Phase-2/3 A/B
-    // toggles were removed 2026-09-09; the master toggle owns both).
+    // off means no fresh data, so queries stay off too (the master toggle
+    // owns both).
     _passGI.setSharcQueryEnabled(_passSharc.enabled());
 #endif
 
@@ -123,7 +194,22 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
     if (_checkerboardBaked != _checkerboardEnabled)
         _applyCheckerboardReconfigure();
 
-    // Denoiser projection specialization (docs §9 perf investigation): the
+    // Denoise_normal ring sentinel-fill on enabled->disabled transitions.
+    // Every toggle path (UI checkbox, JSON reload, progressive-accumulation
+    // force-off) lands here eventually — polling the state once per frame
+    // catches them all without per-site hooks. The fill runs before this
+    // frame's prefilter/DI/GI work on the same stream; after a disable the
+    // ring is never written again, so one fill covers the rest of the
+    // session (re-enable: the prefilter overwrites the current slot before
+    // any reader).
+    {
+        const bool denoiserOn = _denoiser.enabled();
+        if (_denoiserNormalWasOn && !denoiserOn)
+            _fillDenoiseNormalRing(_width, _height);
+        _denoiserNormalWasOn = denoiserOn;
+    }
+
+    // Denoiser projection specialization: the
     // ReLAX projection-sensitive kernels bake the active projection as a
     // compile-time constant — perspective keeps the pre-projection
     // instruction sequence. A camera-type flip recompiles those kernels
@@ -133,6 +219,10 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
         CI_LOG_I("Denoiser: projection specialization flip "
             << _denoiser.bakedProjection() << " -> " << cam.projection
             << " - recompiling projection-sensitive kernels");
+        // In-flight tail may hold the kernels being replaced — drain first
+        // (pipelined submission; rare flip, the stall is beside the recompile
+        // cost anyway).
+        _drainRenderTail();
         _denoiser.setBakedProjection(cam.projection);
         _denoiser.recompileProjectionKernels(Renderer::device());
     }
@@ -141,12 +231,24 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
     // (display-target) dims — with a render-size override the display target
     // (tonemap output, recorder capture) runs at render resolution, and
     // AfterToneMap features must dispatch at that size, not the window's.
+#if NT_ENABLE_RAYCONES
+    // Effective cone LOD bias (RTXPT Sample.cpp:2256): the user knob plus
+    // the upscaler term — rendering fewer pixels than displayed widens the
+    // per-pixel cone, so the LOD is biased for texel density to track
+    // OUTPUT pixels (keeps DLSS/FSR from shimmering on minified textures).
+    // Zero at 1:1; the size-override offline path also lands at 1:1.
+    _texLodBiasEffective = _passDI.coneLodBias()
+        - std::log2(std::sqrt(
+              (static_cast<float>(renderer.presentWidth()) * static_cast<float>(renderer.presentHeight())) /
+              (static_cast<float>(_width) * static_cast<float>(_height))));
+#endif
     FrameContext ctx = {
         _gbufDepth, _gbufVis, _gbufBaryMotion, _glassThroughput,
         _gbufVelocity, _gbufDepthUpscale,
+        _gbufPrevViewZ,
         cam, *_geom, *_materialPool, *_lightSampler,
         _frameCount, _width, _height, renderer.presentWidth(), renderer.presentHeight(),
-        cbField, _accumReset,
+        cbField, _accumResetMask,
         dt,
         _seedImage,
         _accumBuffer, _specularBuffer,
@@ -156,96 +258,147 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
 #if NT_ENABLE_SHARC
         _roughGlassInfo,
 #endif
+#if NT_ENABLE_RAYCONES
+        _gbufRayCone,
+        _texLodBiasEffective,
+#endif
+        &_engineBindless,
 #if NT_ENABLE_PROCEDURAL
         &_procBindless,
 #endif
         _solidBackgroundEnabled, _solidBackgroundColor
     };
 
+    // Frame-boundary engine-slot sync — before the frame's first
+    // consumer dispatch (no-op + no update() when no source handle moved).
+    _syncEngineBindlessSlots();
+
     auto& profiler = util::Profiler::instance();
     
     //==========================================================================
     // Pass 1: G-Buffer (primary rays -> visibility buffer)
+    // Pipelined head: the G-buffer / SSS probe / presample block runs on
+    // a second COMPUTE stream (_headStream) while Renderer::stream() still
+    // executes the previous frame's tail (denoiser, OIT/glass, accum,
+    // upscaler, tonemap — the ~3.5-4 ms block). Gates:
+    //  - shade-done: the previous frame's shade completed (_lightSampler-
+    //    ReadyEvent). Everything the tail still runs after shade is image-
+    //    domain or read-only on the shared scene set; this head's WRITES all
+    //    land on ring slots the tail does not touch (rotation in beginFrame).
+    //  - geom-update: this frame's compute-stream scene writes are ordered
+    //    ahead (same wait the render stream used to take at its top).
+    // The NGX/FSR dispatches never leave Renderer::stream() (shared NGX
+    // param map contract) — the head contains none by construction.
     //==========================================================================
+    auto& headStream = headOn ? static_cast<luisa::compute::Stream&>(_headStream)
+                              : Renderer::stream();
+    if (headOn) {
+        headStream << _lightSamplerReadyEvent.wait(_shadeDoneFence);
+        if (geomFence != 0u)
+            headStream << _geomUpdateEvent.wait(geomFence);
+        // Video chain LOD gate: head-stream video
+        // readers (SSS probe demodulation, presample) wait the latest chain
+        // rebuild. Fence latched here at render() time — open/seek inline
+        // refreshes can signal more than once per tick; 0 = never built
+        // (video-less runs skip the wait). Main-stream readers need no gate:
+        // the refresh CL is FIFO-ahead of them on Renderer::stream().
+        if (_videoChainFenceFn && _videoChainEvent != nullptr) {
+            uint64_t const videoChainFence = _videoChainFenceFn();
+            if (videoChainFence != 0u)
+                headStream << _videoChainEvent->wait(videoChainFence);
+        }
+    }
+    // P36a (PERF-09): G-Buffer, SSS probe and the two presamples share ONE
+    // PassBatch and one flush — the three separate commits bought nothing
+    // (the intermediate boundaries were ordering statements relative to
+    // _rasterStream, which the _renderReadyEvent signal below still covers).
+    // Validation builds keep their per-pass rows: batch.pass() flushes there.
     {
-        auto cl = CommandList::create();
-        profiler.set_pass("DI/G-Buffer");
         util::CpuScopedTimer _cpu_DI_G_Buffer("DI/G-Buffer");
-        _passDI.renderGBuffer(cl, ctx);
-        Renderer::stream() << cl.commit();
-    }
-
-    //==========================================================================
-    // Pass 1.7: SSS Probe (Burley 2015 BSSRDF).
-    // Full-res dispatch; reads G-Buffer + scene and writes per-channel
-    // demodulated radiance to _passSSS.sssRadiance(). Runs before presample
-    // so the probe's light sampling completes before _rasterStream touches
-    // shared light buffers (matches Pass 1.5 rationale).
-    // Skipped entirely when no visible instance uses a Subsurface material —
-    // matches the glass-dispatch gating pattern.
-    //==========================================================================
-    if (_geom->has_active_subsurface()) {
-        auto cl = CommandList::create();
-        profiler.set_pass("SSS/Probe");
-        util::CpuScopedTimer _cpu_SSS_Probe("SSS/Probe");
-        _passSSS.renderProbe(cl, ctx);
-        Renderer::stream() << cl.commit();
-    }
-
-    //==========================================================================
-    // Pass 1.5: Presample light candidates (batched)
-    // Moved before raster features so Renderer::stream() finishes accessing
-    // shared buffers (env CDF, material) before _rasterStream touches them.
-    //==========================================================================
-    {
+        util::PassBatch batch{headStream};
+        batch.pass("DI/G-Buffer");
+        _passDI.renderGBuffer(batch.cl(), ctx);
+        if (_geom->has_active_subsurface()) {
+            batch.pass("SSS/Probe");
+            util::CpuScopedTimer _cpu_SSS_Probe("SSS/Probe");
+            _passSSS.renderProbe(batch.cl(), ctx);
+        }
         util::CpuScopedTimer _cpu_DI_Presample("DI/Presample");
-        auto cl = CommandList::create();
-        profiler.set_pass("DI/Presample Local");
-        _passDI.renderPresampleLocal(cl, ctx);
-        profiler.set_pass("DI/Presample Env");
-        _passDI.renderPresampleEnv(cl, ctx);
-        if (!cl.empty())
-            Renderer::stream() << cl.commit();
+        batch.pass("DI/Presample Local");
+        _passDI.renderPresampleLocal(batch.cl(), ctx);
+        batch.pass("DI/Presample Env");
+        _passDI.renderPresampleEnv(batch.cl(), ctx);
+        batch.flush();
     }
 
-    // Signal that Renderer::stream() is done with shared buffers.
-    // _rasterStream waits for this before accessing env CDF, material, etc.
+
+    // Signal that the head (G-buffer + SSS + presample) is done with the
+    // shared buffers. _rasterStream waits for this before accessing env CDF,
+    // material, etc. — and in head mode the render stream itself waits it
+    // below before its first G-buffer consumer (SHARC update / classify).
     ++_renderReadyFence;
-    Renderer::stream() << _renderReadyEvent.signal(_renderReadyFence);
+    headStream << _renderReadyEvent.signal(_renderReadyFence);
+
+    if (headOn) {
+        // Render stream rejoins the head's outputs (and picks up the geom
+        // gate it skipped at the top in head mode). Satisfied as soon as the
+        // head finishes; while the previous tail still runs, this wait parks
+        // harmlessly behind it in FIFO order.
+        Renderer::stream() << _renderReadyEvent.wait(_renderReadyFence);
+        if (geomFence != 0u)
+            Renderer::stream() << _geomUpdateEvent.wait(geomFence);
+    }
 
     //==========================================================================
-    // Pass 1.55: SHARC Update + Resolve (docs/sharc_rough_glass_plan.md §7).
+    // Pass 1.55: SHARC Update + Resolve.
     // Sparse-path cache maintenance on one CommandList — the DX backend's
     // automatic UAV barriers order Update -> Resolve (and Resolve's writes
-    // against GI initial's reads further down the same stream). Runs before
-    // the DI/GI reuse chain; GI initial queries the cache at its x2 hits
-    // (Phase 2, gated by the SHARC panel's A/B toggle).
+    // against GI initial's reads further down the same stream). Runs
+    // before the DI/GI reuse chain; GI initial queries the cache at its
+    // x2 hits (gated by the SHARC master toggle).
     //==========================================================================
+    // P36b (PERF-09): one list from SHARC to shade when no raster feature is
+    // pending (_featureGbufFence cleared — the default frame). The batch spans
+    // SHARC, Classify/Prefilter/Candidate and Temporal..Shade; the region-end
+    // flushes below fire only when the fence split the frame, and at the
+    // debug-view early returns that need state committed. Nothing else
+    // separates the regions on the render stream (the voxel clear and
+    // AfterGBuffer features between them run on _computeStream, unordered
+    // against the render stream today as well).
+    const bool p36bSplit = _featureGbufFence != 0u;
+    util::PassBatch batch{Renderer::stream()};
 #if NT_ENABLE_SHARC
     if (_passSharc.enabled()) {
-        auto cl = CommandList::create();
-        profiler.set_pass("SHARC/Update");
+        batch.pass("SHARC/Update");
         {
             util::CpuScopedTimer _cpu_SHARC_Update("SHARC/Update");
-            _passSharc.renderUpdate(cl, ctx);
+            _passSharc.renderUpdate(batch.cl(), ctx);
         }
-        profiler.set_pass("SHARC/Resolve");
+        batch.pass("SHARC/Resolve");
         {
             util::CpuScopedTimer _cpu_SHARC_Resolve("SHARC/Resolve");
-            _passSharc.renderResolve(cl, ctx);
+            _passSharc.renderResolve(batch.cl(), ctx);
         }
-        Renderer::stream() << cl.commit();
+        if (p36bSplit) {
+            batch.flush();
+        }
 
-        // Debug view (colored hash / bucket occupancy): bypass the rest of the
-        // frame like the Glass debug checkpoint.
 #if NT_DEBUG_VIZ
         if (_passSharc.debugView() != PassSharc::DebugView::Off) {
+            batch.flush();  // P36b: commit the merged list before the checkpoint exits
             auto cl2 = CommandList::create();
             _passSharc.renderDebug(cl2, ctx, frame.display_target);
             Renderer::stream() << cl2.commit();
+            // Debug checkpoint: the fenced present shows the checkpoint output and
+            // the next frame's gates see a signaled value.
+            _signalCheckpointEvents(Renderer::stream());
             Renderer::stream() << synchronize();
+            _renderer->markFrameReady(_frameTailFence);
             _frameSubmitted = false;
-            _accumReset = false;
+            _inFlightTail = 0u;
+            // Retain the Progressive bit: a pending restart must survive
+            // this early exit (only the progressive block consumes it).
+            _accumResetMask &= AccumReset::Progressive;
             _frameCount++;
             return;
         }
@@ -294,7 +447,6 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
     }
 #endif
 
-    // Glass debug: show PSR throughput + vis data immediately after G-buffer
 #if NT_DEBUG_VIZ
     if (debugTagResolved == DebugTag::Glass) {
         static auto glassDebugShader = Renderer::device().compile<2>([&](
@@ -324,7 +476,6 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
             Float cb = def(0.0f);
 
             $if(inst == ~0u) {
-                // Miss - dark blue
                 cb = 0.3f;
             } $elif(is_g > 0u) {
                 // Glass pixel: R=throughput.r, G=throughput.g, B=Fresnel_accum
@@ -358,11 +509,15 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
                 // R = index/16, G = type/12, B = depth
                 cr = mat_idx_f* (1.0f / 16.0f);
                 cg = mtype_f* (1.0f / 12.0f);
-                cb = 0.f;//min(depth * 0.15f, 1.0f);
+                cb = 0.f;
             };
 
             out_frame.write(coord, make_float4(cr, cg, cb, 1.0f));
         });
+        // Head-mode note: the G-buffer images were written on _headStream —
+        // order this compute-stream read behind the render-ready signal (in
+        // legacy mode the wait is a cheap no-op satisfied by stream A).
+        _computeStream << _renderReadyEvent.wait(_renderReadyFence);
         _computeStream <<
             glassDebugShader(frame.display_target, _glassThroughput, _gbufVis, _gbufDepth,
                 _geom->instance_buffer(), _materialPool->buffer()
@@ -370,15 +525,21 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
                 ,_procBindless
 #endif
             ).dispatch(_width, _height);
+        // Debug checkpoint — see the SHARC debug view.
+        _signalCheckpointEvents(_computeStream);
         _computeStream << synchronize();
+        _renderer->markFrameReady(_frameTailFence);
         _frameSubmitted = false;
-        _accumReset = false;
+        _inFlightTail = 0u;
+        // Retain the Progressive bit: a pending restart must survive
+        // this early exit (only the progressive block consumes it).
+        _accumResetMask &= AccumReset::Progressive;
         _frameCount++;
         return;
     }
-#endif // NT_DEBUG_VIZ
+#endif
 
-    // Dispersion rings debug (speckle plan Phase 4): per-channel
+    // Dispersion rings debug: per-channel
     // first-interface refraction / TIR topology of dispersive glass.
     // Encoding: non-glass 0.05 gray; non-dispersive glass 0.5 (smooth) /
     // 0.25 (rough) gray; dispersive glass RGB = per-channel refraction
@@ -395,7 +556,10 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
             ImageFloat rough_glass_info,
             ImageUInt  gbuf_vis,
             Var<util::CameraData> camera,
-            Var<SceneGeometryResources> scene,
+            BufferVar<luisa::uint4> instance_buffer,
+            BufferVar<luisa::float4x4> instance_transform_buffer,
+            Var<SceneGeometryParams> scene_params,
+            ImageFloat gbuf_ray_cone,
             BindlessVar vertex_bindless,
             AccelVar accel
 #if NT_ENABLE_PROCEDURAL
@@ -404,6 +568,9 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
 #endif
         ) noexcept {
             set_name("disp_rings_debug");
+                // LC array semantics are slot-population-sensitive: the engine-slot
+                // array stays fully populated (no holes).
+                Float tex_lod_bias                  = scene_params.tex_lod_bias;
             UInt2 coord = dispatch_id().xy();
             UInt2 resolution = dispatch_size().xy();
             $if(any(coord >= resolution)) { $return(); };
@@ -440,8 +607,8 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
                             hit_pos, hit.local_bary);
                     } $else {
 #endif
-                        UInt4 inst_data = scene.instance_buffer.read(hit.inst);
-                        auto glass_xform = scene.instance_transform_buffer.read(hit.inst);
+                        UInt4 inst_data = instance_buffer.read(hit.inst);
+                        auto glass_xform = instance_transform_buffer.read(hit.inst);
                         Float3 glass_obj_n = reconstruct_normal(vertex_bindless,
                             inst_data.z, inst_data.w, hit.prim, hit.bary);
                         glass_ns = transform_normal(glass_xform, glass_obj_n);
@@ -451,7 +618,6 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
                     Float3 ns = ite(dot(wo, glass_ns) < 0.0f, -glass_ns, glass_ns);
                     Float glass_d = ite(eta_d < 1.0f, 1.0f / eta_d, eta_d);
                     Float cos_i = dot(wo, ns);
-                    // Per-channel first-interface TIR test at the channel IOR.
                     Float3 refr = def(make_float3(0.0f));
                     $for(c, 3u) {
                         Float ior_c = dispersed_ior(glass_d, abbe, c);
@@ -471,20 +637,29 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
             };
             out_frame.write(coord, make_float4(out_col, 1.0f));
         });
+        _computeStream << _renderReadyEvent.wait(_renderReadyFence);
         _computeStream <<
             dispRingsShader(frame.display_target, _roughGlassInfo, _gbufVis, cam,
-                scene_gpu_resources(), _geom->vertex_bindless(), _geom->tlas()
+                _geom->instance_buffer(), _geom->instance_transform_buffer(),  // direct scene args (no material here)
+                scene_params(), _gbufRayCone,
+                _geom->vertex_bindless(), _geom->tlas()
 #if NT_ENABLE_PROCEDURAL
                 , _procBindless
 #endif
             ).dispatch(_width, _height);
+        // Debug checkpoint — see the SHARC debug view.
+        _signalCheckpointEvents(_computeStream);
         _computeStream << synchronize();
+        _renderer->markFrameReady(_frameTailFence);
         _frameSubmitted = false;
-        _accumReset = false;
+        _inFlightTail = 0u;
+        // Retain the Progressive bit: a pending restart must survive
+        // this early exit (only the progressive block consumes it).
+        _accumResetMask &= AccumReset::Progressive;
         _frameCount++;
         return;
     }
-#endif // NT_DEBUG_VIZ && NT_ENABLE_SHARC && NT_ENABLE_DISPERSION
+#endif
 
     // GPU wait: ensure async feature G-buffer modifications (e.g., PointCloud raster merge)
     // are complete before Candidate reads per-pixel G-buffer data
@@ -497,45 +672,53 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
     // Pass 1.6 + Pass 2: ClassifyTiles + Denoiser Prefilter + DI Candidate
     // (single CommandList). Prefilter writes _denoiseAlbedo/_denoiseNormal;
     // Candidate writes reservoirs and reads G-Buffer. Disjoint outputs,
-    // overlapping read-only inputs — safe to batch on the same stream. Saves
-    // one stream submission per frame. ClassifyTiles leads the batch (perf R2
-    // item 9): gbufDepth is final here (post raster-merge wait), so the
-    // prefilter's sky-tile early-out and every later tile consumer see THIS
-    // frame's classification instead of one-frame-stale data.
+    // overlapping read-only inputs — safe to batch on the same stream.
+    // Saves one stream submission per frame. ClassifyTiles leads the
+    // batch: gbufDepth is final here (post raster-merge wait), so the
+    // prefilter's sky-tile early-out and every later tile consumer see
+    // THIS frame's classification instead of one-frame-stale data.
     //==========================================================================
     {
-        auto cl = CommandList::create();
+        // P36b: continues the frame-spanning batch (see the SHARC block).
         {
-            profiler.set_pass("ReLAX/classify");
+            batch.pass("ReLAX/classify");
             util::CpuScopedTimer _cpu_ReLAX_classify("ReLAX/classify");
-            _denoiser.renderClassifyTiles(cl, ctx);
+            _denoiser.renderClassifyTiles(batch.cl(), ctx);
         }
         {
-            profiler.set_pass("ReLAX/prefilter");
+            batch.pass("ReLAX/prefilter");
             util::CpuScopedTimer _cpu_ReLAX_prefilter("ReLAX/prefilter");
-            _denoiser.renderPrefilter(cl, ctx);
+            _denoiser.renderPrefilter(batch.cl(), ctx);
         }
         {
-            profiler.set_pass("DI/Candidate");
+            batch.pass("DI/Candidate");
             util::CpuScopedTimer _cpu_DI_Candidate("DI/Candidate");
-            _passDI.renderCandidate(cl, ctx);
+            _passDI.renderCandidate(batch.cl(), ctx);
         }
-        Renderer::stream() << cl.commit();
+        if (p36bSplit) {
+            batch.flush();
+        }
     }
 
-    // DI Debug checkpoint: AfterCandidate
 #if NT_DEBUG_VIZ
     if (_diDebugPass == DIDebugPass::AfterCandidate) {
+        batch.flush();  // P36b: commit the merged list before the checkpoint exits
         Renderer::stream() <<
             _diDebugReservoirShader(frame.display_target, _passDI.reservoirBuffer(), _gbufDepth, _gbufVis, cbField)
             .dispatch(_checkerboardBaked ? (_width + 1u) / 2u : _width, _height);
+        // Debug checkpoint — see the SHARC debug view.
+        _signalCheckpointEvents(Renderer::stream());
         Renderer::stream() << synchronize();
+        _renderer->markFrameReady(_frameTailFence);
         _frameSubmitted = false;
-        _accumReset = false;
+        _inFlightTail = 0u;
+        // Retain the Progressive bit: a pending restart must survive
+        // this early exit (only the progressive block consumes it).
+        _accumResetMask &= AccumReset::Progressive;
         _frameCount++;
         return;
     }
-#endif // NT_DEBUG_VIZ
+#endif
 
     //==========================================================================
     // DI Temporal + Boiling + Spatial + GI + Shade (single command list)
@@ -546,18 +729,23 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
     bool giEnabled = _passGI.enabled();
 
     {
-        auto cl = CommandList::create();
+        // P36b: continues the frame-spanning batch; the flush at the end of
+        // this block commits everything from SHARC down (or just this block
+        // when the fence split the frame).
 
         // DI Temporal + Boiling
         {
             util::CpuScopedTimer _cpu_DI_Temporal("DI/Temporal+Boiling");
-            if (!_accumReset && _frameCount != 0) {
-                profiler.set_pass("DI/Temporal");
-                _passDI.renderTemporal(cl, ctx);
+            // TemporalDI tier: dead-light-index guard for topology changes.
+            // Material edits don't need it — temporal re-evaluates p_hat
+            // against the current material (jacobian clamp + MFactor).
+            if (!hasTier(_accumResetMask, AccumReset::TemporalDI) && _frameCount != 0) {
+                batch.pass("DI/Temporal");
+                _passDI.renderTemporal(batch.cl(), ctx);
             }
             if (_frameCount != 0) {
-                profiler.set_pass("DI/Boiling Filter");
-                _passDI.renderBoiling(cl, ctx, _boilingFilterStrength);
+                batch.pass("DI/Boiling Filter");
+                _passDI.renderBoiling(batch.cl(), ctx, _boilingFilterStrength);
             }
         }
 
@@ -569,61 +757,73 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
     #if NT_DEBUG_VIZ
         if (_diDebugPass == DIDebugPass::AfterTemporal ||
             _diDebugPass == DIDebugPass::AfterBoiling) {
-            Renderer::stream() << cl.commit();
+            batch.flush();
             Renderer::stream() <<
                 _diDebugReservoirShader(frame.display_target, _passDI.reservoirBuffer(), _gbufDepth, _gbufVis, cbField)
                 .dispatch(_checkerboardBaked ? (_width + 1u) / 2u : _width, _height);
-            // Copy current→prev for temporal continuity (spatial won't run in this debug path)
+            // Explicit prev copy: spatial won't run in this debug path.
             {
                 auto cl2 = CommandList::create();
                 cl2 << _passDI.reservoirBuffer().copy_to(_passDI.reservoirPrevBuffer());
                 if (giEnabled) _passGI.copyReservoirs(cl2);
                 Renderer::stream() << cl2.commit();
             }
+            // Debug checkpoint — see the SHARC debug view.
+            _signalCheckpointEvents(Renderer::stream());
             Renderer::stream() << synchronize();
+            _renderer->markFrameReady(_frameTailFence);
             _frameSubmitted = false;
-            _accumReset = false;
+            _inFlightTail = 0u;
+            // Retain the Progressive bit: a pending restart must survive
+            // this early exit (only the progressive block consumes it).
+            _accumResetMask &= AccumReset::Progressive;
             _frameCount++;
             return;
         }
-    #endif // NT_DEBUG_VIZ
+    #endif
 
         // DI Spatial + full GI pipeline
         {
             util::CpuScopedTimer _cpu_DI_Spatial("DI/Spatial Reuse");
-            profiler.set_pass("DI/Spatial Reuse");
-            _passDI.renderSpatial(cl, ctx);
+            batch.pass("DI/Spatial Reuse");
+            _passDI.renderSpatial(batch.cl(), ctx);
 
             if (giEnabled) {
                 util::CpuScopedTimer _cpu_GI_Pipeline("GI/Pipeline");
-                profiler.set_pass("GI/Initial");
-                _passGI.renderInitial(cl, ctx);
+                batch.pass("GI/Initial");
+                _passGI.renderInitial(batch.cl(), ctx);
 
-                // Snapshot frozen initial GI reservoirs for shade-time MIS.
-                // Full-res only (half-res MIS deferred — see plan).
-                if (!_passGI.giHalfRes()) {
-                    profiler.set_pass("GI/SnapshotInitial");
-                    _passGI.snapshotInitial(cl);
-                }
-                if (!_accumReset && _frameCount != 0) {
-                    profiler.set_pass("GI/Temporal");
-                    _passGI.renderTemporal(cl, ctx);
+                // P23d: full-res initial wrote the snapshot directly (the
+                // GI/SnapshotInitial copy pass is gone); half-res MIS is
+                // deferred and has no snapshot.
+                // TemporalGI tier: GI temporal recomputes p_hat with the
+                // current BSDF and bounds stored radiance via age/freshness/
+                // roughness gates — only structural invalidation needs the skip.
+                if (!hasTier(_accumResetMask, AccumReset::TemporalGI) && _frameCount != 0) {
+                    batch.pass("GI/Temporal");
+                    _passGI.renderTemporal(batch.cl(), ctx);
+                } else if (!_passGI.giHalfRes()) {
+                    // No temporal this frame (frame 0 / TemporalGI reset):
+                    // boiling and spatial still read the working slot — mirror
+                    // the old snapshotInitial copy into it (shade keeps
+                    // consuming the snapshot itself).
+                    batch.cl() << _passGI.reservoirBuffer().copy_from(_passGI.initialSnapshotBuffer());
                 }
                 if (_frameCount != 0) {
-                    profiler.set_pass("GI/Boiling Filter");
-                    _passGI.renderBoiling(cl, ctx, _boilingFilterStrength);
+                    batch.pass("GI/Boiling Filter");
+                    _passGI.renderBoiling(batch.cl(), ctx, _boilingFilterStrength);
                 }
                 // Half-res: upsample runs AFTER temporal+boiling so both operate
                 // on the half-res pair (with the half-res history ping-pong)
                 // instead of the full-res grid — saves two full-res pass
                 // invocations per frame (checkerboard: ~2x, without: ~4x).
                 if (_passGI.giHalfRes()) {
-                    profiler.set_pass("GI/Upsample");
-                    _passGI.renderUpsample(cl, _width, _height);
+                    batch.pass("GI/Upsample");
+                    _passGI.renderUpsample(batch.cl(), _width, _height);
                 }
                 if (!_passGI.giHalfRes()) {
-                    profiler.set_pass("GI/Spatial Reuse");
-                    _passGI.renderSpatial(cl, ctx);
+                    batch.pass("GI/Spatial Reuse");
+                    _passGI.renderSpatial(batch.cl(), ctx);
                 }
             }
         }
@@ -644,8 +844,8 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
         // same final GI reservoir buffer shade reads (post-flip / post-
         // upsample), so it must run after the flip block above.
         if (giEnabled && _passGI.giDecorrelationMode() != 0u) {
-            profiler.set_pass("GI/StagnancySmooth");
-            _passGI.renderStagnancySmooth(cl, ctx);
+            batch.pass("GI/StagnancySmooth");
+            _passGI.renderStagnancySmooth(batch.cl(), ctx);
         }
 
         // DI/GI Debug checkpoints: AfterSpatial / GIReservoir — must read
@@ -653,7 +853,7 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
         // before the debug blit, then early-return.
 #if NT_DEBUG_VIZ
         if (_diDebugPass == DIDebugPass::AfterSpatial) {
-            Renderer::stream() << cl.commit();
+            batch.flush();
             Renderer::stream() <<
                 _diDebugReservoirShader(frame.display_target, _passDI.reservoirBuffer(), _gbufDepth, _gbufVis, cbField)
                 .dispatch(_checkerboardBaked ? (_width + 1u) / 2u : _width, _height);
@@ -664,9 +864,15 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
                     _passGI.copyReservoirs(cl2);
                 Renderer::stream() << cl2.commit();
             }
+            // Debug checkpoint — see the SHARC debug view.
+            _signalCheckpointEvents(Renderer::stream());
             Renderer::stream() << synchronize();
+            _renderer->markFrameReady(_frameTailFence);
             _frameSubmitted = false;
-            _accumReset = false;
+            _inFlightTail = 0u;
+            // Retain the Progressive bit: a pending restart must survive
+            // this early exit (only the progressive block consumes it).
+            _accumResetMask &= AccumReset::Progressive;
             _frameCount++;
             return;
         }
@@ -674,7 +880,7 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
         // GI Debug checkpoint: dumps the post-spatial GI reservoir state.
         // R = invalid flag (0.8 if invalid), G = W/20 (capped at 1), B = M/64, A = age/30
         if (debugTagResolved == DebugTag::GIReservoir && giEnabled) {
-            Renderer::stream() << cl.commit();
+            batch.flush();
             Renderer::stream() <<
                 _giDebugReservoirShader(frame.display_target, _passGI.reservoirBuffer(), _gbufDepth, _gbufVis, cbField)
                 .dispatch(_checkerboardBaked ? (_width + 1u) / 2u : _width, _height);
@@ -684,13 +890,19 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
                 _passGI.copyReservoirs(cl2);
                 Renderer::stream() << cl2.commit();
             }
+            // Debug checkpoint — see the SHARC debug view.
+            _signalCheckpointEvents(Renderer::stream());
             Renderer::stream() << synchronize();
+            _renderer->markFrameReady(_frameTailFence);
             _frameSubmitted = false;
-            _accumReset = false;
+            _inFlightTail = 0u;
+            // Retain the Progressive bit: a pending restart must survive
+            // this early exit (only the progressive block consumes it).
+            _accumResetMask &= AccumReset::Progressive;
             _frameCount++;
             return;
         }
-#endif // NT_DEBUG_VIZ
+#endif
 
         //==========================================================================
         // Pass 8: Combined Shade (DI + GI shadow rays -> raw output)
@@ -706,66 +918,88 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
         // render_target -> display_target, which would overwrite anything
         // written to display_target here with stale data (frozen image).
         if (debugTagResolved == DebugTag::Visibility) {
-            cl << _debugVisShader(frame.render_target, _gbufVis)
+            batch.cl() << _debugVisShader(frame.render_target, _gbufVis)
                 .dispatch(_width, _height);
         } else if (debugTagResolved == DebugTag::Motion) {
-            cl << _debugMotionShader(frame.render_target, _gbufBaryMotion)
+            batch.cl() << _debugMotionShader(frame.render_target, _gbufBaryMotion)
                 .dispatch(_width, _height);
         } else
 #endif
         {
-            profiler.set_pass("Shade/Compose");
+            batch.pass("Shade/Compose");
             util::CpuScopedTimer _cpu_Shade_Compose("Shade/Compose");
-            cl << _shadeShader(
+#if NT_ALLOW_RASTER_FEATURES
+            shadeDispatched = true;  // shade writes the shadow-cache slot this frame
+            // Two-slot rotation: write slot [_shadowCacheIdx], read the
+            // other — host-side slot resolution only, kernel signature
+            // unchanged (the prog_accum_a/b ternary idiom).
+            auto& shadowCacheRead  = _shadowCacheIdx == 0u ? _shadowCacheB : _shadowCacheA;
+            auto& shadowCacheWrite = _shadowCacheIdx == 0u ? _shadowCacheA : _shadowCacheB;
+#endif
+            batch.cl() << _shadeShader(
                     _accumBuffer,                       // 0: raw output
                     _passDI.reservoirBuffer(),          // 1: DI reservoir buffer
                     _gbufDepth,                         // 2: gbuf_depth
                     _gbufVis,                           // 3: gbuf_vis
                     _gbufBaryMotion,                    // 4: gbuf_bary_motion
-                    _frameCount,                        // 5: frame_count
+                    // 5: per-dispatch scalars
+                    ShadeParams{
+                        _frameCount,                                          // frame_count
+                        _lightSampler->env_exposure(),
+                        cbField,                                              // checkerboard_field
+                        static_cast<uint>(_shadeDebugVizMode),               // debug_viz_mode
+                        _passDI.visMaxAge(),                                  // visibility_reuse_max_age
+                        _passDI.visMaxDistance(),                             // visibility_reuse_max_distance (local lights)
+                        _passDI.envVisMaxDistance(),                          // env_visibility_reuse_max_distance (env lights)
+                        _passGI.giMISRoughness(),                             // gi_mis_roughness (0=off)
+                        _passGI.deltaBranchNEEEnabled() ? 1u : 0u,            // delta_branch_nee_enabled (mirror metals)
+                        _passDI.dispShadowInterfaces(),                       // dispersive_shadow_interfaces (sub-walk budget, dial (a))
+                        _passDI.dispShadowSplit(),                            // dispersive_shadow_split (RGB-split saturation, 1 = exact)
+                        _passGI.giDecorrelationMode(),                        // decorrelation_mode
+                        _passGI.giDecorrelationFactor(),                      // decorrelation_factor
+                        _passGI.giDecorrelationStagnancyExponent(),           // stagnancy_exponent
+                        (!_passGI.giHalfRes() && _passGI.giFireflyReplaceActive()) ? 1u : 0u, // firefly_replacement_active
+                        _passGI.giDecorrelationMultiplyBound()                // firefly_bias_reduction_bound
+                    },
                     _geom->tlas(),                      // 6: TLAS (shadow rays)
                     cam,                                // 7: camera
-                    scene_gpu_resources(),              // 8: scene geometry binding group
+                    engine_bindless(),                  // 8: engine bindless (invariant scene slots)
+                    _lightSampler->triangle_buffer(),   // 8g: triangle lights (direct, P26b)
+                    _geom->instance_buffer(),  // 8d: direct scene args
+                    _geom->instance_transform_buffer(),  // 8e: direct scene args
+                    _materialPool->buffer(),  // 8f: direct scene args
+                    scene_params(),                     // 8b: scene scalars (tex_lod_bias)
+                    _gbufRayCone,                       // 8c: gbuf_ray_cone (direct)
                     _geom->vertex_bindless(),           // 9: vertex_bindless
                     _materialPool->textures(),          // 10: tex_bindless (material textures)
-                    light_gpu_resources(),              // 11: light sampling binding group
+                    LightSamplingParams{ _lightSampler->emissive_triangle_count(), _lightSampler->total_power_inv(), _lightSampler->emissive_count_inv() }, // 11: light scalars
                     _passGI.reservoirBuffer(),          // 12: GI reservoir buffer
-                    env_gpu_resources(),                // 13: env light binding group
-                    _lightSampler->env_exposure(),      // 14: env_exposure
-                    cbField,                            // 15: cbField
-                    static_cast<uint>(_shadeDebugVizMode), // 16: debug viz mode
-                    _specularBuffer,                    // 17: specular output
-                    _glassThroughput,                   // 18: glass throughput
-                    _denoiseAlbedo,                     // 19: denoise albedo output
-                    _denoiseSpecFactor,                 // 19b: NRD spec demod factor output
-                    _passDI.visMaxAge(),                // 20: visibility reuse max age
-                    _passDI.visMaxDistance(),           // 21: visibility max spatial distance (local lights)
-                    _passDI.envVisMaxDistance()         // 22: visibility max spatial distance (env lights)
+                    EnvLightParams{ _lightSampler->env_integral(), _lightSampler->env_integral_excl(),
+                        _lightSampler->env_sun_stream_valid() ? 1u : 0u,
+                        _lightSampler->env_sun_dir_local(), _lightSampler->env_sun_cos_radius(), _lightSampler->env_sun_inv_omega(),
+                        _lightSampler->env_width(), _lightSampler->env_height(), _lightSampler->env_rotation_matrix() },
+                    _lightSampler->envmap_image(),                // 13: env light binding group
+                    _specularBuffer,                    // 14: specular output
+                    _glassThroughput,                   // 15: glass throughput
+                    _denoiseAlbedo,                     // 16: denoise albedo output
+                    _denoiseSpecFactor                  // 16b: NRD spec demod factor output
                     // 23 (hasTransparentShadowCasters) is compile-time baked
                     // into the shade shader (see _compileShadeShader).
 #if NT_ALLOW_RASTER_FEATURES
                     ,
-                    _voxelGrid->gpu_resources(),         // 24: voxel grid binding group
-                    _shadowCachePrev,                     // 25: shadow cache prev (read)
-                    _shadowCache                          // 26: shadow cache (write)
+                    _voxelGrid->params(),                // 17: voxel grid params (buffers ride engine slots)grid binding group
+                    shadowCacheRead,  // 18: shadow cache prev (read slot)
+                    shadowCacheWrite                     // 19: shadow cache (write slot)
 #endif
                     ,
-                    _passGI.initialSnapshotBuffer(),     // 24/27: GI initial-reservoir snapshot
-                    _passGI.giMISRoughness(),  // 25/28: MIS roughness (0=off)
-                    _passGI.deltaBranchNEEEnabled() ? 1u : 0u,  // 26/28: delta-branch NEE for mirror metals
-                    _passDI.dispShadowInterfaces(),             // 27/29: dispersive shadow sub-walk budget (dial (a))
-                    _passDI.dispShadowSplit(),                  // 28/30: dispersive shadow RGB-split saturation (1 = exact)
-                    _passSSS.sssRadiance(),
+                    _passGI.initialSnapshotBuffer(),     // 20: GI initial-reservoir snapshot
+                    _passSSS.sssRadiance(),              // 21: SSS radiance
                     // Stagnancy decorrelation (RTXDI 3.1): mode != None gates
                     // the swap; firefly honors the boiling flag only where it
                     // was written (full-res GI mode — mirrors renderBoiling).
-                    _passGI.stagnancyTexture(),
-                    _passGI.fireflyFlagTexture(),
-                    _passGI.giDecorrelationMode(),
-                    _passGI.giDecorrelationFactor(),
-                    _passGI.giDecorrelationStagnancyExponent(),
-                    (!_passGI.giHalfRes() && _passGI.giFireflyReplaceActive()) ? 1u : 0u,
-                    _passGI.giDecorrelationMultiplyBound()
+                    // The swap parameters ride ShadeParams.
+                    _passGI.stagnancyTexture(),          // 22: smoothed stagnancy
+                    _passGI.fireflyFlagTexture()         // 23: boiling firefly flag
 #if NT_ENABLE_PROCEDURAL
                     , _procBindless
 #endif
@@ -773,16 +1007,40 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
                 .dispatch(_checkerboardBaked ? (_width + 1u) / 2u : _width, _height);
         }
 
-        Renderer::stream() << cl.commit();
+        batch.flush();
     }
 
     // Shade pass is the last reader of _triangle_lights / _alias_table on
     // Renderer::stream(). Signal so next frame's matLightsDirty path can
     // safely rewrite them on _computeStream without a write-while-read race.
+    // Also the pipelined head's shade-done gate: frame k+1's head may
+    // start once this completes.
     ++_lightSamplerReadyFence;
     Renderer::stream() << _lightSamplerReadyEvent.signal(_lightSamplerReadyFence);
+    _shadeDoneFence = _lightSamplerReadyFence;
 
     _dispatchFeatures(Renderer::stream(), FeaturePoint::AfterShade, ctx, frame.render_target);
+
+    // Scene-read-done gate, early site: when the glass tint pass will NOT
+    // run this frame, shade (+ the AfterShade features above) is the render
+    // stream's last reader of the shared scene set. Signal here — ahead of
+    // the denoiser — so next frame's compute-stream scene updates
+    // (beginUpdate's wait) overlap the entire denoiser / composite / OIT /
+    // accum / upscaler / tonemap tail instead of the full frame tail.
+    // Contract: features dispatched at AfterShade/AfterDenoiser must stay
+    // image-domain (they run past this point). The predicate only needs to
+    // avoid false negatives (signaling early while glass tint still reads);
+    // a false positive merely signals later than strictly needed.
+    const bool rrActive = rrDenoiserActive() && perspectiveProjection &&
+                          !_progressiveAccum && debugTagResolved == DebugTag::None;
+    const bool glassTintWillRun = debugTagResolved == DebugTag::None &&
+        _geom->has_visible_glass() &&
+        (rrActive || (_denoiser.enabled() &&
+            ctx.camera.projection != static_cast<uint32_t>(util::CameraProjection::RoomRig)));
+    if (!glassTintWillRun) {
+        ++_sceneReadFence;
+        Renderer::stream() << _sceneReadDoneEvent.signal(_sceneReadFence);
+    }
 
     // DI Debug checkpoint: AfterShade (show raw shade output, skip denoiser)
 #if NT_DEBUG_VIZ
@@ -792,7 +1050,11 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
                     frame.display_target,
                     _accumBuffer,
                     _gbufDepth,
-                    env_gpu_resources(),
+                    EnvLightParams{ _lightSampler->env_integral(), _lightSampler->env_integral_excl(),
+                        _lightSampler->env_sun_stream_valid() ? 1u : 0u,
+                        _lightSampler->env_sun_dir_local(), _lightSampler->env_sun_cos_radius(), _lightSampler->env_sun_inv_omega(),
+                        _lightSampler->env_width(), _lightSampler->env_height(), _lightSampler->env_rotation_matrix() },
+                    _lightSampler->envmap_image(),
                     cam,
                 _lightSampler->env_exposure(),
                 _denoiseAlbedo,
@@ -805,7 +1067,7 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
 
         // Copy reservoirs to prev for next frame's temporal reuse. (The prev
         // G-buffer set needs no copy — ping-pong handle rotation in
-        // beginFrame(), perf R2 item 10.)
+        // beginFrame().)
         {
             auto cl = CommandList::create();
             cl << _passDI.reservoirBuffer().copy_to(_passDI.reservoirPrevBuffer());
@@ -814,30 +1076,33 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
             Renderer::stream() << cl.commit();
         }
 
+        // Debug checkpoint — see the SHARC debug view.
+        _signalCheckpointEvents(Renderer::stream());
         Renderer::stream() << synchronize();
+        _renderer->markFrameReady(_frameTailFence);
         _frameSubmitted = false;
-        _accumReset = false;
+        _inFlightTail = 0u;
+        // Retain the Progressive bit: a pending restart must survive
+        // this early exit (only the progressive block consumes it).
+        _accumResetMask &= AccumReset::Progressive;
         _frameCount++;
         return;
     }
-#endif // NT_DEBUG_VIZ
+#endif
 
     //==========================================================================
-    // Pass 9: Denoiser (ReLAX) — or DLSS Ray Reconstruction when engaged.
-    // RR replaces the denoiser 1:1 at render res: compose the noisy HDR
-    // (same remodulation the no-denoiser fallback uses), format the guide
-    // buffers, evaluate NGX, and write denoised HDR back into the render
-    // target so AfterDenoiser / OIT / glass / tonemap continue unchanged.
+    // Pass 9: Denoiser (ReLAX) — or DLSS Ray Reconstruction when engaged:
+    // RR writes denoised HDR back into the render target so AfterDenoiser /
+    // OIT / glass / tonemap continue unchanged.
+    //==========================================================================
     //==========================================================================
     // History-reset trigger shared by RR and the upscaler stage below (the
     // consume is one-shot; hoisting it here lets both features see it).
     const bool upscalerReset = _consumeUpscalerReset(ctx);
     _rrDenoiserRan = false;
     {
-        const bool rrActive = rrDenoiserActive() &&
-                              perspectiveProjection &&
-                              !_progressiveAccum &&
-                              debugTagResolved == DebugTag::None;
+        // rrActive hoisted above the AfterShade dispatch (the scene-read-done
+        // gate needs it to predict whether the glass tint pass will run).
         bool denoiserRendered = false;
         if (rrActive) {
             {
@@ -849,7 +1114,11 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
                         _rrColor,
                         _accumBuffer,
                         _gbufDepth,
-                        env_gpu_resources(),
+                        EnvLightParams{ _lightSampler->env_integral(), _lightSampler->env_integral_excl(),
+                        _lightSampler->env_sun_stream_valid() ? 1u : 0u,
+                        _lightSampler->env_sun_dir_local(), _lightSampler->env_sun_cos_radius(), _lightSampler->env_sun_inv_omega(),
+                        _lightSampler->env_width(), _lightSampler->env_height(), _lightSampler->env_rotation_matrix() },
+                    _lightSampler->envmap_image(),
                         cam,
                         _lightSampler->env_exposure(),
                         _denoiseAlbedo,
@@ -894,19 +1163,29 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
         } else {
             const Image<float>* rasterDepthPtr = nullptr;
 #if NT_ALLOW_RASTER_FEATURES
-            if (_rasterContext && _rasterContext->hasResources()) rasterDepthPtr = &_rasterContext->rasterDepth();
+            // Gate on "actually rasterized this frame" (read-and-clear),
+            // not on resources merely being registered — an idle-but-registered
+            // point cloud must not keep the full-res _relaxMotionCopy dispatch
+            // alive inside every denoiser batch. The AfterGBuffer batch runs
+            // ahead of this point in the same frame, so the flag is fresh.
+            if (_rasterContext && _rasterContext->hasResources() &&
+                _rasterContext->consumeDrewThisFrame())
+                rasterDepthPtr = &_rasterContext->rasterDepth();
 #endif
             denoiserRendered = _denoiser.render(Renderer::stream(), ctx,
                 frame.render_target, debugTagResolved == DebugTag::None, rasterDepthPtr);
 
-            // No-denoiser fallback: composite raw shade output with envmap for sky
             if (!denoiserRendered && debugTagResolved == DebugTag::None) {
                 Renderer::stream() <<
                     _compositeBlitShader(
                         frame.render_target,
                         _accumBuffer,
                         _gbufDepth,
-                        env_gpu_resources(),
+                        EnvLightParams{ _lightSampler->env_integral(), _lightSampler->env_integral_excl(),
+                        _lightSampler->env_sun_stream_valid() ? 1u : 0u,
+                        _lightSampler->env_sun_dir_local(), _lightSampler->env_sun_cos_radius(), _lightSampler->env_sun_inv_omega(),
+                        _lightSampler->env_width(), _lightSampler->env_height(), _lightSampler->env_rotation_matrix() },
+                    _lightSampler->envmap_image(),
                         cam,
                         _lightSampler->env_exposure(),
                         _denoiseAlbedo,
@@ -927,7 +1206,6 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
         if (denoiserRendered)
             _dispatchFeatures(Renderer::stream(), FeaturePoint::AfterDenoiser, ctx, frame.render_target);
 
-        // OIT composite: blend transparent particles over denoised output
 #if NT_ALLOW_RASTER_FEATURES
         if (denoiserRendered && _rasterContext && _rasterContext->hasResources() && _rasterContext->requireOITBlit()) {
             profiler.set_pass("Shade/OIT composite");
@@ -945,7 +1223,7 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
         // For non-glass pixels, this is identity passthrough (throughput = 1,1,1,0)
         if (denoiserRendered && _geom->has_visible_glass() && debugTagResolved == DebugTag::None) {
 #if NT_ENABLE_SHARC
-            // Phase 3 rough-glass gather + smooth dispersive replay follow the
+            // Rough-glass gather + smooth dispersive replay follow the
             // SHARC runtime state (cache maintenance must be on — the gather
             // queries fresh data; the replay shares the toggle, its history
             // images and its reset logic). The history reset covers accum
@@ -953,8 +1231,16 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
             // frame (toggles, resize, skipped tint frames): both history
             // slots are zero-filled so the .w validity flag can never read
             // garbage as valid.
-            bool sharcGather = _passSharc.enabled();
-            bool gatherReset = _accumReset || _frameCount == 0u ||
+            // Belt-and-braces prerequisite: the rough-glass gather
+            // value-selects on the STORED rough_glass_info, which PassDI now
+            // writes only under the baked has-glass specialization. The
+            // enclosing tint block already requires has_visible_glass(), so
+            // this clause is redundant today — it pins the dispatch-level
+            // guarantee the store gate's safety argument relies on if the
+            // block's own gate is ever relaxed.
+            bool sharcGather = _passSharc.enabled() && _geom->has_visible_glass();
+            bool gatherReset = hasTier(_accumResetMask, AccumReset::GlassHist) ||
+                               _frameCount == 0u ||
                                _roughGlassLastFrame == ~0u ||
                                (_frameCount - _roughGlassLastFrame) > 1u;
             if (sharcGather && gatherReset) {
@@ -968,15 +1254,19 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
             Renderer::stream() <<
                 _glassTintShader(
                     frame.render_target,
-                    frame.render_target,    // read + write same target (in-place)
+                    frame.render_target,
                     _glassThroughput,
                     _gbufDepth,
                     _gbufVis,
-                    _gbufBaryMotion,
                     cam,
-                    env_gpu_resources(),
+                    EnvLightParams{ _lightSampler->env_integral(), _lightSampler->env_integral_excl(),
+                        _lightSampler->env_sun_stream_valid() ? 1u : 0u,
+                        _lightSampler->env_sun_dir_local(), _lightSampler->env_sun_cos_radius(), _lightSampler->env_sun_inv_omega(),
+                        _lightSampler->env_width(), _lightSampler->env_height(), _lightSampler->env_rotation_matrix() },
+                    _lightSampler->envmap_image(),
                     _lightSampler->env_exposure(),
-                    scene_gpu_resources(),
+                    _geom->instance_buffer(), _geom->instance_transform_buffer(), _materialPool->buffer(),  // direct scene args
+                    scene_params(),
                     _geom->vertex_bindless(),
                     _geom->tlas()
 #if NT_ENABLE_PROCEDURAL
@@ -1004,24 +1294,46 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
 #if NT_ENABLE_SHARC
             if (sharcGather) {
                 _roughGlassLastFrame = _frameCount;
-                _roughGlassHistIdx ^= 1u;  // next frame reads what this frame wrote
+                _roughGlassHistIdx ^= 1u;
             }
+            // No mid-frame latch clear: the GlassHist bit stays set until
+            // render()'s tail sink (gatherReset is computed once per frame,
+            // so that is harmless; when the gather is off, the
+            // gap-detection term already covers the re-toggle).
 #endif
         }
     }
 
     _dispatchFeatures(Renderer::stream(), FeaturePoint::AfterGlassTint, ctx, frame.render_target);
 
+    // Scene-read-done gate, late site: the glass tint pass traces the
+    // TLAS and resolves materials AFTER the denoiser, so on glass scenes it
+    // (plus the AfterGlassTint features above) is the last scene-set read.
+    // The remaining tail (accum / upscaler / tonemap / FXAA / present) is
+    // the overlap window for next frame's compute-stream scene updates.
+    if (glassTintWillRun) {
+        ++_sceneReadFence;
+        Renderer::stream() << _sceneReadDoneEvent.signal(_sceneReadFence);
+    }
+
     //==========================================================================
     // Progressive (offline) accumulation: running average of the composed HDR
     // frame (denoiser path is bypassed while active). The tonemap below reads
     // this frame's accumulator instead of the raw render target.
     //==========================================================================
-    Image<float>* progressiveOutput = nullptr;
+    // The accumulator is identified by its POOL ID, not by a reference taken
+    // here: the tonemap block below calls requestTempImage("fxaa_temp"), and
+    // that push_back can reallocate _tempImages — references into the old
+    // buffer then dangle as moved-from images (handle == ~0ull), and the
+    // tonemap dispatch would bind a destroyed resource (AV in the backend
+    // at commit).
+    const char* progressiveOutputId = nullptr;
     if (_progressiveAccum) {
-        if (_progressiveResetPending) {
+        // Progressive tier: the bit is cleared with the mask at the frame
+        // tail; debug-checkpoint early exits retain it, so the restart
+        // lands on the next full frame (zeroing twice is a no-op).
+        if (hasTier(_accumResetMask, AccumReset::Progressive)) {
             _progressiveFrame = 0u;
-            _progressiveResetPending = false;
         }
         // Create both pool entries first, THEN take references: the second
         // push_back can reallocate _tempImages and would dangle a reference
@@ -1037,24 +1349,23 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
         Renderer::stream() << _progressiveAccumShader(
             dst, frame.render_target, prev, _progressiveFrame
         ).dispatch(_width, _height);
-        progressiveOutput = &dst;
+        progressiveOutputId = idDst;
         _progressiveFrame++;
-        _progressiveAccumIdx ^= 1u; // next frame swaps dst/prev (true ping-pong)
+        _progressiveAccumIdx ^= 1u;
     }
 
     //==========================================================================
-    // Upscaler stage: HDR render-res -> display-res transition, pre-tonemap.
-    // Runs after the frame is fully composed (denoised + OIT + glass tint +
-    // AfterGlassTint features). Jitter stays off in Phase 1 (plumbing only —
-    // docs/upscaling_feasibility_report.md); the upscaler becomes the jitter
-    // resolver when TAA returns.
+    // Upscaler stage: HDR render-res -> display-res transition,
+    // pre-tonemap. Runs after the frame is fully composed (denoised +
+    // OIT + glass tint + AfterGlassTint features). The upscaler becomes
+    // the jitter resolver when TAA returns.
     //==========================================================================
     _lastFrameUpscaled = false;
     const bool nonPerspectiveProjection =
         cam.projection != static_cast<uint32_t>(util::CameraProjection::Perspective);
     if (nonPerspectiveProjection && upscalerActive()) {
         // FSR's fov + NDC-depth contract only holds for the plain perspective
-        // camera (docs/non_perspective_camera_report.md §3); setRenderResolution
+        // camera; setRenderResolution
         // Override normally keeps the upscaler off — this is the belt to that
         // suspenders for perspective-fov-config paths.
         static bool sWarnedUpscalerProjection = false;
@@ -1073,7 +1384,7 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
     }
     if (_upscalerMode != upscal::UpscalerMode::None && !nonPerspectiveProjection &&
         !_progressiveAccum && renderer.isRGBA8()) {
-        const bool reset = upscalerReset; // consumed once above (shared with RR)
+        const bool reset = upscalerReset;
         profiler.set_pass("Shade/Upscale");
         util::CpuScopedTimer _cpu_Shade_Upscale("Shade/Upscale");
         upscal::UpscaleFrameParams p;
@@ -1116,7 +1427,7 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
         _lastFrameUpscaled = true;
     }
 
-    // Tonemap + copy-prev batched into one CommandList to reduce stream submission
+    // Tonemap batched into one CommandList to reduce stream submission
     // overhead. Each stream << creates a CommandAllocator with 3MB pre-allocated
     // GPU buffers; batching saves 1-2 submissions per frame.
     {
@@ -1124,32 +1435,66 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
         // Record the tonemap decision for AfterToneMap features (FXAA runs
         // only when the display target actually holds tone-mapped LDR).
         _lastFrameTonemapped = renderer.isRGBA8();
+        // The tonemap extent is the display target's extent —
+        // renderer.presentWidth/Height(): window-sized normally,
+        // override-sized under a projection override — cropped to the render
+        // target. The crop: the 16-px lattice alignment can make the
+        // NON-upscaled render target exceed the display target (window
+        // 1920x1080 -> render 1920x1088); reads of the taller render target
+        // stay in-bounds and the cropped rows are the screen-top rows the
+        // present V-flip never showed anyway. The extent: the AfterToneMap
+        // features (FXAA first) request "fxaa_temp" at their ctx dims — the
+        // display target's, at this point — and requestTempImage() RETIRES
+        // AND RECREATES a same-id image on any size mismatch, so the tonemap
+        // dispatch, the fxaa_temp request and the feature dispatches must all
+        // share it. The window dims instead would churn the temp every frame
+        // under an override (FXAA reads the freshly-created, never-written
+        // image) and leave the display target's columns past the window
+        // width unwritten.
+        const uint tonemapW = _lastFrameUpscaled ? _displayWidth
+                                                 : std::min(_width, renderer.presentWidth());
+        const uint tonemapH = _lastFrameUpscaled ? _displayHeight
+                                                 : std::min(_height, renderer.presentHeight());
+
+        // FXAA input-copy removal: when the first enabled
+        // AfterToneMap feature (registration order) will consume the tonemap
+        // output this frame, route tonemap into the persistent "fxaa_temp
+        const auto& atmFeatures = _features[static_cast<size_t>(FeaturePoint::AfterToneMap)];
+        const IFeature* routeConsumer = nullptr;
+        for (const auto& feature : atmFeatures) {
+            if (feature->enabled()) {
+                routeConsumer = feature.get();
+                break;
+            }
+        }
+        _tonemapRoutesToTemp = renderer.isRGBA8() && routeConsumer != nullptr &&
+                               routeConsumer->wantsTonemapTempRoute(*this);
+        // Non-upscaled guard: the dispatch extent must equal what the first
+        // AfterToneMap feature requests — its ctx.width()/height() resolves
+        // to the FrameContext's displayWidth/Height (FeatureContext.h; the
+        // context built above as `ctx`) — or the shared "fxaa_temp" id is
+        // retired/recreated between the two requests and the feature reads
+        // a never-written image. Must be `ctx`, not `frame`: `frame` is the
+        // Renderer::FrameResource and has no display dims.
+        assert(_lastFrameUpscaled ||
+               (tonemapW == ctx.displayWidth && tonemapH == ctx.displayHeight));
+        auto& tonemapOut = _tonemapRoutesToTemp
+            ? requestTempImage(PixelStorage::BYTE4, tonemapW, tonemapH, "fxaa_temp")
+            : frame.display_target;
+
         // Tone-map HDR -> RGBA8 if renderer is in Int8 mode. Input is the
         // upscaled display-res HDR when the upscaler ran this frame, the
         // progressive accumulator when offline accumulation is active, the
         // render-res render target otherwise (identical sizes when scale=1).
+        // The accumulator is re-fetched BY ID, and only AFTER the fxaa_temp
+        // request above — that push_back can reallocate _tempImages, so any
+        // reference captured earlier (see the progressive block note) would
+        // dangle as a moved-from image (handle == ~0ull) at the dispatch.
         auto& tonemapSource = _lastFrameUpscaled ? _upscaledHdr
-                            : progressiveOutput  ? *progressiveOutput
-                                                 : frame.render_target;
-        const uint tonemapW = _lastFrameUpscaled ? _displayWidth  : _width;
-        const uint tonemapH = _lastFrameUpscaled ? _displayHeight : _height;
-
-        // FXAA input-copy removal (perf R2 item 13): when the sole enabled
-        // AfterToneMap feature will consume the tonemap output this frame,
-        // route tonemap into the persistent "fxaa_temp" BYTE4 image — the
-        // feature reads the temp and writes the display target directly, so
-        // the full-screen copy_to in FxaaFeature::onExecute is skipped.
-        // Requires the feature's own readiness (wantsTonemapTempRoute:
-        // compiled + enabled) so a non-running feature can never leave the
-        // display target unwritten, and exactly one feature so no earlier
-        // chain member reads a stale display target. Tonemap dims equal the
-        // AfterToneMap point's dims (display res when upscaled).
-        const auto& atmFeatures = _features[static_cast<size_t>(FeaturePoint::AfterToneMap)];
-        _tonemapRoutesToTemp = renderer.isRGBA8() && atmFeatures.size() == 1u &&
-                               atmFeatures.front()->wantsTonemapTempRoute(*this);
-        auto& tonemapOut = _tonemapRoutesToTemp
-            ? requestTempImage(PixelStorage::BYTE4, tonemapW, tonemapH, "fxaa_temp")
-            : frame.display_target;
+                            : progressiveOutputId
+                                  ? requestTempImage(PixelStorage::FLOAT4, _width, _height,
+                                                     progressiveOutputId)
+                                  : frame.render_target;
 
         if (renderer.isRGBA8()) {
             if (_toneMapMode == ToneMapMode::LUT) {
@@ -1168,26 +1513,35 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
                         tonemapSource,
                         static_cast<uint>(_toneMapMode),
                         _toneMapExposure,
-                        _toneMapGamma
+                        _toneMapGamma,
+                        _toneMapAgxLook
                     ).dispatch(tonemapW, tonemapH);
             }
         }
 
-        // Copy current G-Buffer + normals to prev: NO LONGER DONE — the three
-        // buffer pairs ping-pong by handle swap in beginFrame() (perf R2 item
-        // 10), removing ~16 B/px read+write and 3 dispatches per frame. The
-        // shadow-cache copy below remains (its prev is read mid-frame by the
-        // SHARC shadow path, which does not rotate).
 
 #if NT_ALLOW_RASTER_FEATURES
-        // Shadow cache temporal copy (skip on accum reset to invalidate stale cache)
-        if (!_accumReset) {
-            if (_requireExplicitBlit) {
-                profiler.set_pass("Shade/shadow reset");
-                cl << _blitFltShader(_shadowCachePrev, _shadowCache).dispatch(_width, _height);
-            } else {
-                cl << _shadowCache.copy_to(_shadowCachePrev);
-            }
+        // Shadow cache two-slot rotation: the shade dispatch above wrote slot
+        // [_shadowCacheIdx]; flip it so next frame reads what this frame
+        // wrote. Three gates:
+        //  - tier (AccumReset::ShadowCache): freeze the read slot at its
+        //    last-written contents on env-direction changes — the copy
+        //    scheme's skip semantics verbatim, one XOR instead of one copy.
+        //  - shadeDispatched: viz-tag frames skip shade; a flip there would
+        //    rotate the read away from the last-written slot.
+        //  - cycle lock (cbField != 2u): under checkerboard the kernel
+        //    writes only the shaded field's columns at full-res coords, so
+        //    slots may rotate only at field-1 frame-ends — each slot then
+        //    holds a complete field pair before becoming the read slot. A
+        //    per-frame flip would leave each slot single-field
+        //    (never-written zeros at the reading field = permanent 100% DDA
+        //    miss, invisible to frozen-scene pixel gates). Full-res
+        //    (cbField == 0u) flips every frame. The rule is stateless —
+        //    derived from this frame's cbField, not accumulated flips — so
+        //    tier episodes, skipped shade frames, and checkerboard toggles
+        //    re-pair the cycles at the next flip.
+        if (!hasTier(_accumResetMask, AccumReset::ShadowCache) && shadeDispatched) {
+            if (cbField != 2u) { _shadowCacheIdx ^= 1u; }
         }
 #endif
 
@@ -1211,20 +1565,38 @@ void Pipeline::render(Renderer& renderer, const util::CameraData& data, DebugTag
     // full CPU stall that also blocked submission of the current frame's
     // work. drawUi() reads the results at the next cadence tick via a
     // host-side event wait that is long satisfied by then.
-    if (_passSharc.enabled() && (_frameCount % 30u) == 0u) {
+    if (_passSharc.enabled() && _passSharc.pollsEnabled() && (_frameCount % 30u) == 0u) {
         _passSharc.submitPolls(Renderer::stream());
+    }
+#endif
+
+#if NT_ENABLE_EDITOR
+    // Editor viewport pick readback rides the same tail (docs/
+    // manipulator-gizmo-plan.md file 5): one staging copy + 8-byte DMA per
+    // click, event-signaled, consumed at a later frame tick — never a stall
+    // on the render stream.
+    if (_pickPending) {
+        _submitViewportPickReadback();
+        _pickPending = false;
     }
 #endif
 
     // Signal frame-tail event so compute stream can start deformable mesh updates
     // for the next frame as soon as the render stream finishes its tail work.
     ++_frameTailFence;
+    profiler.set_pass("Frame/Tail"); // P19a: the signal commit's CSV row
     Renderer::stream() << _frameTailEvent.signal(_frameTailFence);
 
-    // Don't synchronize here — defer to next beginFrame() for CPU/GPU overlap
+    // Pipelined submission (W2): no CPU sync — the next beginFrame() throttle
+    // host-waits frame k-2's tail, the fenced present gates the blit on this
+    // frame's value (markFrameReady), and the graveyard drains to the
+    // throttle-proven fence. In-flight tracking feeds the recompile drains
+    // and the offline/legacy full-drain paths.
     _frameSubmitted = true;
-    _accumReset = false;
+    _inFlightTail = _frameTailFence;
+    _renderer->markFrameReady(_frameTailFence);
+    _accumResetMask = AccumReset::None;
     _frameCount++;
 }
 
-} // namespace newtype::core
+}

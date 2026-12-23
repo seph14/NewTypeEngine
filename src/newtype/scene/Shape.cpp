@@ -1,7 +1,3 @@
-//
-// Created by Claude on 2026/03/23.
-//
-
 #include "newtype/scene/Shape.h"
 #include <algorithm>
 
@@ -37,7 +33,6 @@ uint4 Shape::Handle::encode(
 }
 
 Shape::Handle Shape::Handle::decode(Expr<uint4> compressed) noexcept {
-    // Extract packed components
     auto x = compressed.x;
     auto y = compressed.y;
     auto z = compressed.z;
@@ -63,4 +58,4 @@ Shape::Handle Shape::Handle::decode(Expr<uint4> compressed) noexcept {
                   triangle_count, shadow_terminator, intersection_offset);
 }
 
-} // namespace newtype::scene
+}

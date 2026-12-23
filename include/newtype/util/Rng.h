@@ -204,6 +204,6 @@ namespace newtype::util {
         [[nodiscard]] auto inc() const noexcept { return _inc; }
     };
 
-}// namespace newtype::util
+}
 
 LUISA_DISABLE_DSL_ADDRESS_OF_OPERATOR(newtype::util::PCG32)

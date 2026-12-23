@@ -15,13 +15,10 @@
 
 namespace newtype::feature {
 
-/// A single trail point: position + width (adjacent format).
-/// N points define N-1 segments; segment i spans points[i]→points[i+1].
 struct TrailPoint {
-    luisa::float4 pos_width;  // xyz = position, w = width
+    luisa::float4 pos_width;
 };
 
-/// Vertex → Pixel varyings for transparent trail ribbon
 struct TrailTransparentV2P {
     luisa::float4 position;      // clip-space (MUST be first)
     luisa::float4 packed_data;   // x=linear_depth, y=segment_id(bitcast), z=lerp_t, w=unused
@@ -29,7 +26,7 @@ struct TrailTransparentV2P {
     luisa::float3 world_pos;     // world-space position for forward lighting
 };
 
-} // namespace newtype::feature
+}
 
 LUISA_STRUCT(newtype::feature::TrailPoint, pos_width) {};
 LUISA_STRUCT(newtype::feature::TrailTransparentV2P, position, packed_data, ribbon_normal, world_pos) {};
@@ -43,14 +40,13 @@ struct TrailAppData {
     luisa::uint   instance_id;  // segment index — SV_InstanceID
 };
 
-/// Vertex → Pixel varyings for trail ribbon
 struct TrailV2P {
     luisa::float4 position;      // clip-space (MUST be first)
     luisa::float4 packed_data;   // x=linear_depth, y=segment_id(bitcast), z=lerp_t, w=unused
     luisa::float3 ribbon_normal; // face normal for shading
 };
 
-} // namespace newtype::feature
+}
 
 LUISA_STRUCT(newtype::feature::TrailAppData, position, instance_id) {};
 LUISA_STRUCT(newtype::feature::TrailV2P, position, packed_data, ribbon_normal) {};
@@ -102,7 +98,7 @@ inline luisa::compute::Float3 default_trail_shade(
     return env_radiance * mat.albedo.xyz();
 }
 
-} // namespace detail
+}
 
 /// Trail feature: renders ribbon trails via hardware rasterization into the G-buffer.
 /// Each segment is a camera-facing quad (billboarded ribbon) with width interpolation.
@@ -186,17 +182,14 @@ private:
     luisa::uint _maxPoints;      // max points the buffer can hold (max_segments + 1)
     luisa::uint _pointCount = 0u;
 
-    // Voxel grid config
     luisa::float3 _boundsMin;
     luisa::float3 _boundsMax;
     luisa::uint   _voxelResolution;
 
-    // GPU resources
     luisa::compute::Buffer<TrailPoint>  _pointBuffer;
     luisa::compute::Buffer<luisa::float4> _quadVB;        // 6-vertex ribbon quad
     luisa::compute::Buffer<luisa::float4> _positionBuffer; // flat positions for voxelize (1 per point)
 
-    // Rasterizer resources
     luisa::compute::MeshFormat  _meshFormat;
     luisa::compute::RasterState _rasterState;
     luisa::compute::RasterState _transparentRasterState;
@@ -220,14 +213,11 @@ private:
         luisa::uint,
         float,                                          // alpha
         luisa::uint,                                    // receive_shadow
-        luisa::compute::Buffer<luisa::half>,            // voxel occupancy
-        luisa::compute::Buffer<luisa::uint>,            // voxel summary
-        luisa::compute::Buffer<luisa::uint>,            // voxel occupied_count
         scene::VoxelGridParams,                         // voxel scalars
         luisa::compute::Buffer<render::MaterialData>,   // material pool
         luisa::compute::Image<float>,                   // envmap
-        luisa::compute::Buffer<float>,                  // env marginal cdf
-        luisa::compute::Buffer<float>,                  // env conditional cdf
+        luisa::compute::BindlessArray,                  // env marginal cdf
+
         float,                                          // env integral
         luisa::uint,                                    // env width
         luisa::uint,                                    // env height
@@ -255,4 +245,4 @@ private:
     TrailShadeFn _customShadeFn;
 };
 
-} // namespace newtype::feature
+}

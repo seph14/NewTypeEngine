@@ -11,4 +11,4 @@ const char* engineLibVersion() noexcept { return NT_ENGINE_VERSION; }
 
 std::uint64_t engineLibAbiFingerprint() noexcept { return engineAbiFingerprint(); }
 
-} // namespace newtype::detail
+}

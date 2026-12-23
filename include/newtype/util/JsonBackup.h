@@ -6,11 +6,8 @@
 namespace newtype {
 	namespace util {
 
-		// Write json to path with a rolling single backup: when the existing
-		// file's parsed content differs from the new json (or fails to parse),
-		// it is first copied to <stem>_bak.json next to it before being
-		// overwritten. Unchanged content skips the write entirely — repeated
-		// saves don't touch the file's timestamp or churn the backup.
+		// Write json to path with a rolling single backup (<stem>_bak.json).
+		// Unchanged content skips the write — repeated saves don't churn the file.
 		inline void writeJsonWithBackup(const std::filesystem::path& path, const ci::Json& json) {
 			std::error_code ec;
 			if (std::filesystem::exists(path, ec)) {

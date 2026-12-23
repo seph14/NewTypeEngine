@@ -2,12 +2,10 @@
  * @brief TestShader Implementation
  *
  * When TESTSHADER_EXPORTS is defined (building as DLL):
- * - Exports createTestShader() and destroyTestShader() functions
+ * - Exports createTest() and destroyTest() functions
  *
  * When RT_RUNTIME is NOT defined (static linking):
  * - Provides static compile() function
- *
- * EDIT THIS CODE FOR HOT-RELOAD!
  */
 
 #include "TestShader.h"
@@ -21,17 +19,7 @@ using namespace luisa::compute;
 //==============================================================================
 
 static luisa::compute::Resource* compileTestShader(luisa::compute::Device& device) {
-    // TODO: Implement your shader kernel here
-    //
-    // Example kernel structure:
-    // Kernel2D testshader_kernel = [&](/* params */) noexcept {
-    //     set_block_size(16u, 16u, 1u);
-    //     UInt2 coord = dispatch_id().xy();
-    //
-    //     // Your shader code here
-    // };
 
-    // Placeholder kernel - replace with your implementation
     Kernel2D testshader_kernel = [&](
         ImageFloat image, ImageFloat src, UInt uint
     ) noexcept {
@@ -55,7 +43,7 @@ static luisa::compute::Resource* compileTestShader(luisa::compute::Device& devic
 //==============================================================================
 // DLL Export Functions
 //==============================================================================
-#ifndef RT_RUNTIME
+#if defined(TESTSHADER_EXPORTS) || !defined(RT_RUNTIME)
 extern "C" {
 
 TESTSHADER_API luisa::compute::Resource* createTest(
@@ -72,7 +60,7 @@ TESTSHADER_API void destroyTest(
     delete shader;
 }
 
-} // extern "C"
+}
 #endif
 //==============================================================================
 // Static Mode Implementation
@@ -82,14 +70,12 @@ TESTSHADER_API void destroyTest(
 // Runtime mode: compile() is not used, but we need a stub implementation
 // to allow instantiation of TestShader for metadata access
 luisa::unique_ptr<luisa::compute::Resource> TestShader::compile(Device& device) {
-    // In runtime mode, shaders are loaded from DLL, not compiled directly
     throw std::runtime_error("TestShader::compile() should not be called in runtime mode. Use loadShader(..., true) instead.");
 }
 
 #else
 
 luisa::unique_ptr<luisa::compute::Resource> TestShader::compile(Device& device) {
-    // createTest now returns Resource*
     auto* resource = static_cast<luisa::compute::Resource*>(createTest(device));
     return luisa::unique_ptr<luisa::compute::Resource>(resource);
 }

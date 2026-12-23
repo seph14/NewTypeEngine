@@ -61,5 +61,5 @@ private:
     NVSDK_NGX_Parameter* _params = nullptr;
 };
 
-} // namespace ngx
-} // namespace newtype
+}
+}

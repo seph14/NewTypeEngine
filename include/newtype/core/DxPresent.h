@@ -46,10 +46,20 @@ using Microsoft::WRL::ComPtr;
  */
 class DxPresent {
 public:
+    // CinderImGui's shader-visible SRV heap layout (64 descriptors total):
+    //   slot 0                      : ImGui font atlas (owned by CinderImGui)
+    //   slots 1 .. MaxFrameCount    : DxPresent per-back-buffer background blit
+    //   slots kFirstUserSrvSlot..63 : user UI textures (UiHelper::ui_image*)
+    static constexpr uint32_t kImGuiSrvHeapSlots = 64u;
+    static constexpr uint32_t kFirstBlitSrvSlot  = 1u;
+    static constexpr uint32_t kFirstUserSrvSlot  =
+        kFirstBlitSrvSlot + ci::app::RendererD3d12::MaxFrameCount;
+    static_assert(kFirstUserSrvSlot < kImGuiSrvHeapSlots,
+        "DxPresent per-back-buffer SRV slots must leave room in CinderImGui's 64-slot SRV heap");
+
     DxPresent() = default;
     ~DxPresent();
 
-    // Non-copyable, non-movable
     DxPresent(const DxPresent&) = delete;
     DxPresent& operator=(const DxPresent&) = delete;
     DxPresent(DxPresent&&) = delete;
@@ -74,17 +84,23 @@ public:
     void beginUiFrame(float deltaTime, uint32_t width, uint32_t height);
 
     /**
-     * @brief GPU side: copy the ready display target into the current back
-     * buffer, render ImGui on top, execute on Cinder's queue. Cinder's
-     * finishDraw() presents immediately after.
-     *
-     * Same contract as DxGLInterop::copy_to_gl: the source must belong to a
-     * fully synchronized Luisa stream (Renderer::endFrame only hands over
-     * frames whose GPU work Pipeline::beginFrame already synced).
-     * A null/mismatched source falls back to a clear + ImGui so flip-discard
-     * never shows garbage.
-     */
-    void presentFrame(ID3D12Resource* source, uint32_t srcWidth, uint32_t srcHeight);
+         * @brief GPU side: copy the ready display target into the current back
+         * buffer, render ImGui on top, execute on Cinder's queue. Cinder's
+         * finishDraw() presents immediately after.
+         *
+         * Ordering: before executing the blit
+         * list, Cinder's queue waits on the render-stream tail fence
+         * (queue->Wait(renderTailFence, tailFenceValue)) — the source image was
+         * last written by Luisa's COMPUTE queue, and the blit must not sample it
+         * early. The display targets are simultaneous-access images, so no
+         * resource-state barrier is needed on this queue: execution ordering via
+         * the fence is the whole contract. A null fence (no render submitted yet)
+         * presents without a wait, matching the pre-render startup frames.
+         * A null/mismatched source falls back to a clear + ImGui so flip-discard
+         * never shows garbage.
+         */
+    void presentFrame(ID3D12Resource* source, uint32_t srcWidth, uint32_t srcHeight,
+                      ID3D12Fence* renderTailFence = nullptr, uint64_t tailFenceValue = 0);
 
     [[nodiscard]] bool valid() const noexcept { return _valid; }
     [[nodiscard]] explicit operator bool() const noexcept { return _valid; }
@@ -92,7 +108,8 @@ public:
 private:
     void _closeUiFrameWithoutRendering();  // keep ImGui state consistent when no command list runs
     void _blitFrameBackground(ID3D12Resource* source, float width, float height,
-                              uint32_t srcWidth, uint32_t srcHeight); // flipped-V image via ImGui background draw list; letterboxed (aspect-fit) when the source size differs from the back buffer
+                              uint32_t srcWidth, uint32_t srcHeight,
+                              uint32_t srvSlot); // flipped-V image via ImGui background draw list; letterboxed (aspect-fit) when the source size differs from the back buffer; SRV goes to heap slot srvSlot (1 + back-buffer index — one slot per ring entry, never rewritten while its blit can be in flight)
 
     ci::app::RendererD3d12*             _renderer = nullptr; // not owned
     // Own queue reference + fence for destroy(): the window-close path kills
@@ -110,4 +127,4 @@ private:
     bool _uiFrameActive = false; // an ImGui frame was started by beginUiFrame() this app frame
 };
 
-} // namespace newtype::core
+}

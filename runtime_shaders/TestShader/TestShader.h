@@ -19,7 +19,7 @@
 
 
 /**
- * @brief None
+ * @brief TestShader
  *
  * In Debug_Runtime mode (RT_RUNTIME defined), changes to the shader code
  * will trigger automatic recompilation and hot-reload via DLL.
@@ -44,7 +44,6 @@ public:
     TestShader() = default;
     ~TestShader() override = default;
 
-    // IShaderGenerator interface
     [[nodiscard]] std::string getName() const override { return "Test"; }
     [[nodiscard]] std::string getTypeName() const override { return "TestShader"; }
 

@@ -58,5 +58,5 @@ private:
     void releaseFeature();
 };
 
-} // namespace upscal
-} // namespace newtype
+}
+}

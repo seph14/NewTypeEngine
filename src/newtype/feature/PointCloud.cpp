@@ -3,6 +3,7 @@
 #include "newtype/core/FeatureContext.h"
 #include "newtype/core/Pipeline.h"
 #include "newtype/core/Renderer.h"
+#include "newtype/core/GpuGraveyard.h"
 #include "newtype/util/Camera.h"
 #include "newtype/util/Profiler.h"
 #include "newtype/render/Shading.h"
@@ -15,6 +16,7 @@
 #include "cinder/TriMesh.h"
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/sugar.h>
+#include "newtype/render/EngineBindlessSlots.h"
 
 namespace newtype::feature {
 
@@ -36,7 +38,7 @@ PointCloud::PointCloud(Device& device, uint max_particles, uint material_id,
 
 PointCloud::~PointCloud() = default;
 
-void PointCloud::setMesh(const ci::geom::Source& geom) {
+void PointCloud::setMesh(luisa::compute::Stream& stream, const ci::geom::Source& geom) {
     ci::TriMesh triMesh(geom);
     if (!triMesh.hasNormals()) triMesh.recalculateNormals();
 
@@ -72,8 +74,11 @@ void PointCloud::setMesh(const ci::geom::Source& geom) {
         }
     }
 
+    // The old vertex buffer is still bound by queued raster work — retire it.
+        // The upload rides the caller's stream (unordered one-off streams are a
+        // hazard vs. the raster readers).
+    core::GpuGraveyard::instance().retire(std::move(_customMeshVB));
     _customMeshVB = _device.create_buffer<CustomMeshVertex>(_customMeshVertexCount);
-    auto stream = _device.create_stream();
     stream << _customMeshVB.copy_from(luisa::span{vertexData.data(), vertexData.size()});
 
     _useCustomMesh = true;
@@ -86,8 +91,7 @@ void PointCloud::_compileRasterShader(Device& device) {
         Float3 world_n,
         Var<render::MaterialData> mat,
         ImageFloat envmap,
-        BufferVar<float> env_marginal_cdf,
-        BufferVar<float> env_conditional_cdf,
+        BindlessVar engine_bindless,   // M27 P2c: env CDF slots
         Float env_integral,
         UInt env_width,
         UInt env_height,
@@ -115,6 +119,7 @@ void PointCloud::_compileRasterShader(Device& device) {
                 Float dt) noexcept {
                 set_name("custom_mesh_vert");
 
+
                 UInt pid = app.instance_id;
 
                 Float4 particle = particles.read(pid);
@@ -130,10 +135,13 @@ void PointCloud::_compileRasterShader(Device& device) {
                 Float3 vel = velocities.read(pid).xyz();
                 Float3 prev_center = center - vel * dt;
                 Float2 motion_ndc = camera->project_prev(prev_center) - camera->project(center);
+                // NRD 2.5D: the previous-frame depth in the distance metric the
+                // ray-traced gbuf_prev_viewz uses (length from the PREV camera).
+                Float prev_viewz = length(prev_center - camera->prev_position);
 
                 Float4 packed_data = make_float4(clip.w, as<float>(pid), app.normal.w, 0.0f);
                 Float3 world_nrm = normalize(app.normal.xyz());
-                Var<CustomMeshV2P> vary{clip, packed_data, world_nrm, app.uv, motion_ndc};
+                Var<CustomMeshV2P> vary{clip, packed_data, world_nrm, app.uv, motion_ndc, prev_viewz};
                 return vary.expression();
             }
         };
@@ -151,7 +159,7 @@ void PointCloud::_compileRasterShader(Device& device) {
                 Float packed_motion = as<float>(packed);
 
                 Float2 mesh_uv = vary.uv;
-                Float4 depth_out = make_float4(linear_depth, packed_motion, 0.f, 0.f);
+                Float4 depth_out = make_float4(linear_depth, packed_motion, vary.prev_viewz, 0.f);
 
                 UInt vis_y = (1u << 30u) | particle_id;
                 Float2 vis_xy = make_float2(as<float>(mat_id), as<float>(vis_y));
@@ -204,9 +212,11 @@ void PointCloud::_compileRasterShader(Device& device) {
                 Float3 vel = velocities.read(pid).xyz();
                 Float3 prev_pos = pos - vel * dt;
                 Float2 motion_ndc = camera->project_prev(prev_pos) - camera->project(pos);
+                // NRD 2.5D: distance-metric previous-frame depth (see custom-mesh vert).
+                Float prev_viewz = length(prev_pos - camera->prev_position);
 
                 Float4 packed_data = make_float4(clip.w, as<float>(pid), motion_ndc.x, motion_ndc.y);
-                Var<PointV2P> vary{clip, packed_data, corner, camera.right, camera.up, billboard_forward};
+                Var<PointV2P> vary{clip, packed_data, corner, camera.right, camera.up, billboard_forward, prev_viewz};
                 return vary.expression();
             }
         };
@@ -236,7 +246,7 @@ void PointCloud::_compileRasterShader(Device& device) {
                     vary.cam_right * local_n.x + vary.cam_up * local_n.y + vary.cam_forward * local_n.z);
                 Float2 oct_n = render::oct_encode(world_n);
 
-                Float4 depth_out = make_float4(linear_depth, packed_motion, 0.f, 0.f);
+                Float4 depth_out = make_float4(linear_depth, packed_motion, vary.prev_viewz, 0.f);
 
                 UInt vis_y = (1u << 30u) | particle_id;
                 Float4 vis_out = make_float4(as<float>(mat_id), as<float>(vis_y), 0.0f, 0.0f);
@@ -292,18 +302,12 @@ void PointCloud::_compileRasterShader(Device& device) {
 
         auto trans_frag = RasterStageKernel<TransparentPixelOut(PointTransparentV2P,
             luisa::uint,
-            luisa::uint,                                  // receive_shadow
-            // VoxelGrid expanded
-            luisa::compute::Buffer<luisa::half>,
-            luisa::compute::Buffer<luisa::uint>,
-            luisa::compute::Buffer<luisa::uint>,
+            luisa::uint,
             scene::VoxelGridParams,
-            // MaterialData
             luisa::compute::Buffer<render::MaterialData>,
-            // EnvLight expanded
             luisa::compute::Image<float>,
-            luisa::compute::Buffer<float>,
-            luisa::compute::Buffer<float>,
+            luisa::compute::BindlessArray,
+
             float,
             luisa::uint,
             luisa::uint,
@@ -313,17 +317,10 @@ void PointCloud::_compileRasterShader(Device& device) {
             [&](Expr<PointTransparentV2P> vary,
                 UInt mat_id,
                 UInt receive_shadow,
-                // VoxelGrid
-                BufferVar<luisa::half> voxel_occupancy,
-                BufferVar<luisa::uint> voxel_summary,
-                BufferVar<luisa::uint> voxel_occupied_count,
                 Var<scene::VoxelGridParams> voxel_params,
-                // MaterialData
                 BufferVar<render::MaterialData> material_buffer,
-                // EnvLight
                 ImageFloat envmap,
-                BufferVar<float> env_marginal_cdf,
-                BufferVar<float> env_conditional_cdf,
+                BindlessVar engine_bindless,   // M27 P2c: env CDF slots
                 Float env_integral,
                 UInt env_width,
                 UInt env_height,
@@ -331,19 +328,20 @@ void PointCloud::_compileRasterShader(Device& device) {
                 Float env_exposure,
                 ImageFloat gbuf_depth) noexcept {
                 set_name("point_transparent_frag");
+        auto env_marginal_cdf    = newtype::render::engine_buffer<float>(engine_bindless, newtype::render::kSlot_EnvMarginalCDF);
+        auto env_conditional_cdf = newtype::render::engine_buffer<float>(engine_bindless, newtype::render::kSlot_EnvConditionalCDF);
+
 
                 Float  linear_depth = vary.packed_data.x;
                 UInt   particle_id  = as<uint>(vary.packed_data.y);
                 Float  far_plane    = vary.packed_data.z;
                 Float2 corner_uv    = vary.corner_uv;
 
-                // Discard outside unit sphere
                 $if(Expr{ length_squared(corner_uv) } > 1.0f) {
                     luisa::compute::detail::FunctionBuilder::current()->call(
                         luisa::compute::CallOp::RASTER_DISCARD, {});
                 };
 
-                // Software depth test against opaque G-buffer
                 UInt2 pixel = make_uint2(cast<uint>(vary.position.x), cast<uint>(vary.position.y));
                 Float opaque_depth = gbuf_depth.read(pixel).x;
                 $if(Expr{ opaque_depth > 0.0f & linear_depth > opaque_depth }) {
@@ -351,7 +349,6 @@ void PointCloud::_compileRasterShader(Device& device) {
                         luisa::compute::CallOp::RASTER_DISCARD, {});
                 };
 
-                // Sphere normal
                 Float r2 = corner_uv.x * corner_uv.x + corner_uv.y * corner_uv.y;
                 Float3 local_n = luisa::compute::normalize(
                     make_float3(-corner_uv.x, -corner_uv.y, sqrt(max(0.0f, 1.0f - r2))));
@@ -360,21 +357,22 @@ void PointCloud::_compileRasterShader(Device& device) {
 
                 Float alpha = vary.packed_data.w;
 
-                // Material albedo
                 Var<render::MaterialData> mat = material_buffer.read(mat_id);
                 Float3 lit = litFunc(world_n, mat, 
-                    envmap, env_marginal_cdf, env_conditional_cdf,
+                    envmap, engine_bindless,
                     env_integral,  env_width, env_height, 
                     env_rotation, env_exposure);
 
                 $if(Expr{ receive_shadow > 0u }) {
-                    // Voxel grid shadow (DDA march, expanded params)
                     lit *= render::dda_march_flat(
-                        voxel_occupancy, voxel_summary, voxel_occupied_count, voxel_params,
+                        newtype::render::engine_buffer<luisa::half>(engine_bindless, newtype::render::kSlot_VoxelOccupancy),
+                        newtype::render::engine_buffer<luisa::uint>(engine_bindless, newtype::render::kSlot_VoxelSummary),
+                        newtype::render::engine_buffer<luisa::uint>(engine_bindless, newtype::render::kSlot_VoxelOccupiedCount),
+                        voxel_params,
                         Expr{ vary.world_pos + world_n * max(0.001f * linear_depth, 1e-4f) }, world_n, 1e10f);
                 };
                 
-                // McGuire weight: w(z, α) = clamp((1-z/far)^3 * 10^5 * sqrt(α), 1e-5, 1e5)
+                // McGuire-Buerli OIT weight.
                 Float depth_norm = 1.0f - min(linear_depth / far_plane, 1.0f);
                 Float w = clamp(depth_norm * depth_norm * depth_norm * 1e5f * sqrt(max(alpha, 0.0f)), 1e-5f, 1e5f);
 
@@ -435,7 +433,6 @@ void PointCloud::_initRasterState(Device& device) {
             .topology = TopologyType::Triangle,
         };
 
-        // Transparent state: additive blend, no depth write/test
         _transparentRasterState = RasterState{
             .cull_mode = CullMode::Back,
             .blend_state = BlendState{
@@ -446,7 +443,6 @@ void PointCloud::_initRasterState(Device& device) {
             },
             .depth_state = DepthState{
                 .enable_depth = false,
-                //.comparison = Comparison::Always,
                 .write = false,
             },
             .topology = TopologyType::Triangle,
@@ -462,6 +458,8 @@ void PointCloud::_initRasterState(Device& device) {
         };
 
         _quadVB = device.create_buffer<luisa::float4>(6u);
+        // Init-time one-shot: no raster reader of _quadVB exists yet, so an
+        // unordered private stream is fine here (unlike setMesh's VB).
         auto stream = device.create_stream();
         stream << _quadVB.copy_from(luisa::span{quadVerts, 6u});
     }
@@ -474,7 +472,6 @@ void PointCloud::onRasterInit(Device& device) {
     _compileRasterShader(device);
 
 #if NT_DEBUG_VIZ
-    // Debug voxel grid visualizer
     _voxelDebugShader = device.compile<2>(
         [&](ImageFloat output,
             BufferVar<half> occupancy,
@@ -563,14 +560,12 @@ bool PointCloud::onRasterExecute(Stream& rasterStream, RasterContext& rc,
     auto& profiler = util::Profiler::instance();
     uint w = ctx.width(), h = ctx.height();
 
-    // Lazy-bind VoxelGrid
     if (!_voxelGrid) {
         _voxelGrid = ctx.pipeline.voxelGrid();
         if (!_voxelGrid || !_voxelGrid->created()) return false;
     }
 
 #if NT_DEBUG_VIZ
-    // Debug: visualize voxel grid occupancy (red = occupied)
     if (_voxelDebug) {
         profiler.set_pass("Voxel/VoxelDebug");
         rasterStream << _voxelDebugShader(
@@ -586,7 +581,6 @@ bool PointCloud::onRasterExecute(Stream& rasterStream, RasterContext& rc,
     }
 #endif
 
-    // Draw instanced particles
     luisa::vector<RasterMesh> scene;
     if (_useCustomMesh) {
         VertexBufferView vbv{_customMeshVB};
@@ -643,7 +637,6 @@ bool PointCloud::onRasterExecuteTransparent(Stream& rasterStream, RasterContext&
 
     uint w = ctx.width(), h = ctx.height();
 
-    // Build instanced scene (same as opaque)
     luisa::vector<RasterMesh> scene;
     VertexBufferView vbv{_quadVB};
     RasterMesh mesh(
@@ -654,14 +647,9 @@ bool PointCloud::onRasterExecuteTransparent(Stream& rasterStream, RasterContext&
     );
     scene.push_back(std::move(mesh));
 
-    auto voxel_res = _voxelGrid->gpu_resources();
-    auto env_res = ctx.pipeline.env_gpu_resources();
-    scene::VoxelGridParams voxel_params{
-        voxel_res.bounds_min, voxel_res.bounds_max,
-        voxel_res.resolution, voxel_res.cell_size,
-        voxel_res.summary_resolution
-    };
-
+    // Voxel buffers ride engine slots; params by value.
+    auto& voxel_params = _voxelGrid->params();
+    auto& ls_env = *ctx.pipeline.lightsampler();
     auto drawCmd = std::move(
         _transparentShader(
             _positionsBuffer,
@@ -671,21 +659,16 @@ bool PointCloud::onRasterExecuteTransparent(Stream& rasterStream, RasterContext&
             ctx.frame.deltaTime,
             material_id,
             _receiveShadow ? 1u : 0u,
-            // VoxelGrid expanded
-            voxel_res.occupancy,
-            voxel_res.summary,
-            voxel_res.occupied_count,
+            // VoxelGrid (buffers via engine slots — the array is
+                        // already bound at the env position; params ride by value)
             voxel_params,
-            // MaterialData
             ctx.pipeline.material()->buffer(),
-            // EnvLight expanded
-            env_res.envmap,
-            env_res.env_marginal_cdf,
-            env_res.env_conditional_cdf,
-            env_res.env_integral,
-            env_res.env_width,
-            env_res.env_height,
-            env_res.env_rotation,
+            ls_env.envmap_image(),
+            ctx.pipeline.engine_bindless(),   // M27 P2c: env CDF slots
+            ls_env.env_integral(),
+            ls_env.env_width(),
+            ls_env.env_height(),
+            ls_env.env_rotation_matrix(),
             ctx.pipeline.lightsampler()->env_exposure(),
             ctx.frame.gbufDepth
         )
@@ -695,8 +678,8 @@ bool PointCloud::onRasterExecuteTransparent(Stream& rasterStream, RasterContext&
         Viewport{0u, 0u, w, h},
         _transparentRasterState,
         nullptr,               // no depth buffer (software depth test)
-        rc.oitAccum(),         // MRT 0
-        rc.oitLogReveal()      // MRT 1
+        rc.oitAccum(),
+        rc.oitLogReveal()
     );
 
     auto& profiler = util::Profiler::instance();
@@ -774,7 +757,7 @@ nlohmann::json PointCloud::toJson() const {
 
 void PointCloud::drawUi() {
     if (ImGui::CollapsingHeader("Point Cloud")) {
-        ImGui::ScopedId scpId("pointcloud");
+        ImGui::ScopedId scpId("fPC");
         bool en = enabled();
         if (ImGui::Checkbox("Enable", &en)) setEnabled(en);
         if (enabled()) {
@@ -793,4 +776,4 @@ void PointCloud::drawUi() {
     }
 }
 
-} // namespace newtype::feature
+}

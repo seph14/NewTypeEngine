@@ -9,6 +9,7 @@
 
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/sugar.h>
+#include "newtype/render/EngineBindlessSlots.h"
 
 namespace newtype::core {
 using namespace luisa;
@@ -29,29 +30,30 @@ void RelaxDenoiser::compilePrefilterAndClassifyTiles(Device& device, const Surfa
 		ImageFloat				gbuf_bary_motion,
 		ImageFloat				gIn_Tiles,
 		Var<util::CameraData>	camera,
-		BufferVar<luisa::uint4> instance_buffer,
-		BufferVar<luisa::float4x4> instance_transform_buffer,
-		BufferVar<MaterialData> material_buffer,
+		BufferVar<luisa::uint4>			instance_buffer,
+		BufferVar<luisa::float4x4>		instance_transform_buffer,
+		BufferVar<MaterialData>			material_buffer,
 		BindlessVar				vertex_bindless,
 		BindlessVar				tex_bindless
 #if NT_ENABLE_PROCEDURAL
 		, BindlessVar proc_bindless
 #endif
+#if NT_ENABLE_RAYCONES
+		, ImageFloat gbuf_ray_cone
+		, Float tex_lod_bias
+#endif
 		) noexcept {
-		set_block_size(16u, 16u, 1u);
+		set_block_size(8u, 8u, 1u);  // P32b: swept winner (material)
 		set_name("denoise_pre_filter");
 		UInt2 coord = dispatch_id().xy();
 		UInt2 resolution = dispatch_size().xy();
 
-		// Guard against partial-block threads
 		$if(any(coord >= resolution)) { $return(); };
 
-		// Sky-tile early out (perf R2 item 9): a 16x16 block is exactly one
-		// classification tile, so the test is block-uniform. Writes the exact
-		// sentinel values the inst_id == ~0u path below produces (albedo 0 /
-		// has_emission 1, identity spec factor, matID 255 normal) so every
-		// downstream gate sees identical data while the vis read and the full
-		// surface resolve are skipped for all-sky tiles.
+		// Sky-tile early out — a 16x16 block is exactly one classification tile,
+		// so the test is block-uniform; the sentinel values written here must
+		// exactly match the inst_id == ~0u path below so downstream gates see
+		// identical data.
 		$if(Expr{ gIn_Tiles.read(coord >> 4u).x != 0.0f }) {
 			albedo_output.write(coord, make_float4(0.0f, 0.0f, 0.0f, 1.0f));
 			spec_factor_output.write(coord, make_float4(1.0f, 1.0f, 1.0f, 0.0f));
@@ -59,7 +61,6 @@ void RelaxDenoiser::compilePrefilterAndClassifyTiles(Device& device, const Surfa
 			$return();
 		};
 
-		//Float  depth = gbuf_depth.read(coord).x;
 		UInt4  vis = gbuf_vis.read(coord);
 		UInt   inst_id = vis.x;
 		UInt   prim_id = vis.y & 0x3FFFFFFFu;
@@ -77,7 +78,6 @@ void RelaxDenoiser::compilePrefilterAndClassifyTiles(Device& device, const Surfa
 
 		$if(inst_id != ~0u) {
 			$if(is_point) {
-				// Point cloud: read material directly, decode oct-normal from bary_motion.zw
 				Var<MaterialData> pmat = material_buffer.read(Expr{ inst_id });
 				Float2 oct_n = gbuf_bary_motion.read(coord).zw();
 				normal = render::oct_decode(oct_n);
@@ -96,15 +96,14 @@ void RelaxDenoiser::compilePrefilterAndClassifyTiles(Device& device, const Surfa
 			}
 #if NT_ENABLE_PROCEDURAL
 			$elif(is_procedural) {
-				// Procedural: resolve surface through callable pipeline, reconstruct normal
 				Float  depth_val = gbuf_depth.read(coord).x;
 				Float2 ndc_dn = (make_float2(coord) + 0.5f) / make_float2(resolution) * 2.0f - 1.0f;
 				auto   ray_dn = camera->generate_ray(ndc_dn);
 				Float3 hit_pos = ray_dn->origin() + ray_dn->direction() * depth_val;
 				Float3 wo_dn = -normalize(ray_dn->direction());
 
-				// Read jit bary from G-Buffer, then recompute at unjittered pixel
-				// center for stable texture sampling (same rationale as mesh branch).
+				// Unjittered recompute keeps texture sampling stable (same rationale as
+				// mesh branch).
 				Float2 bary_dn = gbuf_bary_motion.read(coord).xy();
 				auto   ray_dn_unjit = camera->generate_ray(Expr{ ndc_dn - camera->jitter });
 				$if(!isGlassPixel) {
@@ -118,7 +117,11 @@ void RelaxDenoiser::compilePrefilterAndClassifyTiles(Device& device, const Surfa
 					inst_id, prim_id, hit_pos, wo_dn,
 					material_buffer, bary_dn, 0.0f,
 					Expr{ (make_float2(coord) + 0.5f) / make_float2(resolution) },
-					resolution.x, resolution.y);
+					resolution.x, resolution.y
+					#if NT_ENABLE_RAYCONES
+					, cone_apply_lod_bias(gbuf_ray_cone.read(coord).x, tex_lod_bias)
+					#endif
+					);
 
 				albedo = surface.albedo;
 				metallic_val = surface.metallic;
@@ -158,13 +161,11 @@ void RelaxDenoiser::compilePrefilterAndClassifyTiles(Device& device, const Surfa
 				auto   ray_unjit = camera->generate_ray(Expr{
 					(make_float2(coord) + 0.5f) / make_float2(resolution) * 2.0f - 1.0f - camera->jitter
 				});
-				// Single fused triangle fetch shared by the unjittered-bary
-				// recompute and the surface resolve below.
 				MeshTriVerts tri_verts = read_mesh_triangle(
 					vertex_bindless, inst_data.z, inst_data.w, prim_id);
 				$if(!isGlassPixel) {
-					bary = reconstruct_unjittered_bary(
-						tri_verts, bary,
+					bary = reconstruct_unjittered_bary_world(
+						tri_verts, instance_transform_buffer.read(inst_id), bary,
 						ray_unjit->origin(), ray_unjit->direction());
 				};
 
@@ -174,7 +175,11 @@ void RelaxDenoiser::compilePrefilterAndClassifyTiles(Device& device, const Surfa
 					material_buffer, wo,
 					instance_transform_buffer.read(inst_id),
 					0.0f, Expr{ (make_float2(coord) + 0.5f) / make_float2(resolution) },
-										resolution.x, resolution.y, inst_id);
+										resolution.x, resolution.y, inst_id
+										#if NT_ENABLE_RAYCONES
+										, cone_apply_lod_bias(gbuf_ray_cone.read(coord).x, tex_lod_bias)
+										#endif
+										);
 				reclass_blend_rolled_opaque(surface, isGlassPixel);
 
 				normal = surface.ns;
@@ -232,18 +237,14 @@ void RelaxDenoiser::compilePrefilterAndClassifyTiles(Device& device, const Surfa
 
 		$for(i, 2u) {
 			$for(j, 4u) {
-				//Expr<UInt2> pos = pixelPos + make_uint2(cast<uint>(i), cast<uint>(j));
 				Float viewZ = luisa::compute::abs(
 					gIn_ViewZ.read(Expr{ pixelPos + make_uint2(cast<uint>(i), cast<uint>(j)) }).x);
 				isSky += ite(viewZ > denoisingRange, 1u, 0u);
 			};
 		};
 
-		// R3 wave/smem pass: the 8x4 block is exactly one 32-lane warp, so a
-		// warp collective replaces the former Shared<uint> accumulator, its
-		// per-thread shared atomics and both sync_block barriers (lc_optimize
-		// §4.2: single-warp reductions belong on warp collectives). Integer
-		// sum — the == 256 test result is bit-identical to the atomic version.
+		// The 8x4 block is exactly one 32-lane warp, so the warp collective is
+		// exact — the == 256 test result is bit-identical to the atomic version.
 		UInt totalSky = warp_active_sum(isSky);
 
 		$if(threadIdx == 0u) {

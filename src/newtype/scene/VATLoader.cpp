@@ -44,12 +44,10 @@ util::VATData parse_v0(const ci::IStreamRef& stream, bool skip_texcoords) noexce
     stream->readData(&center.x, 3 * sizeof(float));
     stream->readData(&extend.x, 3 * sizeof(float));
 
-    // Indices
     stream->readLittle(&result.index_count);
     result.indices.resize(result.index_count);
     stream->readData(result.indices.data(), result.index_count * sizeof(uint32_t));
 
-    // Vertex count + texcoords
     stream->readLittle(&result.vertex_count);
     if (result.vertex_count == 0)
         return util::VATData{};
@@ -72,7 +70,7 @@ util::VATData parse_v0(const ci::IStreamRef& stream, bool skip_texcoords) noexce
     return result;
 }
 
-} // namespace
+}
 
 //==============================================================================
 // Version Validation
@@ -153,7 +151,6 @@ std::vector<util::VATData> VATLoader::load_all(const ci::DataSourceRef& source,
         return results;
     }
 
-    // Version
     uint32_t version = 0;
     stream->readLittle(&version);
 
@@ -216,7 +213,7 @@ std::vector<util::VATData> VATLoader::load_all(const ci::DataSourceRef& source,
 
     if (stream->tell() != stream->size()) {
         CI_LOG_E("VATLoader: Error reading file: " << name);
-        return {};  // Return empty on error
+        return {};
     }
 
     for (const auto& r : results) {
@@ -229,4 +226,4 @@ std::vector<util::VATData> VATLoader::load_all(const ci::DataSourceRef& source,
     return results;
 }
 
-} // namespace newtype::scene
+}

@@ -93,4 +93,4 @@ void InstancedMesh::flush_transform_updates(Geometry &geom) noexcept {
     _dirty = false;
 }
 
-} // namespace newtype::scene
+}

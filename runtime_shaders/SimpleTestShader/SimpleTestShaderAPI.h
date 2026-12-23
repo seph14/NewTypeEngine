@@ -8,13 +8,10 @@
  */
 
 #ifdef SIMPLETEST_EXPORTS
-// When building the DLL, export symbols
 #define SIMPLETEST_API __declspec(dllexport)
 #elif !defined(RT_RUNTIME)
-// In static mode (not runtime), don't use dll attributes
 #define SIMPLETEST_API
 #else
-// When using the DLL, import symbols
 #define SIMPLETEST_API __declspec(dllimport)
 #endif
 
@@ -22,7 +19,6 @@
 #include "newtype/render/LightSampler.h"
 #include "newtype/render/MaterialPool.h"
 
-// Forward declarations
 namespace newtype::util {
     struct CameraData;
 }
@@ -31,7 +27,7 @@ namespace newtype::util {
  * @brief SimpleTestShader shader type
  *
  * Defines the signature of the SimpleTestShader kernel.
- * Now includes LightSampler for direct lighting and MaterialPool for materials.
+ * Includes LightSampler for direct lighting and MaterialPool for materials.
  * Also includes temporal accumulation buffers.
  */
 using SimpleTestShaderType = luisa::compute::Shader<2,
@@ -78,4 +74,4 @@ SIMPLETEST_API luisa::compute::Resource* createSimpleTest(
 SIMPLETEST_API void destroySimpleTest(
     luisa::compute::Resource* shader);
 
-} // extern "C"
+}

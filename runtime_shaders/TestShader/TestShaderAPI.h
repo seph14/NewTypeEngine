@@ -8,25 +8,17 @@
  */
 
 #ifdef TESTSHADER_EXPORTS
-// When building the DLL, export symbols
 #define TESTSHADER_API __declspec(dllexport)
 #elif !defined(RT_RUNTIME)
 // In static mode (not runtime), don't use dll attributes
 #define TESTSHADER_API
 #else
-// When using the DLL, import symbols
 #define TESTSHADER_API __declspec(dllimport)
 #endif
 
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/sugar.h>
 
-
-/**
- * @brief TestShader shader type
- *
- * Defines the signature of the TestShader kernel.
- */
 using TestShaderType = luisa::compute::Shader2D<
     luisa::compute::Image<float>,
     luisa::compute::Image<float>,
@@ -59,4 +51,4 @@ TESTSHADER_API luisa::compute::Resource* createTest(
 TESTSHADER_API void destroyTest(
     luisa::compute::Resource* shader);
 
-} // extern "C"
+}

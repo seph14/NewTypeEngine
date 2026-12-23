@@ -32,5 +32,18 @@ design/logo.psd
 /resources/models
 /resources/textures
 *.exe
-/tools/upload_alias_repro
-/tools/vmb_repro
+
+# --- local-only assets / droppings (mirrors the dev repo policy) ---
+# python bytecode
+__pycache__/
+*.pyc
+# crash droppings / debug dumps
+*.stackdump
+/_probe.obj
+# build/ session output
+/build/*.log
+/build/*.out
+/build/*.bin
+# asset files >10MiB kept local-only
+/assets/textures/citrus_orchard_road_puresky_4k.hdr
+assets/gltf/ms-18e_kampfer_imported/

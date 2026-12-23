@@ -73,7 +73,7 @@ void update(float time) {
 
 ## GPU Compute Transforms — device-owned rows (preferred)
 
-Since the GPU-side TLAS transform upload landed,
+Since the GPU-side TLAS transform upload landed (docs/TLAS-instance-transform-updates.md),
 a compute shader can own the instance matrices outright: register the rows
 with the pipeline, write them from any kernel, and the TLAS copies them from
 the device during its build. No readback, no per-instance `setShapeTransform`,

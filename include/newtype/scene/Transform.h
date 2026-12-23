@@ -1,7 +1,3 @@
-//
-// Created by Claude on 2026/03/23.
-//
-
 #pragma once
 
 #include <luisa/luisa-compute.h>
@@ -57,7 +53,7 @@ enum class Change : uint8_t {
  */
 class Transform {
 protected:
-    bool _dirty = false;       // Set to true when transform changes
+    bool _dirty = false;
     Change _change = Change::None;
 
 private:
@@ -115,19 +111,18 @@ public:
         return _world_cache;
     }
 
-    /// Local matrix relative to the parent (the stored representation).
     [[nodiscard]] virtual float4x4 local_matrix() const noexcept = 0;
 
     // --- Dirty tracking ---
 
-    /// Check if this transform needs update (dirty flag)
     [[nodiscard]] bool is_dirty() const noexcept { return _dirty; }
 
-    /// What kind of change occurred since last clear
     [[nodiscard]] Change change() const noexcept { return _change; }
 
-    /// Clear dirty flag and change tracking (self only; called after the
-    /// instance's TLAS update)
+    /// Clear dirty flag and change tracking (self only). Geometry's poll
+    /// clears registered transforms via clear_dirty_chain() AFTER every
+    /// instance carrying the pointer has flushed — never mid-loop, so
+    /// instances that share one transform all observe the mutation.
     void clear_dirty() noexcept { _dirty = false; _change = Change::None; }
 
     /// Clear this transform and all its ancestors (post-poll sweep so
@@ -194,7 +189,6 @@ public:
 
     // --- Local-space setters (fast path, operate on the stored matrix) ---
 
-    /// Set the LOCAL matrix (marks dirty)
     void set_local_matrix(const float4x4 &matrix) noexcept {
         _store_local(matrix, Change::Scale);
     }
@@ -203,7 +197,6 @@ public:
     void set_local_trs(const luisa::float3& t, const luisa::float4& r, const luisa::float3& s);
     void set_local_trs(const ci::vec3& t, const ci::quat& r, const ci::vec3& s);
 
-    // change only one comp
     void set_local_position(const luisa::float3& p);
     void set_local_rotation(const luisa::float4& r);
     void set_local_scale   (const luisa::float3& s);
@@ -211,7 +204,6 @@ public:
     void set_local_rotation(const ci::quat& r);
     void set_local_scale   (const ci::vec3& s);
 
-    /// Decompose the LOCAL matrix
     void decompose_local(ci::vec3& p, ci::quat& r, ci::vec3& s);
 
     // --- World-space setters (existing names; back-solve local when parented) ---
@@ -226,7 +218,6 @@ public:
     void set_trs(const luisa::float3& t, const luisa::float4& r, const luisa::float3& s);
     void set_trs(const ci::vec3& t, const ci::quat& r, const ci::vec3& s);
 
-    // change only one comp (world space)
     void set_position(const luisa::float3& p);
     void set_rotation(const luisa::float4& r);
     void set_scale   (const luisa::float3& s);
@@ -234,7 +225,6 @@ public:
     void set_rotation(const ci::quat& r);
     void set_scale   (const ci::vec3& s);
 
-    /// Decompose the WORLD matrix
     void decompose(ci::vec3& p, ci::quat& r, ci::vec3& s);
 
     /// Set LOCAL matrix from ci::mat4 (glm::mat4) - Cinder compatibility (marks dirty)
@@ -260,7 +250,7 @@ private:
     luisa::float3 _position{0.0f, 0.0f, 0.0f};   // LOCAL TRS
     ci::quat      _rotation{1.0f, 0.0f, 0.0f, 0.0f};
     luisa::float3 _scale{1.0f, 1.0f, 1.0f};
-    mutable float4x4 _matrix = make_float4x4(1.0f);  // local matrix cache
+    mutable float4x4 _matrix = make_float4x4(1.0f);
     mutable bool     _matrixDirty = false;
 
     void _rebuild_matrix() const noexcept;
@@ -357,10 +347,12 @@ struct InstancedTransform {
     }
     /// Check if this instance needs update. Parent mutations propagate the
     /// dirty flag down to descendants, so checking the leaf is sufficient.
+    /// The flag is shared by every instance registered with the same
+    /// transform; Geometry clears it only after all of them flushed.
     [[nodiscard]] bool is_dirty() const noexcept {
         return transform != nullptr && transform->is_dirty();
     }
 };
 
 
-} // namespace newtype::scene
+}

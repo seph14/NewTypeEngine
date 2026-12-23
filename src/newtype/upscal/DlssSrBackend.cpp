@@ -22,15 +22,13 @@ namespace upscal {
 
 namespace {
 
-// Map the free renderScale slider onto DLSS's PerfQuality ladder so the
-// feature is created with the quality/perf expectations closest to the
-// actual ratio (sizes are passed explicitly; this is the tradeoff hint).
-// UltraQuality is deliberately never emitted: the mode is not part of the
-// DLSS 3.5+/4.x mode set and the vendored 310.9.1 DLL fails feature
-// creation with FAIL_MissingInput when it is requested (verified: every
-// scale in the 0.72-0.95 band failed, MaxQuality and below all created).
-// Bands are midpoint-separated around the canonical ratios (DLAA 1.0,
-// Quality .67, Balanced .59, Performance .5, UltraPerformance .33).
+// UltraQuality is omitted: not part of the DLSS 3.5+/4.x mode set and the
+// vendored 310.9.1 DLL fails feature creation with FAIL_MissingInput when
+// requested (every scale in the 0.72-0.95 band failed, MaxQuality and
+// below all created). Sizes are passed explicitly, so the mode is only
+// the quality/perf tradeoff hint; bands are midpoint-separated around the
+// canonical ratios (DLAA 1.0, Quality .67, Balanced .59, Performance .5,
+// UltraPerformance .33)." (drops the "Map the free renderScale slider onto the ladder" restatement of the visible if-ladder)
 NVSDK_NGX_PerfQuality_Value map_perf_quality(float scale) {
     if (scale >= 0.95f) return NVSDK_NGX_PerfQuality_Value_DLAA;
     if (scale >= 0.6255f) return NVSDK_NGX_PerfQuality_Value_MaxQuality;
@@ -244,5 +242,5 @@ void DlssSrBackend::shutdown() {
     }
 }
 
-} // namespace upscal
-} // namespace newtype
+}
+}

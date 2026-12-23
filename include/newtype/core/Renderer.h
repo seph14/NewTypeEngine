@@ -30,8 +30,8 @@ namespace newtype::core {
  * for a single frame buffer. Use multiple instances for pipelined rendering.
  */
 struct FrameResource {
-    ci::gl::Texture2dRef            texture;        // Cinder GL texture for display
-    luisa::compute::Image<float>    render_target;  // LuisaCompute Image for rendering (always FLOAT4, at RENDER resolution)
+    ci::gl::Texture2dRef            texture;
+    luisa::compute::Image<float>    render_target;  // LuisaCompute Image for rendering (HALF4 on the Int8 path; Float32/Float16 modes create it at their own format; at RENDER resolution)
 
     // RGBA8 display path (only populated when TextureType::Int8)
     luisa::compute::Image<float>    display_target;  // BYTE4 storage for tone-mapped output
@@ -43,11 +43,11 @@ struct FrameResource {
 
     // Backend-specific interop (only one is active at a time)
 #if NT_ALLOW_CUDA
-    std::unique_ptr<gl_interop::LuisaGLInterop>  cuda_interop;  // CUDA-GL interop
+    std::unique_ptr<gl_interop::LuisaGLInterop>  cuda_interop;
 #endif
-    std::unique_ptr<gl_interop::DxGLInterop>     dx_interop;   // DX12-GL interop
+    std::unique_ptr<gl_interop::DxGLInterop>     dx_interop;
 
-    uint64_t                        fence_value = 0;// For synchronization
+    uint64_t                        fence_value = 0;// Render tail fence value gating this frame's present
 };
 
 typedef std::unique_ptr<FrameResource> FrmRscPtr;
@@ -146,17 +146,29 @@ public:
      */
     void initialize(TextureType type = TextureType::Float32);
 
-    /**
-     * @brief Begin a new frame, returns the frame resources to use
-     * @return FrameResource containing render target and texture
-     */
     [[nodiscard]] FrameResource& beginFrame();
 
     /**
-     * @brief Mark the previous frame as ready for display
-     * Called after Pipeline syncs the previous frame's GPU work in beginFrame()
+     * @brief Mark the current frame as ready for display, with the render
+     * tail fence value its GPU work signals. Called by Pipeline::render()
+     * after submitting the frame (frames-in-flight pipelining): the Dx12
+     * present gates its blit on queue->Wait(tailFence, value) instead of a
+     * CPU-drained stream, so "ready" no longer requires completion — only
+     * submission. Requires setRenderTailEvent() to have been wired by the
+     * Pipeline for the fence handle to reach DxPresent.
      */
-    void markFrameReady();
+    void markFrameReady(uint64_t renderTailFenceValue = 0);
+
+    /**
+     * @brief Wire the render-stream tail event (not owned — Pipeline member).
+     * Dx12 present: its native ID3D12Fence* gates Cinder's blit queue.
+     * GL present: endFrame() host-waits the ready frame's value before the
+     * interop copy (the copy queue is not fence-ordered, so the CPU wait
+     * carries the ordering there).
+     */
+    void setRenderTailEvent(luisa::compute::TimelineEvent* renderTailEvent) noexcept {
+        _renderTailEvent = renderTailEvent;
+    }
 
     /**
      * @brief End the current frame, performs copy from LuisaCompute to GL texture
@@ -169,9 +181,6 @@ public:
      */
     [[nodiscard]] const ci::gl::Texture2dRef& currentTexture() const;
 
-    /**
-     * @brief Get the current frame's LuisaCompute render target
-     */
     [[nodiscard]] const luisa::compute::Image<float>& currentRenderTarget() const;
 
     /**
@@ -198,17 +207,11 @@ public:
      */
     void updateRecorder();
 
-    // custom interop
     bool appendInteropTexture(std::string_view name, const ci::uvec2 size, 
                               ci::gl::Texture::Format& type);
     [[nodiscard]] const ci::gl::Texture2dRef          getInteropTex  (std::string_view name);
     [[nodiscard]] const luisa::compute::Image<float>& getInteropImage(std::string_view name);
 
-    /**
-     * @brief Resize all frame resources
-     * @param width New width
-     * @param height New height
-     */
     void resize(uint32_t width, uint32_t height);
 
     /**
@@ -239,14 +242,8 @@ public:
     [[nodiscard]] uint32_t presentWidth()  const noexcept { return _presentWidth; }
     [[nodiscard]] uint32_t presentHeight() const noexcept { return _presentHeight; }
 
-    /**
-     * @brief Get render width
-     */
     [[nodiscard]] uint32_t width() const noexcept { return _width; }
 
-    /**
-     * @brief Get render height
-     */
     [[nodiscard]] uint32_t height() const noexcept { return _height; }
 
     // Render-resolution accessors (display size * renderScale, min 1)
@@ -260,22 +257,10 @@ public:
     [[nodiscard]] PresentMode presentMode() const noexcept { return _presentMode; }
     [[nodiscard]] bool isDx12Present() const noexcept { return _presentMode == PresentMode::Dx12; }
 
-    /**
-     * @brief Check if renderer is in RGBA8 (Int8) output mode
-     */
     [[nodiscard]] bool isRGBA8() const noexcept { return _type == TextureType::Int8; }
 
-    /**
-     * @brief Get the LuisaCompute device
-     */
     [[nodiscard]] static luisa::compute::Device& device() noexcept { return _device; }
-    /**
-     * @brief Get the LuisaCompute context
-     */
     [[nodiscard]] static luisa::compute::Context* ctx() noexcept { return _context; }
-    /**
-     * @brief Get the LuisaCompute stream
-     */
     [[nodiscard]] static luisa::compute::Stream& stream() noexcept { return _stream; }
 
 private:
@@ -305,9 +290,18 @@ private:
     ci::app::RendererD3d12* _dx12Renderer = nullptr; // not owned (Cinder app owns)
     PresentMode             _presentMode  = PresentMode::Gl;
     std::unique_ptr<DxPresent> _dxPresent;
+    luisa::compute::TimelineEvent* _renderTailEvent = nullptr; // not owned (Pipeline)
 
-    // Double buffering for pipelined rendering
-    static constexpr size_t FRAME_COUNT = 2;
+    // Ring buffering for pipelined rendering. Depth 3 = FRAMES_IN_FLIGHT(2)
+    // + 1: blit N-1 executes on Cinder's DIRECT queue gated only by the
+    // tail-fence wait; nothing else orders it against frame N+1's
+    // compute-queue write, which at depth 2 would target the same slot
+    // (N+1 ≡ N-1 mod 2). The third slot keeps every blit's source distinct
+    // from the frame being written for two full submission rounds — the CPU
+    // frames-in-flight throttle bounds the blit's staleness well inside that
+    // window (a blocked Present stalls the app loop itself, which stalls
+    // further submission).
+    static constexpr size_t FRAME_COUNT = 3;
     std::array       <FrmRscPtr, FRAME_COUNT> _frames;
     std::unordered_map<luisa::string, FrmRscPtr> _sharedTextures;
 
@@ -318,16 +312,13 @@ private:
     // _ready_frame_index can alias the frame render() is about to write, and
     // endFrame's interop copy would then race the render stream on a
     // non-simultaneous-access display target (D3D12 cross-queue hazard →
-    // TDR; crash log 2026-09-16). Skip one present; there is no valid
-    // synced frame to show anyway.
+    // TDR). Skip one present; there is no valid synced frame to show anyway.
     bool            _presentSkip = false;
 
-    // Visual recorder
     ci::gl::FboRef                          _captureFbo;     // FBO wrapping display texture for PBO readback
     std::unique_ptr<util::VisualRecorder>   _recorder;       // Screenshot + video recording component
 
 protected:
-    // LuisaCompute context and device
     static luisa::compute::Device   _device;
     static luisa::compute::Context* _context;
     static luisa::compute::Stream   _stream;
@@ -353,6 +344,6 @@ void copyImageToGlArray(
     uint32_t width,
     uint32_t height,
     size_t bytes_per_pixel = 16);
-#endif // NT_ALLOW_CUDA
+#endif
 
-} // namespace newtype::core
+}

@@ -1,7 +1,3 @@
-//
-// Created by Claude on 2026/03/24.
-//
-
 #pragma once
 
 #include <luisa/luisa-compute.h>
@@ -30,7 +26,6 @@ public:
                bool render_geometry = true) noexcept
         : MeshShape(device, material_id) {
 
-        // Mark as light in properties
         _properties |= PROPERTY_HAS_LIGHT;
         if (!render_geometry) {
             _properties |= PROPERTY_INVISIBLE_TO_CAMERA;
@@ -40,9 +35,6 @@ public:
 
 typedef luisa::unique_ptr<LightShape> LightShapePtr;
 
-/**
- * @brief Helper to create LightShape from Cinder geometry
- */
 inline luisa::unique_ptr<LightShape> make_light(
     Device &device, ci::TriMesh &triMesh,
     uint material_id, bool render_geometry = true) noexcept
@@ -52,4 +44,4 @@ inline luisa::unique_ptr<LightShape> make_light(
     return light;
 }
 
-} // namespace newtype::scene
+}

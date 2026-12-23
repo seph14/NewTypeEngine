@@ -56,7 +56,6 @@ private:
     // Renderer for LuisaCompute to Cinder integration
     core::RenderPtr mRenderer;
 
-    // Camera
     util::CamPtr mCamera;
     // Pipeline (owns scene, G-Buffer, shaders, accumulation)
     core::PipelinePtr mPipeline;
@@ -74,8 +73,7 @@ private:
     bool  mTick = false, mDrawUi = true;
 
     std::unordered_map<std::string, scene::ShapeId> _shapeNameToId;
-    
-    // engine funcs
+
     void initGeometries();
     void initFeatures();
     void updatePipeline();
@@ -198,9 +196,6 @@ void NewTypeEngine::setup() {
         getWindowWidth(), getWindowHeight(), kBackend, false);
     mRenderer->initialize(core::TextureType::Int8);
 
-    //gl::enableVerticalSync(false);
-    //app::setFrameRate(300.f);
-
     ImGui::Initialize();
     mCamera = util::Camera::create(getWindow());
 
@@ -210,18 +205,12 @@ void NewTypeEngine::setup() {
     mPipeline = core::Pipeline::create(*mRenderer);
 
     initGeometries();
-    //mPipeline->addEnvMap(Surface32f::create(
-    //    loadImage(app::loadAsset("textures/colorful_studio_4k.hdr"))));
-    
-    // Build TLAS + LightSampler
+
     mPipeline->buildScene();
     initFeatures();
     loadScene();
 
-    // Load saved engine config (parameters, feature toggles; materials now
-    // load with the scene above)
     mPipeline->loadConfig(app::getAssetPath("config.json"));
-    //mCamera->camUi().disable();
 
     mTime = app::getElapsedSeconds();
 }
@@ -251,7 +240,6 @@ void NewTypeEngine::draw() {
     
     gl::draw(mRenderer->currentTexture(), getWindowBounds());
 
-    // Capture frame for recording/screenshot
     if (mTick && mRenderer->recorder())
         mRenderer->recorder()->update(mRenderer->captureFbo());
 }

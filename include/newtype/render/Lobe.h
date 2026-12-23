@@ -1,6 +1,6 @@
 #pragma once
 
-// Lobe-list BSDF refactor (Disney principled alignment).
+// Lobe-list BSDF representation (Disney principled alignment).
 //
 // Two representations:
 //  - LobeListData: OWNING parallel arrays (Float/UInt locals). The
@@ -75,9 +75,9 @@ inline UInt pack_lobe(Expr<uint> type, Expr<uint> flags) noexcept {
 //==============================================================================
 
 struct Lobe {
-    uint  type;       // LobeType
+    uint  type;
     float weight;     // eval-time weight; sampling-pool weight unless additive
-    uint  flags;      // combination of kLobe* bits
+    uint  flags;
 };
 
 //==============================================================================
@@ -88,15 +88,13 @@ struct Lobe {
 // that compile-time-unrolled host `for` loops can index them with post-unroll
 // constexpr indices. Written under $if branches (resolve_surface_layered) —
 // assignment-under-branch requires owning locals (phi semantics).
-// Phase 2D: cap 10 (coat slot 0-1 + base slots 2-8 + fuzz slot 9).
+// Cap 10 (coat slot 0-1 + base slots 2-8 + fuzz slot 9).
 struct LobeListData {
-    // Phase 2D: raised from 8 → 10 for vertical layering
-    // (coat slot 0-1 + base slots 2-8 + fuzz slot 9).
     // DSL-var count: weights(10) + type_flags(10) + count(1) = 21.
     static constexpr uint kMaxLobes = 10u;
-    Float weights[kMaxLobes];        // 10 vars
-    UInt  type_flags[kMaxLobes];     // 10 vars — packed (type, flags)
-    UInt  count;                     // 1 var = 21 total
+    Float weights[kMaxLobes];
+    UInt  type_flags[kMaxLobes];  // packed (type, flags)
+    UInt  count;
 };
 
 //==============================================================================
@@ -116,4 +114,4 @@ struct LobeList {
     Expr<uint>  count;
 };
 
-} // namespace newtype::render
+}

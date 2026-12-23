@@ -22,13 +22,15 @@ Float bssrdf_profile_eval(Expr<float> r, Expr<float> s) noexcept {
 }
 
 Float bssrdf_sample_radius(Expr<float> xi, Expr<float> s) noexcept {
-    Float u = 1.0f - xi;                                  // CCDF: P(r > R) = u
+    // Floor the CCDF away from 0: xi = 1 would give u = 0 and log2(c/0) = Inf
+    // (Inf * s radius). 1e-4 keeps the inverse CDF finite for every xi.
+    Float u = max(1.0f - xi, 1e-4f);                      // CCDF: P(r > R) = u
     Float g = 1.0f + (4.0f * u) * (2.0f * u + sqrt(1.0f + (4.0f * u) * u));
     Float n = exp2(log2(g) * (-1.0f / 3.0f));             // g^(-1/3)
     Float p = (g * n) * n;                                // g^(+1/3) = (g * g^(-1/3)) * g^(-1/3)
     Float c = 1.0f + p + n;
     Float x = (3.0f / kLog2E) * log2(c / (4.0f * u));
-    return x * s;                                         // Bug 1 fix: multiply, NOT divide
+    return x * s;                                         // multiply, NOT divide
 }
 
-} // namespace newtype::render
+}

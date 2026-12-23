@@ -1,4 +1,5 @@
 #include "newtype/util/Profiler.h"
+#include <algorithm>
 #include "cinder/CinderImGui.h"
 #include "cinder/app/App.h"
 
@@ -22,7 +23,6 @@ namespace newtype::util {
 	Profiler::~Profiler() {
 #if NT_PROFILING && NT_ENABLE_VALIDATION
 		if (_stats) {
-			//delete _stats;
 		}
 #endif
 	}
@@ -43,9 +43,25 @@ namespace newtype::util {
 	}
 
 	void Profiler::end_profiling() {
-#if NT_PROFILING 
+#if NT_PROFILING
 #if NT_ENABLE_VALIDATION
 		_res = _stats->end_stats();
+		// StatsExt stamps a scope's start at CPU submission time, but a stream
+		// executes its commits in order: no commit starts before its
+		// predecessor finished. Clamp every scope against its same-stream
+		// predecessor so a row is a duration, not a submission-to-completion
+		// latency (without this, every row after the first reports a
+		// cumulative timeline including queue wait). Cross-stream waits stay
+		// unmodelled: the engine does not register its events/streams with
+		// StatsExt.
+		for (auto& [handle, stream] : _res) {
+			(void)handle;
+			auto& scopes = stream.stream_scopes;
+			for (size_t i = 1u; i < scopes.size(); ++i) {
+				scopes[i]->start_time = std::max(scopes[i]->start_time,
+					scopes[i - 1u]->finished_time);
+			}
+		}
 #endif
 		end_cpu_frame();
 #endif
@@ -56,32 +72,45 @@ namespace newtype::util {
 	//==========================================================================
 
 	void Profiler::begin_cpu_frame() {
-#if NT_PROFILING 
+#if NT_PROFILING
 		_cpuTimings.clear();
+		_cpuStack.clear();
 #endif
 	}
 
 	void Profiler::start_cpu_pass(luisa::string_view name) {
 #if NT_PROFILING
-		_cpuCurrentPass = luisa::string(name);
-		_cpuClock.tic();
+		_cpuStack.emplace_back(
+			luisa::string{name},
+			std::chrono::steady_clock::now(),
+			0.0);
 #endif
 	}
 
 	void Profiler::end_cpu_pass() {
 #if NT_PROFILING
-		double ms = _cpuClock.toc();
-		auto it = _cpuTimings.find(_cpuCurrentPass);
-		if (it != _cpuTimings.end()) {
-			it->second += ms;
-		} else {
-			_cpuTimings.emplace(_cpuCurrentPass, ms);
+		if (_cpuStack.empty()) {
+			return;
 		}
+		auto now = std::chrono::steady_clock::now();
+		auto& top = _cpuStack.back();
+		double ms = std::chrono::duration<double, std::milli>(
+						now - top.start)
+						.count();
+		auto it = _cpuTimings.find(top.name);
+		if (it != _cpuTimings.end()) {
+			it->second += ms - top.child_ms;
+		} else {
+			_cpuTimings.emplace(top.name, ms - top.child_ms);
+		}
+		if (_cpuStack.size() >= 2u) {
+			_cpuStack[_cpuStack.size() - 2u].child_ms += ms;
+		}
+		_cpuStack.pop_back();
 #endif
 	}
 
 	void Profiler::end_cpu_frame() {
-		// no-op for now; future: compute rolling averages
 	}
 
 	//==========================================================================
@@ -96,15 +125,16 @@ namespace newtype::util {
 			ImGui::Text("Fps: %.2f", fps);
 
 #if NT_PROFILING
-			// Group items by prefix (part before first '/')
 			luisa::unordered_map<luisa::string, luisa::vector<std::pair<luisa::string, float>>> groups;
 			float totalTime = 0.f;
 
 			for (auto kv : _res) {
 				auto& data = kv.second.stream_scopes;
 				for (auto& item : data) {
-					if (item->name == "Unknown") continue;
-					float dt = (item->finished_time - item->start_time) / 10.f;
+					// Scope stamps are Clock::toc() milliseconds — no scaling
+					// (the /10 that stood here until P19a made the panel
+					// disagree with the exporter by 10x).
+					float dt = (item->finished_time - item->start_time);
 					totalTime += dt;
 
 					std::string_view name(item->name);
@@ -119,7 +149,6 @@ namespace newtype::util {
 				}
 			}
 
-			// Render GPU groups
 			if (ImGui::CollapsingHeader("GPU Timings")) {
 				ImGui::ScopedId scpId("gpu_timings");
 				for (auto& [group, items] : groups) {
@@ -138,7 +167,6 @@ namespace newtype::util {
 				ImGui::Text("Total GPU : %.2f", totalTime);
 			}
 
-			// CPU timings
 			if (ImGui::CollapsingHeader("CPU Timings")) {
 				ImGui::ScopedId scpId("cpu_timings");
 				luisa::unordered_map<luisa::string, luisa::vector<std::pair<luisa::string, double>>> cpuGroups;

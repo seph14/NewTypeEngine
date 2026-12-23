@@ -14,6 +14,10 @@ namespace newtype::timeline {
 
 enum class TriggerMode { Pulse, Repeat, Duration };
 
+/// What a PathTrigger drives from its spline: translation only, or
+/// translation + tangent orientation (PathHelper::getTransform).
+enum class PathChannel { Position, PositionAndRotation };
+
 class EventTrigger {
 public:
     std::string name;
@@ -23,7 +27,13 @@ public:
     TriggerMode mode = TriggerMode::Pulse;
     bool enabled = true;
 
+    /// Timeline target: name of a shape registered via
+    /// Pipeline::setShapeName. Resolved to a ShapeId at wire time.
     std::string targetName;
+    /// Driven bindable property (PropertyBinding.h registry id, e.g.
+    /// "roughness", "emission intensity", "transform"). Empty = the event
+    /// resolves through the CustomActions registry by name instead.
+    std::string propertyName;
     float triggerValue = 1.f;
     std::function<void(float progress)> onUpdate;
 
@@ -34,12 +44,10 @@ public:
     virtual void reset();
     void offsetTime(float offset);
 
-    // Serialization
     virtual ci::Json toJson() const;
     virtual void fromJson(const ci::Json& j);
     virtual std::string typeName() const { return "base"; }
 
-    // UI
     virtual bool drawUi(uint8_t idx, bool forceOpen = false);
     bool drawTimeline(ImDrawList* list, float yy, float length,
                       ImVec2 pos, ImVec2 size, int evtIndex = 0);
@@ -82,10 +90,16 @@ public:
 class PathTrigger : public EventTrigger {
 public:
     PathHelper<3> path;
+    /// Which components of the driven transform the spline supplies
+    /// (see PathChannel).
+    PathChannel channel = PathChannel::Position;
 
     PathTrigger();
 
     ci::vec3 evaluatePosition(float time) const;
+    /// Spline transform for the current channel (translation, plus tangent
+    /// orientation when channel == PositionAndRotation).
+    ci::mat4 evaluateTransform(float time) const;
 
     std::string typeName() const override { return "path"; }
     bool drawUi(uint8_t idx, bool forceOpen = false) override;
@@ -101,4 +115,4 @@ public:
 // Factory for deserialization
 std::shared_ptr<EventTrigger> createEvent(const std::string& type);
 
-} // namespace newtype::timeline
+}

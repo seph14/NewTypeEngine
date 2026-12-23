@@ -1,7 +1,3 @@
-//
-// Created by Mike Smith on 2023/5/18.
-//
-
 #pragma once
 #include <luisa/runtime/command_list.h>
 #include <luisa/runtime/stream.h>
@@ -53,4 +49,4 @@ public:
     }
 };
 
-}// namespace newtype::util
+}

@@ -4,7 +4,7 @@
 // mode DLUnified) as the engine's denoiser REPLACEMENT — it consumes the
 // noisy pre-denoise signals at the Pass-9 slot where ReLAX would run and
 // writes denoised HDR back into the render target, so OIT/glass/tonemap
-// continue unchanged (docs/upscaling_feasibility_report.md §RTXDI addendum).
+// continue unchanged.
 //
 // Denoises 1:1 at RENDER resolution (in == out, DLAA-style) — upscaling stays
 // the separate IUpscalerBackend stage after OIT/glass, matching the RTXDI 3.1
@@ -76,5 +76,5 @@ private:
     void releaseFeature();
 };
 
-} // namespace ngx
-} // namespace newtype
+}
+}

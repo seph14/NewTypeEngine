@@ -1,0 +1,13 @@
+|info   | 2026-10-14.00:33:53 GLTFImporterApp::runCli[162] GLTFImporter log: D:/Projects/NewTypeEngine/assets/gltf/rx-78nt-1_gundam_alex/scene_imported_hierarchy\scene.log
+|info   | 2026-10-14.00:33:53 gltfimp::convertGltf[28] === Converting 'D:/Projects/NewTypeEngine/assets/gltf/rx-78nt-1_gundam_alex/scene.gltf' -> 'D:/Projects/NewTypeEngine/assets/gltf/rx-78nt-1_gundam_alex/scene_imported_hierarchy' (hierarchy, trimesh, optimize on, simplify 0) ===
+|warning| 2026-10-14.00:33:53 gltfimp::mapMaterial[263] Material 'mat_29': doubleSided has no engine equivalent, ignored
+|info   | 2026-10-14.00:33:53 gltfimp::mapMaterial[321] Material 'mat_29' [gltf-pbr] -> engine type 1
+|warning| 2026-10-14.00:33:53 gltfimp::mapMaterial[263] Material 'mat_5.002': doubleSided has no engine equivalent, ignored
+|info   | 2026-10-14.00:33:53 gltfimp::mapMaterial[321] Material 'mat_5.002' [gltf-pbr] -> engine type 1
+|info   | 2026-10-14.00:33:53 gltfimp::loadGltfScene[469] Loaded 'D:/Projects/NewTypeEngine/assets/gltf/rx-78nt-1_gundam_alex/scene.gltf': 2 mesh parts, 2 materials, 0 cameras, 0 lights, 4 retained nodes (15585 expanded verts, 5195 tris)
+|info   | 2026-10-14.00:33:53 gltfimp::mergeKeepingHierarchy[240] Hierarchy merge 'mat_29' @node 2: 4117 tris, 12351 verts
+|info   | 2026-10-14.00:33:53 gltfimp::mergeKeepingHierarchy[240] Hierarchy merge 'mat_5.002' @node 3: 1078 tris, 3234 verts
+|info   | 2026-10-14.00:33:53 gltfimp::optimizeGeometry[146] Optimized 'mat_29': 4117 -> 4117 tris, 12351 -> 5510 verts
+|info   | 2026-10-14.00:33:53 gltfimp::optimizeGeometry[146] Optimized 'mat_5_002': 1078 -> 1078 tris, 3234 -> 1519 verts
+|info   | 2026-10-14.00:33:53 gltfimp::writeOutputs[441] Wrote 2 geometry file(s), 2 texture(s) and 'D:/Projects/NewTypeEngine/assets/gltf/rx-78nt-1_gundam_alex/scene_imported_hierarchy\scene.json'
+|info   | 2026-10-14.00:33:53 gltfimp::convertGltf[85] === Done in 0.0182036s: 2 geometries / 5195 tris / 7029 verts, 2 materials, 0 cameras, 0 lights ===

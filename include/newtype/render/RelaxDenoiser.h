@@ -11,10 +11,6 @@ namespace render {
 // see the uv-convention note in PassDenoiserHitAndTemporal.cpp) AND appended
 // to the window title at scene load — if the title does not carry this tag,
 // the running exe predates the source.
-// Epoch 6: original engine signs restored (-up recon, -0.5 projection formula);
-// only the discriminator G, markers, and persistence differ from the original math. — TA reconstructions back to +up·clipY and
-// all TA matrix projections to clip.xy*(0.5,+0.5)+0.5 (was NRD's -0.5 form,
-// which vertically mirrors the fetch position in this engine's y-up uv).
 //==============================================================================
 inline constexpr int kRelaxVizEpoch = 64;
 inline constexpr char kRelaxVizEpochTag[] = " [ReLAX viz e64]";
@@ -166,7 +162,6 @@ struct RelaxConstants {
     float  gDiffAlphaFastSteady;   // 1 - exp(-dt / (diffMaxFast / 60))
     float  gSpecAlphaSteady;       // 1 - exp(-dt / (specMaxAccum / 60))
     float  gSpecAlphaFastSteady;   // 1 - exp(-dt / (specMaxFast / 60))
-    float  gAntilagYoungHistoryScale; // default 0.3 — scale for young-history anti-lag
 
     // --- History fix params ---
     float  gHistoryFixFrameNum;             // default 3
@@ -178,7 +173,6 @@ struct RelaxConstants {
     float  gMinHitDistanceWeight;            // default 0.1
 
     // --- Virtual motion for specular ---
-    float  gMinSpecHitDistForVirtualMotion;  // default 0.1 — minimum hit distance to activate virtual motion
     float  gMaxAllowedVirtualMotionAcceleration; // default 10.0 — cap on virtual motion parallax vs surface motion
     float  gDisocclusionParallaxDenominator;    // default 30.0 — NRD: parallax / this scales disocclusion threshold
 
@@ -201,8 +195,8 @@ struct RelaxConstants {
 
 };
 
-} // namespace render
-} // namespace newtype
+}
+}
 
 // Register RelaxConstants as a LuisaCompute DSL struct — must be outside namespace
 LUISA_STRUCT(newtype::render::RelaxConstants,
@@ -236,11 +230,10 @@ LUISA_STRUCT(newtype::render::RelaxConstants,
     gDebug, gOrthoMode, gUnproject, gFramerateScale,
     gCheckerboardResolveAccumSpeed, gJitterDelta,
     gDiffAlphaSteady, gDiffAlphaFastSteady, gSpecAlphaSteady, gSpecAlphaFastSteady,
-    gAntilagYoungHistoryScale,
     gHistoryFixFrameNum, gHistoryFixBasePixelStride,
     gHistoryFixAlternatePixelStride, gHistoryFixAlternatePixelStrideMaterialID,
     gHistoryThreshold, gViewZScale, gMinHitDistanceWeight,
-    gMinSpecHitDistForVirtualMotion, gMaxAllowedVirtualMotionAcceleration,
+    gMaxAllowedVirtualMotionAcceleration,
     gDisocclusionParallaxDenominator,
     gDiffMinMaterial, gSpecMinMaterial,
     gRoughnessEdgeStoppingEnabled, gFrameIndex,
@@ -279,7 +272,7 @@ struct RelaxSettings {
 
     // Edge-stopping
     float specPhiLuminance                  = 1.0f;
-    float diffPhiLuminance                  = 1.0f;  // RTXDI FullSample override for ReSTIR input (UserInterface.cpp:~1470); NRD default is 2.0
+    float diffPhiLuminance                  = 1.0f;  // RTXDI FullSample override for ReSTIR input; NRD default is 2.0
     float lobeAngleFraction                 = 0.5f;
     float roughnessFraction                 = 0.15f;
     float depthThreshold                    = 0.003f;
@@ -306,15 +299,13 @@ struct RelaxSettings {
     // young-history pixels never get spatial variance for Atrous.
     uint32_t spatialVarianceEstimationHistoryThreshold = 3;
 
-    // Atrous
-    uint32_t atrousIterationNum             = 5;
+    // Atrous. NRD RELAX default is 5; 4 = current default. 3 stays a
+    // per-scene option.
+    uint32_t atrousIterationNum             = 4;
 
     // Anti-firefly (RCRS). NRD RELAX default is OFF (NRDSettings.h:448); the
-    // NRD-Sample also runs with it off. Was ON since 2026-06 to stop blocky
-    // clusters on high-spec metal (isolated env fireflies blowing up Atrous
-    // variance) — RC6 restored the NRD default because RCRS shaves converged
-    // highlight peaks and fragments thin light-strip reflections into dashes.
-    // If those clusters return, re-enable this first.
+    // NRD-Sample also runs with it off. RCRS shaves converged highlight
+    // peaks and fragments thin light-strip reflections into dashes.
     bool  enableAntiFirefly                 = false;
 
     // Anti-lag
@@ -322,16 +313,14 @@ struct RelaxSettings {
     float antilagSpatialSigmaScale          = 4.5f;
     float antilagTemporalSigmaScale         = 0.5f;  // NRD default (NRDSettings.h:355)
     float antilagResetAmount                = 0.5f;
-    float antilagYoungHistoryScale          = 2.0f;
 
     // Reprojection
     float reprojectionConfidence               = 0.1f;
 
     // Specular
-    // NRD default is 0.0f (off). Was 1.0f to give Atrous a variance signal on
-    // low-R metal pixels that miss the narrow GGX lobe (2nd moment = 0); at 1.0
-    // it also keeps injecting variance into converged specular, over-blurring
-    // reflections.
+    // NRD default is 0.0f (off). 1.0 gives Atrous a variance signal on
+    // low-R metal but keeps injecting variance into converged specular,
+    // over-blurring reflections.
     float specularVarianceBoost             = 0.0f;
     float specularLobeAngleSlack            = 0.15f; // degrees, converted to radians for GPU
 
@@ -357,5 +346,5 @@ struct RelaxSettings {
     float accumulationTime                  = 0.334f; // seconds; RTXDI sample default (20 frames @ 60 fps)
 };
 
-} // namespace render
-} // namespace newtype
+}
+}

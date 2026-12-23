@@ -50,7 +50,6 @@ void PathHelper<D>::getCurveData(float ratio, vecP* pos, vecP* dir) {
 template<int D>
 ci::mat4 PathHelper<D>::getRotation(float ratio) const {
     ratio = mCurve.getTime(glm::clamp(ratio, 0.f, 1.f) * mLength);
-    //ratio = mEasing.sample(ratio).y;
     vecP pos = mCurve.getPosition(ratio);
     bool reverse = (ratio >= 767.f / 768.f);
     vecP alter = mCurve.getPosition(ratio + (reverse ? -1.f : 1.f) / 768.f);
@@ -68,7 +67,6 @@ typename PathHelper<D>::vecP PathHelper<D>::getPosition(float ratio) const {
 template<int D>
 ci::mat4 PathHelper<D>::getTransform(float ratio, bool includeRotation) const {
     ratio = mCurve.getTime(glm::clamp(ratio, 0.f, 1.f) * mLength);
-    //ratio = mEasing.sample(ratio).y;
     vecP pos = mCurve.getPosition(ratio);
     float scale = 1.f;
     if constexpr (D > 3) scale = pos[D - 1];
@@ -86,7 +84,6 @@ ci::mat4 PathHelper<D>::getTransform(float ratio, bool includeRotation) const {
 template<int D>
 void PathHelper<D>::getNormalizedData(float ratio, vecP* pos, vecP* dir) {
     ratio = mCurve.getTime(glm::clamp(ratio, 0.f, 1.f) * mLength);
-    //ratio = mEasing.sample(ratio).y;
     *pos = mCurve.getPosition(ratio);
     bool reverse = (ratio >= 1.f);
     auto alter = mCurve.getPosition(ratio + (reverse ? -1.f : 1.f) / 768.f);
@@ -99,7 +96,6 @@ void PathHelper<D>::getNormalizedData(float ratio, vecP* pos, vecP* dir) {
 template<int D>
 ci::vec3 PathHelper<D>::getNormalizedDirection(float ratio) const {
     ratio = mCurve.getTime(glm::clamp(ratio, 0.f, 1.f) * mLength);
-    //ratio = mEasing.sample(ratio).y;
     vecP pos = mCurve.getPosition(ratio);
     bool reverse = (ratio >= 1.f);
     vecP alter = mCurve.getPosition(ratio + (reverse ? -1.f : 1.f) / 768.f);
@@ -135,9 +131,6 @@ template<int D>
 void PathHelper<D>::drawDebugPoints(float ratio, ci::Color controlPnt, ci::Color currPos) {
     auto& gizmo = feature::Gizmo::get();
 
-    // Path curve: polyline through the baked spline samples — blue while a
-    // node is selected for editing, gray otherwise (state colors of the old
-    // GL_POINTS batch).
     {
         std::vector<luisa::float3> pts;
         pts.reserve(mBakedPos.size());
@@ -147,8 +140,6 @@ void PathHelper<D>::drawDebugPoints(float ratio, ci::Color controlPnt, ci::Color
         gizmo.drawPolyline(pts, lineCol, 1.f, 2.f);
     }
 
-    // Control point handles: world spheres, radius parity with the old
-    // gl::drawSphere (0.125 scaled by the per-point size).
     {
         luisa::float3 ctlCol(controlPnt.r, controlPnt.g, controlPnt.b);
         for (int i = 0; i < mCurve.getNumControlPoints(); i++) {
@@ -159,14 +150,12 @@ void PathHelper<D>::drawDebugPoints(float ratio, ci::Color controlPnt, ci::Color
         }
     }
 
-    // Current-position marker — only while a node is selected, ratio in range.
     if (mNodeIdx >= 0 && ratio >= 0.f && ratio <= 1.f) {
         ratio = mCurve.getTime(glm::clamp(ratio, 0.f, 1.f) * mLength);
         vecP pos = mCurve.getPosition(ratio);
         float s = 1.f;
         if constexpr (D > 3) s = pos[D - 1];
         luisa::float3 curCol(currPos.r, currPos.g, currPos.b);
-        // gl::drawStrokedCube took the full size (2.6·s) — half-size here.
         gizmo.drawWireCube(luisa::float3(pos.x, pos.y, pos.z),
                            luisa::float3(s * 1.3f), curCol, 1.f, 2.f);
     }
@@ -265,7 +254,7 @@ bool PathHelper<D>::drawUi(const std::string& name) {
     ImGui::Dummy(ImVec2(0.f, 5.f));
     return changed;
 }
-#endif // NT_ENABLE_TIMELINE_EDITOR
+#endif
 
 template<int D>
 ci::Json PathHelper<D>::toJson() const {
@@ -294,4 +283,4 @@ void PathHelper<D>::fromJson(const ci::Json& j) {
 // Explicit instantiation
 template class PathHelper<3>;
 
-} // namespace newtype::timeline
+}

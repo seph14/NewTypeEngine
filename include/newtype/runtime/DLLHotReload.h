@@ -36,9 +36,9 @@ using ReloadCallback = std::function<void(std::string_view)>;
  *
  * Usage:
  * @code
- *   DLLHotReload loader("PathTracerShader");
+ *   DLLHotReload loader("MyShader");
  *   loader.load(device);
- *   auto* shader = loader.getShader<PathTracerShaderType>();
+ *   auto* shader = loader.getShader<MyShaderType>();
  *
  *   // In update loop:
  *   if (loader.checkAndReload(device)) {
@@ -65,23 +65,13 @@ public:
 
     ~DLLHotReload();
 
-    // Non-copyable, non-movable
     DLLHotReload(const DLLHotReload&) = delete;
     DLLHotReload& operator=(const DLLHotReload&) = delete;
     DLLHotReload(DLLHotReload&&) = delete;
     DLLHotReload& operator=(DLLHotReload&&) = delete;
 
-    /**
-     * @brief Load the DLL and create the shader
-     *
-     * @param device LuisaCompute device for shader compilation
-     * @return true if loaded successfully
-     */
     bool load(luisa::compute::Device& device);
 
-    /**
-     * @brief Unload the DLL and cleanup resources
-     */
     void unload();
 
     /**
@@ -99,85 +89,122 @@ public:
     bool checkForChanges();
 
     /**
+     * @brief Whether a reload is pending (watch thread set the flag).
+     *
+     * Lets the render loop drain its in-flight tail BEFORE calling
+     * processPendingReloads (pipelined submission keeps the previous frame
+     * in flight; performReload's stream sync covers only the stream it is
+     * given). Read-only; the flag is still consumed by performReload.
+     */
+    [[nodiscard]] bool hasPendingReload() const noexcept { return _pendingReload.load(); }
+
+    /**
      * @brief Perform the actual reload if one is pending (main thread).
      *
-     * Sequence: synchronize the stream → destroy old shader → rebuild DLL via
-     * MSBuild → load new DLL → compile new shader. Stream sync is mandatory:
-     * pending dispatch commands hold the shader pointer as a uint64 handle
-     * (LuisaCompute LCCmdBuffer.cpp reinterpret_cast<ComputeShader*>), and
-     * destroy_shader frees the object immediately with no deferred queue —
-     * so we must drain in-flight commands before deleting.
+     * Single-shader convenience = prepareReload() + buildTargets({this}) +
+     * finishReload() — see those for the sequence and the last-good
+     * guarantee (M14). ShaderManager::processPendingReloads uses the split
+     * directly so one multi-shader edit round pays ONE MSBuild (M14c).
      *
      * @param device LuisaCompute device
      * @param stream Stream to synchronize before destroying the old shader
-     * @return true if a reload was performed
+     * @return true if a new build was swapped in (false = nothing pending, or
+     *         failed and last-good was restored)
      */
     bool performReload(luisa::compute::Device& device, luisa::compute::Stream& stream);
 
     /**
-     * @brief Get the loaded shader pointer
+     * @brief Reload step 1/3 (main thread): consume the pending flag, sync
+     * the stream, destroy the old shader, unload the DLL (releasing the
+     * Windows file lock) and snapshot/backup the DLL on disk.
      *
-     * @tparam ShaderT The shader type (e.g., PathTracerShaderType)
-     * @return Pointer to the shader, or nullptr if not loaded
+     * Idempotent drain: calling this for several loaders in a row syncs the
+     * first stream and no-ops afterwards (the loaders share the stream).
+     *
+     * @return true if this loader had a pending reload and is now prepared
+     *         (its target should join the next buildTargets round)
      */
+    bool prepareReload(luisa::compute::Stream& stream);
+
+    /**
+     * @brief Reload step 3/3 (main thread): load whatever the build round
+     * left on disk, with the last-good guarantee (M14).
+     *
+     * Per-loader decision, independent of the batched build's overall exit
+     * code: a fresh DLL (mtime past the pre-build snapshot taken in
+     * prepareReload) is loaded, swapped in and reported via the callback
+     * (true); an unchanged DLL (this target failed while another succeeded,
+     * or nothing needed rebuilding) is reloaded as last-good (false); a fresh
+     * but unloadable DLL falls back to the .bak backup (false). Never throws.
+     */
+    bool finishReload(luisa::compute::Device& device);
+
+    /**
+     * @brief Reload step 2/3: ONE MSBuild invocation for several shader-DLL
+     * targets (M14c) — project-load overhead is paid once per edit round
+     * instead of once per shader.
+     *
+     * Targets are the loaders' project names, `;`-joined into a single
+     * /t: argument; the solution is discovered from any loader's project
+     * path (all shader DLLs live in the same repo/solution). Includes the
+     * post-build file-system settle. MSBuild builds targets sequentially, so
+     * a failing target leaves the earlier targets' DLLs freshly built on
+     * disk — finishReload's per-loader freshness check turns that into
+     * "failed shader stays last-good, successful ones still swap".
+     *
+     * @return true if MSBuild exited 0 (per-target outcomes are decided by
+     *         finishReload, not by this return value)
+     */
+    static bool buildTargets(const std::vector<DLLHotReload *>& loaders);
+
     template<uint dim, typename... Args>
     [[nodiscard]] auto getShader() const {
         return dynamic_cast<const luisa::compute::Shader<dim, Args...>*>(_shaderPtr.get());
     }
 
-    /**
-     * @brief Check if the DLL is currently loaded
-     */
     [[nodiscard]] bool isLoaded() const noexcept { return _module != nullptr; }
     [[nodiscard]] bool isValid() const noexcept { return _shaderPtr != nullptr; }
 
-    /**
-     * @brief Get the shader name
-     */
     [[nodiscard]] const std::string& getShaderName() const noexcept { return _shaderName; }
 
-    /**
-     * @brief Set a callback to be invoked when the shader is reloaded
-     *
-     * @param callback Function to call after successful reload
-     */
     void setReloadCallback(ReloadCallback callback) { _reloadCallback = std::move(callback); }
 
     /**
      * @brief Enable/disable automatic rebuilding
      *
-     * When disabled, checkAndReload() will only detect changes
-     * but won't trigger MSBuild.
+     * When disabled, a pending reload still unloads and reloads the DLL on
+     * disk, but its target never joins a buildTargets() round (no MSBuild).
      */
     void setAutoRebuild(bool enabled) noexcept { _autoRebuild = enabled; }
+    [[nodiscard]] bool autoRebuild() const noexcept { return _autoRebuild; }
 
-    /**
-     * @brief Get the last error message
-     */
     [[nodiscard]] const std::string& getLastError() const noexcept { return _lastError; }
 
 private:
-    // Build the DLL using MSBuild
-    bool buildDLL();
+    // Lock-free core of load(); caller holds _mutex. Also the Step-3 body of
+    // finishReload (load the freshly built DLL) — the split keeps both
+    // callers deadlock-free: the reload paths hold _mutex and must not
+    // re-enter the locking public load().
+    bool loadLocked(luisa::compute::Device& device);
 
-    // Get the last write time of a file
+    // Last-good fallback (M14), caller holds _mutex: copy the pre-build
+    // <dll>.bak back over the DLL path and reload it. No backup / restore
+    // load failure -> logError and stay unloaded; never throws.
+    bool restoreLastGood(luisa::compute::Device& device);
+
     [[nodiscard]] std::filesystem::file_time_type getLastWriteTime(
         const std::filesystem::path& path) const;
 
-    // Log an error message
     void logError(std::string_view msg);
 
-    // Find MSBuild executable
     [[nodiscard]] static std::string findMSBuild();
 
-    // Members
     std::string _shaderName;
     std::string _dllPath;
     std::string _projectPath;
     std::string _sourcePath;
     std::string _lastError;
 
-    // DLL module handle
     HMODULE _module = nullptr;
 
     // Shader pointer (owned by the DLL/Device)
@@ -192,6 +219,12 @@ private:
 
     // File tracking
     std::filesystem::file_time_type _lastDllModTime;
+    // Snapshot taken in prepareReload (right before the build round): the
+    // per-loader freshness signal for finishReload — a target that failed in
+    // a multi-target MSBuild leaves its DLL unchanged on disk, so "mtime
+    // advanced past this snapshot" is what separates "swap in the new build"
+    // from "reload last-good".
+    std::filesystem::file_time_type _preBuildDllTime{};
     std::unordered_map<std::string, std::filesystem::file_time_type> _sourceModTimes;
     bool _initialized = false;
 
@@ -208,10 +241,10 @@ private:
     mutable std::mutex _mutex;
 
     // Generate function names from shader name
-    // e.g., "PathTracer" -> "createPathTracer", "destroyPathTracer"
+    // e.g., "MyShader" -> "createMyShader", "destroyMyShader"
     [[nodiscard]] std::string getCreateFuncName() const;
     [[nodiscard]] std::string getDestroyFuncName() const;
     [[nodiscard]] std::string getProjectTargetName() const;
 };
 
-} // namespace newtype::runtime
+}

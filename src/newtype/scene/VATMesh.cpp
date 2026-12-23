@@ -31,7 +31,6 @@ static core::ShaderHandle<1,
 
 namespace {
 
-// Move a parsed VATData into a sequence slot at the given global frame offset
 void fill_sequence(VATSequence& seq, util::VATData&& data, uint32_t frame_offset) noexcept {
     seq.vertex_count = data.vertex_count;
     seq.frame_count  = data.frame_count;
@@ -43,7 +42,7 @@ void fill_sequence(VATSequence& seq, util::VATData&& data, uint32_t frame_offset
     seq.frame_offset = frame_offset;
 }
 
-} // namespace
+}
 
 bool VATMesh::load_folder(const std::filesystem::path& folder_path,
                            const std::string& base_name) noexcept {
@@ -135,7 +134,6 @@ void VATMesh::_compute_tangents(VATSequence& seq) noexcept {
     auto& verts = seq.initial_verts;
     verts.resize(seq.vertex_count);
 
-    // Fill from first-frame CPU data (indices [0, vertex_count))
     for (uint32_t i = 0; i < seq.vertex_count; ++i) {
         float u = seq.texcoords[i * 2u];
         float v = seq.texcoords[i * 2u + 1u];
@@ -144,7 +142,6 @@ void VATMesh::_compute_tangents(VATSequence& seq) noexcept {
                                    luisa::make_float2(u, v));
     }
 
-    // Compute tangents using standard algorithm
     luisa::vector<luisa::float3> tan1(seq.vertex_count, luisa::float3{});
     luisa::vector<luisa::float3> tan2(seq.vertex_count, luisa::float3{});
 
@@ -179,7 +176,6 @@ void VATMesh::_compute_tangents(VATSequence& seq) noexcept {
         tan2[i0] += bdir; tan2[i1] += bdir; tan2[i2] += bdir;
     }
 
-    // Orthogonalize tangents against normals
     for (uint32_t i = 0; i < seq.vertex_count; ++i) {
         luisa::float3 n = luisa::make_float3(verts[i].nx, verts[i].ny, verts[i].nz);
         luisa::float3 t = tan1[i];
@@ -193,7 +189,6 @@ void VATMesh::_compute_tangents(VATSequence& seq) noexcept {
             t = luisa::make_float3(1.f, 0.f, 0.f);
         }
 
-        // Handedness
         float handedness = (luisa::dot(luisa::cross(n, t), tan2[i]) < 0.f) ? -1.f : 1.f;
 
         verts[i].tx = t.x; verts[i].ty = t.y; verts[i].tz = t.z;
@@ -226,13 +221,11 @@ void VATMesh::_ensure_shader_registered(Device& device) noexcept {
         UInt i = dispatch_x();
         
         $if(i < vertex_count) {
-            // Compute frame indices
             UInt frame_a = clamp(
                 cast<UInt>(floor(frac_frame)), 0u, frame_count - 1u);
             UInt frame_b = min(frame_a + 1u, frame_count - 1u);
 
             // If at last frame, no interpolation
-            //$if(cast<float>(frame_a) >= cast<float>(frame_count) - 1.0f) {
             $if(frame_a >= frame_count - 1u) {
                 frame_b = frame_a;
             };
@@ -251,28 +244,23 @@ void VATMesh::_ensure_shader_registered(Device& device) noexcept {
                 return res;
             };
 
-            // Read positions
             Float3 pos_a = pos_frames.read(frame_a * vertex_count + i);
             Float3 pos_b = pos_frames.read(frame_b * vertex_count + i);
 
-            // Read normals
             Float3 norm_a = norm_frames.read(frame_a * vertex_count + i);
             Float3 norm_b = norm_frames.read(frame_b * vertex_count + i);
 
-            // Interpolate
             Float3 pos  = lerp(pos_a, pos_b, t);
             Float3 norm = safe_normalize(lerp(norm_a, norm_b, t));
           
             // Write to vertex buffer (preserve tangent + UV by reading existing).
-            // A2: layout-generic setters re-encode normal/tangent when the
-            // active GPU layout packs them (positions are fp32 everywhere).
+            // Layout-generic setters re-encode normal/tangent when the active GPU layout packs them (positions are fp32 everywhere).
             using GpuVert = util::ActiveVertex;
             Var<GpuVert> v = out_vertices.read(i);
             v.px = pos.x; v.py = pos.y; v.pz = pos.z;
             util::vertex_set_normal(v, norm);
 
             $if(update_tangent) {
-                // Recompute tangent from interpolated normal
                 Float3 up = ite(
                     abs(norm.y) < 0.999f,
                     luisa::compute::make_float3(0.f, 1.f, 0.f),
@@ -302,26 +290,28 @@ void VATMesh::build(newtype::core::Pipeline& pipeline, Stream& stream, uint mate
         return;
     }
 
-    // Register shared shader (idempotent)
     _ensure_shader_registered(_device);
 
     _shape_ids.clear();
     _shape_ids.reserve(_sequences.size());
+    _seq_slots.clear();
+    _seq_slots.reserve(_sequences.size());
 
     for (uint32_t i = 0; i < _sequences.size(); ++i) {
         auto& seq = _sequences[i];
 
-        // Compute tangents + fill initial vertices from first-frame CPU data
         _compute_tangents(seq);
 
-        // Upload frame data to GPU
         uint32_t total_verts = seq.frame_count * seq.vertex_count;
         seq.positions_gpu = _device.create_buffer<luisa::float3>(total_verts);
         seq.normals_gpu   = _device.create_buffer<luisa::float3>(total_verts);
         stream << seq.positions_gpu.copy_from(seq.positions.data())
                << seq.normals_gpu.copy_from  (seq.normals.data());
 
-        // Convert indices (uint32_t array) to Triangle array
+        // Expose the sequence positions to the G-buffer motion block through Geometry's VAT bindless registry. The slot is published per-instance via the user-params row (update()).
+        _seq_slots.push_back(
+            pipeline.geometry()->register_vat_positions(seq.positions_gpu, stream));
+
         uint32_t tri_count = seq.index_count / 3u;
         luisa::vector<compute::Triangle> triangles(tri_count);
         for (uint32_t t = 0; t < tri_count; ++t) {
@@ -332,8 +322,12 @@ void VATMesh::build(newtype::core::Pipeline& pipeline, Stream& stream, uint mate
             };
         }
 
-        // Create DeformableMesh
-        auto mesh = DeformableMesh::create(_device, /*requireDoubleBuffer=*/false, material_id);
+        // Create DeformableMesh. Pipelined deform (config pipeline.pipelinedDeform, playback-only): double-buffered + the one-frame-ahead back-build schedule — the BLAS build never sits between the scene-read-done gate and the head, at the cost of one frame of playback latency. Legacy path stays single-buffered (in-place interp + same-frame rebuild).
+        _pipelined_deform = pipeline.pipelinedDeformActive();
+        auto mesh = DeformableMesh::create(_device, /*requireDoubleBuffer=*/_pipelined_deform,
+                                           material_id);
+        if (_pipelined_deform)
+            mesh->setPipelined(true);
         mesh->set_data(
             luisa::span<const Vertex>(seq.initial_verts.data(), seq.initial_verts.size()),
             luisa::span<const compute::Triangle>(triangles.data(), triangles.size())
@@ -350,20 +344,23 @@ void VATMesh::build(newtype::core::Pipeline& pipeline, Stream& stream, uint mate
                  << " tris:"   << tri_count
                  << " frames:" << seq.frame_count << ")");
 
-        // free cpu data
         seq.positions.clear();
         seq.normals.clear();
         seq.initial_verts.clear();
         seq.indices.clear();
     }
 
-    // Hide all topologies except the first
     for (uint32_t i = 1; i < _shape_ids.size(); ++i) {
         pipeline.setShapeVisibility(_shape_ids[i], false);
     }
 
     _active = 0;
     _built = true;
+
+    // Fresh build: the first rendered pose has no predecessor — reset the
+    // dispatch latch (Geometry's prev = curr convention for object motion).
+    for (auto& d : _disp_hist) d = DispatchedPose{};
+    _frames_since_dispatch = 0u;
 }
 
 //==============================================================================
@@ -375,7 +372,6 @@ bool VATMesh::_compute_frame(uint& out_topo_idx,
     float total     = static_cast<float>(total_frames());
     float raw_frame = _frame;
    
-    // Apply play mode to get a [0, total) frame value
     float global_frame;
     if (total <= 0.f) {
         global_frame = 0.f;
@@ -407,7 +403,6 @@ bool VATMesh::_compute_frame(uint& out_topo_idx,
     if (global_frame >= total-1.f) 
         return false;
 
-    // Find active topology
     out_topo_idx = 0;
     for (uint32_t i = 0; i < _sequences.size(); ++i) {
         float seq_end = static_cast<float>(_sequences[i].frame_offset + _sequences[i].frame_count);
@@ -417,7 +412,6 @@ bool VATMesh::_compute_frame(uint& out_topo_idx,
         }
     }
 
-    // Local frame within active topology, clamped to valid range
     auto& seq = _sequences[out_topo_idx];
     out_local_frame = global_frame - static_cast<float>(seq.frame_offset);
     float max_frame = static_cast<float>(seq.frame_count) - 1.0f;
@@ -432,31 +426,50 @@ void VATMesh::update(newtype::core::Pipeline& pipeline, float dt) noexcept {
         _transform.clear_dirty();
     }
 
-    if (!_built || _sequences.empty() || !_playing || !_visible)
-        return;
+    // Every early-out below must still publish the prev-pose row (the G-buffer reads it EVERY frame for VAT pixels), so the dispatch paths record (dispatched, topo, local) and the latch tail below always runs.
+    bool  dispatched = false;
+    uint  topo_idx   = _active;
+    float local_frame = 0.0f;
 
-    // Accumulate frame
+    if (!_built || _sequences.empty() || !_playing || !_visible)
+        return _latch_and_publish_prev_pose(pipeline, dispatched, topo_idx, local_frame);
+
     _frame += dt * _fps * _speed;
 
-    // Determine active topology and fractional frame
-    uint topo_idx;
-    float local_frame;
-    if (!_compute_frame(topo_idx, local_frame)) return;
+    if (!_compute_frame(topo_idx, local_frame))
+        return _latch_and_publish_prev_pose(pipeline, dispatched, topo_idx, local_frame);
 
-    // Handle topology switch
     if (topo_idx != _active) {
         pipeline.setShapeVisibility(_shape_ids[_active], false);
         pipeline.setShapeVisibility(_shape_ids[topo_idx], true);
         _active = topo_idx;
     }
 
-    // Get active DeformableMesh
     auto* deformable = pipeline.getDeformable(_shape_ids[_active]);
-    if (!deformable) return;
+    if (!deformable)
+        return _latch_and_publish_prev_pose(pipeline, dispatched, topo_idx, local_frame);
 
     // Dispatch interpolation shader on compute stream (same queue as BLAS rebuild)
     auto& seq = _sequences[_active];
     auto& sm = newtype::core::ShaderManager::instance();
+
+    if (_pipelined_deform && deformable->pipelined()) {
+        // One-frame-ahead schedule: consume last frame's completed back build (front swap), interpolate THIS frame's pose into the outgoing front slot and rebuild its BLAS behind it. This whole dispatch runs after Pipeline::beginUpdate()'s scene-read-done wait, so it executes inside the previous frame's post-scene-read tail; Geometry consumes the swap (TLAS/bindless retarget + refit) when Pipeline::update polls the mesh below. Rendered poses lag the VAT clock by one frame.
+        auto& target = deformable->pipelined_dispatch_target();
+        pipeline.computeStream() << sm.shader(
+            gInterpolateShader,
+            target,
+            seq.positions_gpu,
+            seq.normals_gpu,
+            seq.vertex_count,
+            seq.frame_count,
+            glm::clamp(local_frame, 0.f, static_cast<float>(seq.frame_count) - 1.f),
+            _update_tangent
+        ).dispatch(seq.vertex_count);
+        deformable->dispatch_back_build(pipeline.computeStream());
+        dispatched = true;
+        return _latch_and_publish_prev_pose(pipeline, dispatched, topo_idx, local_frame);
+    }
 
     pipeline.computeStream() << sm.shader(
         gInterpolateShader,
@@ -471,6 +484,70 @@ void VATMesh::update(newtype::core::Pipeline& pipeline, float dt) noexcept {
 
     // Mark dirty so Geometry::update() rebuilds BLAS
     deformable->mark_buffer_dirty();
+    dispatched = true;
+    _latch_and_publish_prev_pose(pipeline, dispatched, topo_idx, local_frame);
+}
+
+void VATMesh::_latch_and_publish_prev_pose(newtype::core::Pipeline& pipeline,
+                                           bool dispatched, uint topo, float local) noexcept {
+    // The rendered pose only advanced if the PREVIOUS update also dispatched
+    // (a skipped update leaves the front slot / BLAS unchanged — the same
+    // pose renders twice, so prev must equal cur, not the older entry).
+    const bool prev_update_dispatched = (_frames_since_dispatch == 0u);
+    if (dispatched) {
+        _disp_hist[2] = _disp_hist[1];
+        _disp_hist[1] = _disp_hist[0];
+        _disp_hist[0] = DispatchedPose{true, topo, local};
+        _frames_since_dispatch = 0u;
+    } else {
+        ++_frames_since_dispatch;
+    }
+
+    if (_shape_ids.empty() || _seq_slots.size() != _shape_ids.size())
+        return;
+
+    // Which latch entries the CURRENT frame renders, per the deform
+    // pipeline's latency (DeformableMesh.h:88-95): legacy renders pose(N)
+    // dispatched this update; pipelined renders pose(N-1) dispatched LAST
+    // update.
+    const DispatchedPose& cur =
+        _pipelined_deform ? _disp_hist[1] : _disp_hist[0];
+    const DispatchedPose& prev =
+        _pipelined_deform ? _disp_hist[2] : _disp_hist[1];
+
+    if (!cur.valid) {
+        return; // nothing rendered yet — row stays zero (VAT gate off)
+    }
+    if (!prev.valid || prev.seq != cur.seq) {
+        // First rendered frame of this topology, or a topology switch: the
+        // previous pose lives in a different sequence — gate off for one
+        // frame (camera-only motion; the row's zero vertex_count gates the
+        // shader read off).
+        pipeline.setInstanceUserData(_shape_ids[cur.seq], 0u, luisa::make_float4(0.0f));
+        return;
+    }
+
+    float prev_local = prev.local;
+    if (!prev_update_dispatched) {
+        // Frozen updates repeated the rendered pose — prev = cur.
+        prev_local = cur.local;
+    } else if (glm::abs(cur.local - prev_local) > 5.0f) {
+        // >5-frame jump exceeds any legitimate per-update advance
+        // (fps·speed·dt <= 60·4·(1/30) = 4 frames at the UI caps): a UI
+        // scrub or reset(). Publish prev = current — one frame of zero VAT
+        // motion instead of a giant motion vector. Loop/pingpong seams stay
+        // honest (their per-update advance is bounded).
+        prev_local = cur.local;
+    }
+
+    // Row 0 = {seq_slot, vertex_count, prev_local_frame, frame_count}; the
+    // G-buffer's VAT gate is vertex_count != 0 (zero-filled placeholder
+    // rows for every non-VAT instance). Rows 1-3 stay free for callables.
+    pipeline.setInstanceUserData(_shape_ids[cur.seq], 0u,
+        luisa::make_float4(static_cast<float>(_seq_slots[cur.seq]),
+                           static_cast<float>(_sequences[cur.seq].vertex_count),
+                           prev_local,
+                           static_cast<float>(_sequences[cur.seq].frame_count)));
 }
 
 void VATMesh::reset() noexcept {
@@ -620,20 +697,17 @@ void VATMesh::drawUi() noexcept {
         float dur = total_duration();
         float cf = current_frame();
 
-        // Summary line
         ImGui::Text("Topo %u/%u  |  %.0f frames  |  %.2fs  |  frame %.1f",
             _active, topology_count(), tf, dur, cf);
 
         ImGui::DragFloat("Speed", &_speed, .1f, .1f, 4.f, "%.1f");
         ImGui::DragFloat("FPS", &_fps, 1.f, 1.f, 60.f, "%.1f");
 
-        // Play mode combo
         const char* mode_names[] = { "Clamp", "Loop", "PingPong" };
         int mode_idx = static_cast<int>(_play_mode);
         if (ImGui::Combo("Play Mode", &mode_idx, mode_names, 3))
             _play_mode = static_cast<VATPlayMode>(mode_idx);
 
-        // Frame scrubber
         ImGui::SliderFloat("Frame", &_frame, 0.f, tf, "%.1f");
         if (ImGui::Button("Reset")) reset();
 
@@ -655,4 +729,4 @@ void VATMesh::drawUi() noexcept {
     }
 }
 
-} // namespace newtype::scene
+}

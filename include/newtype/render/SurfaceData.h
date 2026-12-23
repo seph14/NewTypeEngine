@@ -34,7 +34,7 @@ struct SurfaceData {
     Float  metallic        {0.f};
     Float  ior             {1.5f};
     Float  albedo_alpha    {1.f};   // Resolved per-pixel opacity (albedo.w * texture.w)
-    Float  alphacut        {0.f};   // Alpha cutout threshold
+    Float  alphacut        {0.f};
     Float  ao              {1.f};
     Float  sheen           {0.f};
     Float  sheen_tint      {0.f};
@@ -107,7 +107,7 @@ struct SurfaceData {
     // Two-interface Fresnel terms, evaluated once in resolve_surface_layered and
     // forwarded to MaterialBSDF so evaluate/evaluate_split don't recompute.
     // coat_F12 = air→coat Fresnel (always populated when coat present).
-    // coat_F23 = coat→base Fresnel (only when NT_ENABLE_TWO_INTERFACE_FRESNEL).
+    // coat_F23 = coat→base Fresnel (0 for conductor bases — resolve_surface_layered).
     Float  coat_F12                 {0.f};
     Float  coat_F23                 {0.f};
 
@@ -125,6 +125,15 @@ struct SurfaceData {
     Float  ms_e_o                   {1.f};
     Float  ms_e_avg                 {1.f};
     Float3 ms_f_avg                 {0.f, 0.f, 0.f};
+
+    // --- Slot-0 specular energy gate (slot0_spec_gate, material sampling
+    // item 2) ---
+    // 1 = the SpecularMetal/dielectric-GGX lobe carries real energy and is
+    // evaluated (standard slot 0 / composed base slot 1); 0 = skipped — it
+    // is provably ~dark (e.g. Diffuse's baked ior=1: dielectric Fresnel is
+    // identically zero). Computed once at resolve time; default 1 keeps
+    // hand-built SurfaceDatas on the legacy always-evaluate path.
+    Float  spec_gate                {1.f};
 
     // --- Instance identity (track B2, docs/vertex-packing-instancing-plan.md) ---
     // TLAS instance row the surface was resolved from (0 = not populated /
@@ -156,7 +165,8 @@ struct SurfaceData {
     /// composed slot 4, the same slots the old $if zeroed).
     [[nodiscard]] LobeList make_lobe_list(Expr<bool> zero_hk_lobe) const noexcept {
         LobeList std_list = build_standard_lobe_list(
-            metallic, specular_trans, flatness, sheen, fabric, clearcoat, bsdf_type);
+            metallic, specular_trans, flatness, sheen, fabric, clearcoat,
+            bsdf_type, spec_gate);
         Expr<bool> is_composed = composed_lobe_list_count > 0u;
         return LobeList{
             {ite(is_composed, composed_lobe_list.weights[0], std_list.weights[0]),
@@ -186,11 +196,15 @@ struct SurfaceData {
 
     /// Assemble the MaterialBSDF view over this surface (plus an optional
     /// roughness override — see make_bsdf_roughened). t_rot is the same
-    /// anisotropy rotation the former precompute_tangent_rotation(ns) cached.
+    /// anisotropy rotation the former precompute_tangent_rotation(ns) cached;
+    /// alpha_val is spec_alpha_from on the roughness OVERRIDE parameter (the
+    /// floored value on the roughened path — M10 P1 hoist).
     [[nodiscard]] MaterialBSDF assemble_bsdf(LobeList const& lobes, Expr<float> roughness_over) const noexcept {
         Expr<luisa::float3> bitangent = cross(ns, tangent) * tangent_w;
         Expr<luisa::float3> t_rot = normalize(
             tangent * cos(anisotropic_rot) + bitangent * sin(anisotropic_rot));
+        Float2 alpha = spec_alpha_from(roughness_over, anisotropic);
+        Float3x3 tnb = make_orthonormal_basis_tangent(t_rot, tangent_w, ns);
         return MaterialBSDF{
             albedo, roughness_over, metallic, ior,
             sheen, sheen_tint,
@@ -204,13 +218,22 @@ struct SurfaceData {
             diffuse_trans, attenuation_distance,
             conductor_k,
             t_rot,
+            alpha,
+            tnb,
+            // P27g: per-call invariants (albedo-chroma tinted spec; the SSS
+            // Beer-Lambert tint).
+            (1.f - specular_tint) * make_float3(1.f)
+                + specular_tint * (albedo / max(dot(albedo, make_float3(0.2126f, 0.7152f, 0.0722f)), 1e-6f)),
+            albedo * exp(-attenuation / max(attenuation_distance, 1e-4f)),
             lobes,
             composed_lobe_list_count > 0u,
             coat_bsdf_type, coat_clearcoat_val, coat_clearcoat_gloss_val,
             coat_ior, coat_roughness, coat_attenuation, coat_ns,
+            make_orthonormal_basis_tangent(tangent, tangent_w, coat_ns),
             fuzz_albedo, fuzz_sheen_val, fuzz_sheen_tint_val, fuzz_sheen_roughness_val,
             coat_F12, coat_F23,
-            ms_e_o, ms_e_avg, ms_f_avg};
+            ms_e_o, ms_e_avg, ms_f_avg,
+            spec_gate};
     }
 
     /** @brief Construct a non-owning MaterialBSDF view over this surface. */
@@ -248,4 +271,4 @@ struct SurfaceData {
     }
 };
 
-} // namespace newtype::render
+}

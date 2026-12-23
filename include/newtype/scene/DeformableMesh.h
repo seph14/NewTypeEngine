@@ -1,6 +1,3 @@
-//
-// Created by Claude on 2026/03/24.
-//
 
 #pragma once
 
@@ -60,8 +57,6 @@ class DeformableMesh : public MeshShape {
 public:
     using Vertex = MeshShape::Vertex;
 
-    /// Deformation shader function signature
-    //using DeformationShader = Shader<1, Buffer<Vertex>, UInt, Float>;
 
 private:
     // Double buffering for zero-stall updates (separate from base MeshShape buffers)
@@ -79,6 +74,25 @@ private:
     // branch sees update(stream)==false and skips the TLAS/bindless refresh,
     // leaving them pointing at the previous frame's resources.
     bool _cpu_updated = false;
+    // W4 pipelined deform (gpu-streams-frame-pacing-plan): opt-in playback
+    // path. The producer (VATMesh) drives the schedule through
+    // pipelined_dispatch_target() + dispatch_back_build() each frame from its
+    // update() — which runs after Pipeline::beginUpdate()'s scene-read-done
+    // wait, so the writes execute inside the previous frame's post-scene-read
+    // tail:
+    //   frame N:   consume the slot built during frame N-1's tail (front
+    //              swap, reported to Geometry via update()), interpolate
+    //              frame N's pose into the OUTGOING front slot and build its
+    //              BLAS (that slot's last reader was frame N-1 — already
+    //              proven done by the scene gate).
+    //   frame N+1: renders the pose interpolated at frame N — one frame of
+    //              deformation latency; only the TLAS refit sits between the
+    //              scene gate and the head, never the interp + BLAS build.
+    // Requires double buffering (the written slot must not be the one the
+    // previous frame is still tracing).
+    bool _pipelined = false;
+    int  _pipelinedBuiltSlot = -1;  // slot whose BLAS build was dispatched, awaits consumption
+    bool _pipelinedSwapped = false; // a consume-swap happened since the last update() call
 
 public:
     DeformableMesh(Device &device, bool requireDoubleBuffer = true, uint material_id = 0) noexcept;
@@ -88,7 +102,6 @@ public:
         return luisa::make_unique<DeformableMesh>(device, requireDoubleBuffer, material_id);
     }
 
-    // Shape interface override
     [[nodiscard]] bool deformable() const noexcept override { return true; }
 
     /// Override: returns the current frame's animated vertex buffer (not the static original)
@@ -116,6 +129,29 @@ public:
 
     void build(luisa::compute::Stream& stream) noexcept override;
     void mark_buffer_dirty() { _need_upload = true; }
+
+    /// W4 opt-in: one-frame-ahead pipelined deform updates (playback /
+    /// cached deformation only — physics-solved meshes pay visible latency).
+    /// Composes with the double-buffer flag: requires requireDoubleBuffer,
+    /// otherwise ignored with a warning (the single-buffered mesh keeps the
+    /// legacy in-place rebuild path). Must be called before the first update.
+    void setPipelined(bool on) noexcept;
+    [[nodiscard]] bool pipelined() const noexcept { return _pipelined; }
+
+    /// W4 producer hooks (call in this order each animated frame, from an
+    /// update() that runs after Pipeline::beginUpdate): consumes last frame's
+    /// completed back build (front swap — Geometry retargets when update()
+    /// next reports true) and returns the vertex buffer to interpolate this
+    /// frame's pose into; dispatch_back_build() then rebuilds that slot's
+    /// BLAS on the same stream. Falls back to curr_vertex_buffer() when not
+    /// pipelined (legacy single-buffer producers are unaffected).
+    Buffer<GpuVertex>& pipelined_dispatch_target() noexcept;
+    void dispatch_back_build(Stream &stream) noexcept;
+
+    /// Also retires the double-buffered frame BLAS/vertex buffers (the base
+    /// implementation only covers the static triangle buffer — deformables
+    /// have no rest-pose vertex buffer).
+    void retireGpuResources() noexcept override;
     
     /**
      * @brief Update vertices and swap double buffers
@@ -150,15 +186,12 @@ public:
      */
     template<typename Fn>
     const Mesh* update_cpu(Fn &&cpu_deform_fn, Stream &stream, float time) noexcept {
-        // Apply CPU deformation to cache
         cpu_deform_fn(std::span<Vertex>(_vertices), time);
 
-        // Upload to next buffer and rebuild BLAS
         return _upload_and_rebuild(stream);
     }
 
 private:
-    // Upload vertex cache to GPU and rebuild BLAS
     const Mesh* _upload_and_rebuild(Stream &stream) noexcept;
 };
 
@@ -173,4 +206,4 @@ inline luisa::unique_ptr<DeformableMesh> make_deformable_mesh(
     return luisa::make_unique<DeformableMesh>(device, true, material_id);
 }
 
-} // namespace newtype::scene
+}

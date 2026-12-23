@@ -34,9 +34,7 @@ void fsr_message(uint32_t type, const wchar_t* message) {
 
 // DXCustomCmd wrapping one ffxDispatch(FFX_API_DISPATCH_DESC_TYPE_UPSCALE).
 // Usage declaration -> LuisaCompute inserts the D3D12 barriers; execute()
-// only records FSR's own commands on the already-barriered list. Pattern
-// from the LuisaCompute examples/extension/fsr3.cpp FSRCommand, ported to
-// the ffx_api dispatch-desc API (FidelityFX SDK 2.x).
+// only records FSR's own commands on the already-barriered list.
 class FsrUpscaleCommand final : public luisa::compute::DXCustomCmd {
     luisa::vector<ResourceUsage> _usages;
     PfnFfxDispatch _dispatch;
@@ -236,5 +234,5 @@ void Fsr31Backend::shutdown() {
     }
 }
 
-} // namespace upscal
-} // namespace newtype
+}
+}

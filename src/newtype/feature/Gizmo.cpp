@@ -9,6 +9,7 @@
 #include <luisa/dsl/sugar.h>
 
 #include "newtype/core/FeatureContext.h"
+#include "newtype/core/GpuGraveyard.h"
 #include "newtype/core/Pipeline.h"
 #include "newtype/core/Renderer.h"
 #include "newtype/util/Camera.h"
@@ -26,12 +27,12 @@ constexpr size_t kMaxPrims = 1u << 16;
 
 // 12 cube edges over the 8 corners bit-packed as x=bit0, y=bit1, z=bit2.
 constexpr uint kCubeEdges[12][2] = {
-    {0u, 1u}, {2u, 3u}, {4u, 5u}, {6u, 7u}, // along x
-    {0u, 2u}, {1u, 3u}, {4u, 6u}, {5u, 7u}, // along y
-    {0u, 4u}, {1u, 5u}, {2u, 6u}, {3u, 7u}, // along z
+    {0u, 1u}, {2u, 3u}, {4u, 5u}, {6u, 7u},
+    {0u, 2u}, {1u, 3u}, {4u, 6u}, {5u, 7u},
+    {0u, 4u}, {1u, 5u}, {2u, 6u}, {3u, 7u},
 };
 
-} // namespace
+}
 
 //==========================================================================
 // Gizmo (singleton handle)
@@ -161,7 +162,6 @@ void GizmoFeature::onExecute(Stream& stream, const core::FeatureContext& ctx) {
         float2 pb = pa;
         float hw = prim.size;
         if (prim.kind == Gizmo::State::Kind::DiscWorldRadius) {
-            // World radius → pixel radius via the view-space depth.
             hw = clamp(prim.size / clipA.w * (H * 0.5f) / halfTan, 1.f, 8192.f);
         } else {
             float4 clipB = cam.view_proj * make_float4(prim.b, 1.f);
@@ -178,6 +178,9 @@ void GizmoFeature::onExecute(Stream& stream, const core::FeatureContext& ctx) {
     if (_capacityFloat4 < float4Count) {
         // Grow with headroom so steady-state editor sessions stop reallocating.
         _capacityFloat4 = std::max(float4Count, 1024u);
+        // The previous (smaller) generation may still be sampled by the last
+        // queued gizmo dispatch — defer the free via the graveyard.
+        core::GpuGraveyard::instance().retire(std::move(_primBuffer));
         _primBuffer = core::Renderer::device().create_buffer<float4>(_capacityFloat4);
     }
     stream << _primBuffer.view(0u, float4Count).copy_from(data.data());
@@ -202,6 +205,7 @@ nlohmann::json GizmoFeature::toJson() const {
 
 void GizmoFeature::drawUi() {
     if (ImGui::CollapsingHeader("Gizmo (editor overlay)")) {
+        ImGui::ScopedId scpId("fGizmo");
         auto& gizmo = Gizmo::get();
         bool en = gizmo.enabled();
         if (ImGui::Checkbox("Enable", &en)) {
@@ -212,6 +216,6 @@ void GizmoFeature::drawUi() {
     }
 }
 
-} // namespace newtype::feature
+}
 
-#endif // NT_ENABLE_EDITOR
+#endif

@@ -31,23 +31,29 @@ using DenoisePreFilterType = Shader<2,
     Image<float>,      // 2: gbuf_depth
     Image<uint>,       // 3: gbuf_vis
     Image<float>,      // 4: gbuf_bary_motion (reads .xy() for barycentrics)
-    Image<float>,      // 5: gIn_Tiles (R8, sky-tile early out — perf R2 item 9)
+    Image<float>,      // 5: gIn_Tiles (R8, sky-tile early out)
     util::CameraData,  // 6: camera
-    Buffer<luisa::uint4>,           // 7: instance_buffer
-    Buffer<luisa::float4x4>,        // 8: instance_transform_buffer
-    Buffer<render::MaterialData>,   // 9: material_buffer
+    Buffer<luisa::uint4>,            // 7d: instance_buffer (direct)
+    Buffer<luisa::float4x4>,         // 7e: instance_transform_buffer (direct)
+    Buffer<render::MaterialData>,    // 7f: material_buffer (direct)
     BindlessArray,                   // 10: vertex_bindless
     BindlessArray                    // 11: tex_bindless (material textures)
 #if NT_ENABLE_PROCEDURAL
     , BindlessArray                    // 12: proc_bindless (instances, positions, indices, AABBs, normals)
 #endif
+#if NT_ENABLE_RAYCONES
+    , Image<float>                     // 13: gbuf_ray_cone (cone width at the pixel — demod/remod
+                                       //     must evaluate the same LOD the shade pass shaded)
+    , float                            // 14: tex_lod_bias (effective per-frame LOD bias, same
+                                       //     value the shade pass's fetches were biased by)
+#endif
 >;
 
 // ReLAX ClassifyTiles: 16x16 tile sky detection (groupshared reduction).
 // Denoising range rides as a direct scalar arg so the dispatch has no
-// constants-buffer dependency (it runs ahead of the setup CL — item 9).
+// constants-buffer dependency (it runs ahead of the setup CL).
 using RelaxClassifyTilesType = Shader<2,
-    Image<float>,      // 0: output tiles (1.0=sky tile)
+    Image<float>,      // 0: output tiles (1.0 = sky tile)
     Image<float>,      // 1: gIn_ViewZ (R32F)
     float              // 2: denoisingRange
 >;
@@ -55,11 +61,13 @@ using RelaxClassifyTilesType = Shader<2,
 // ReLAX Prepass: Poisson 8-tap spatial blur for noisy input (diffuse + specular)
 using RelaxPrepassType = Shader<2,
     Buffer<render::RelaxConstants>, // 0: constants
-    Image<float>,      // 1: io_Diff (RGBA16F, in/out)
-    Image<float>,      // 2: io_Spec (RGBA16F, in/out)
-    Image<float>,      // 3: gIn_Normal_Roughness (RGBA16F)
-    Image<float>,      // 4: gIn_ViewZ (R32F)
-    Image<float>      // 5: gIn_Tiles (R8)
+    Image<float>,      // 1: in_Diff (RGBA16F, raw noisy input, read-only)
+    Image<float>,      // 2: in_Spec (RGBA16F, raw noisy input, read-only)
+    Image<float>,      // 3: out_Diff (RGBA16F, filtered output)
+    Image<float>,      // 4: out_Spec (RGBA16F, filtered output)
+    Image<float>,      // 5: gIn_Normal_Roughness (RGBA16F)
+    Image<float>,      // 6: gIn_ViewZ (R32F)
+    Image<float>      // 7: gIn_Tiles (R8)
 >;
 
 // Raw specular hit-distance visualization (debug mode 21): grayscale .w ramp
@@ -69,70 +77,70 @@ using RelaxRawHitDistVizType = Shader<2,
     Image<float>       // 1: raw specular buffer (.w = hit distance)
 >;
 
-// ReLAX TemporalAccumulation: bilinear reprojection + dual-rate EMA (diffuse + specular)
-// (The former HitDistReconstruct pass — a 3x3 bilateral hit-dist blur feeding TA — was
-// removed with RC2: NRD's reconstruction is zero-fill for probabilistic holes and OFF
-// by default; TA now consumes the PrePass stochastic-min specular .w directly.)
+// ReLAX TemporalAccumulation: bilinear reprojection + dual-rate EMA (diffuse +
+// specular). TA consumes the PrePass stochastic-min specular .w directly.
 using RelaxTemporalAccumulationType = Shader<2,
     Buffer<render::RelaxConstants>, // 0: constants
     Image<float>,      // 1: gIn_ViewZ (R32F, current frame)
     Image<float>,      // 2: gIn_Normal_Roughness (RGBA16F, current frame)
     Image<float>,      // 3: gIn_Diff_Radiance_HitDist (RGBA16F, noisy input)
     Image<float>,      // 4: gbuf_bary_motion (reads .zw() for motion vectors)
-    Image<uint>,       // 5: gbuf_vis (is_point flag for motion vector masking)
-    Image<float>,      // 6: out_Diff (RGBA16F)
-    Image<float>,      // 7: out_DiffFast (RGBA16F)
-    Image<float>,      // 8: out_HistoryLength (R16F)
-    Image<float>,      // 9: out_Normal_Roughness (RGBA16F, for next frame)
-    Image<float>,      // 10: out_ViewZ (R32F, for next frame)
-    Image<float>,      // 11: gIn_Tiles (R8)
-    Image<float>,      // 12: gPrev_ViewZ (R32F, disocclusion check)
-    Image<float>,      // 13: gPrev_Normal_Roughness (RGBA16F, backface check)
-    Image<float>,      // 14: gPrev_DiffHistory (RGBA16F, weighted bilinear read)
-    Image<float>,      // 15: gPrev_DiffFastHistory (RGBA16F, weighted bilinear read)
-    Image<float>,      // 16: gPrev_HistoryLength (R16F, weighted bilinear read)
-    // Specular channels (17-24)
-    Image<float>,      // 17: gIn_Spec_Radiance_HitDist (RGBA16F, noisy specular; .w = PrePass stochastic min)
-    Image<float>,      // 18: out_Spec (RGBA16F)
-    Image<float>,      // 19: out_SpecFast (RGBA16F)
-    Image<float>,      // 20: gPrev_SpecHistory (RGBA16F)
-    Image<float>,      // 21: gPrev_SpecFastHistory (RGBA16F)
-    Image<float>,      // 22: gPrev_ViewZ2 (alias of 12, for spec disocclusion)
-    Image<float>,      // 23: gPrev_SpecHitDist (R32F, virtual motion)
-    Image<float>,      // 24: out_SpecHitDist (R32F, virtual motion)
-    // Split-kernel VMB prepass outputs (e55) — see _relaxSpecVmbPrepass.
+    Image<float>,      // 5: gIn_PrevViewZ (R32F, NRD 2.5D: producer-written prev-frame depth)
+    Image<uint>,       // 6: gbuf_vis (is_point flag for motion vector masking)
+    Image<float>,      // 7: out_Diff (RGBA16F)
+    Image<float>,      // 8: out_DiffFast (RGBA16F)
+    Image<float>,      // 9: out_HistoryLength (R16F)
+    Image<float>,      // 10: out_Normal_Roughness (RGBA16F, for next frame)
+    Image<float>,      // 11: out_ViewZ (R32F, for next frame)
+    Image<float>,      // 12: gIn_Tiles (R8)
+    Image<float>,      // 13: gPrev_ViewZ (R32F, disocclusion check)
+    Image<float>,      // 14: gPrev_Normal_Roughness (RGBA16F, backface check)
+    Image<float>,      // 15: gPrev_DiffHistory (RGBA16F, weighted bilinear read)
+    Image<float>,      // 16: gPrev_DiffFastHistory (RGBA16F, weighted bilinear read)
+    Image<float>,      // 17: gPrev_HistoryLength (R16F, weighted bilinear read)
+    // Specular channels (18-25)
+    Image<float>,      // 18: gIn_Spec_Radiance_HitDist (RGBA16F, noisy specular; .w = PrePass stochastic min)
+    Image<float>,      // 19: out_Spec (RGBA16F)
+    Image<float>,      // 20: out_SpecFast (RGBA16F)
+    Image<float>,      // 21: gPrev_SpecHistory (RGBA16F)
+    Image<float>,      // 22: gPrev_SpecFastHistory (RGBA16F)
+    Image<float>,      // 23: gPrev_ViewZ2 (alias of 13, for spec disocclusion)
+    Image<float>,      // 24: gPrev_SpecHitDist (R32F, virtual motion)
+    Image<float>,      // 25: out_SpecHitDist (R32F, virtual motion)
+    // Split-kernel VMB prepass outputs — see _relaxSpecVmbPrepass.
     // FetchA/B/C are only written/read for pixels whose VMB footprint test
     // passed; TA's def() defaults reproduce the not-found path bit-exactly
     // (virtualHistoryAmount = 0 zeroes the VMB side of every blend).
-    Image<float>,      // 25: vmbIn_Info   (uv.xy, curvature, |virtualWorldPos|)
-    Image<float>,      // 26: vmbIn_Info2  (found, domF, hitDist, prevRoughness)
-    Image<float>,      // 27: vmbIn_FetchA (prevSpecVirtual)
-    Image<float>,      // 28: vmbIn_FetchB (prevSpecFastVirtual.rgb, .w = fast hitT)
-    Image<float>      // 29: vmbIn_FetchC (prevNormalRoughnessVMBPacked.rgb, .w = prevReflectionHitTVMB)
+    Image<float>,      // 26: vmbIn_Info   (uv.xy, curvature, |virtualWorldPos|)
+    Image<float>,      // 27: vmbIn_Info2  (found, domF, hitDist, prevRoughness)
+    Image<float>,      // 28: vmbIn_FetchA (prevSpecVirtual)
+    Image<float>,      // 29: vmbIn_FetchB (prevSpecFastVirtual.rgb, .w = fast hitT)
+    Image<float>      // 30: vmbIn_FetchC (prevNormalRoughnessVMBPacked.rgb, .w = prevReflectionHitTVMB)
 >;
 
-// ReLAX Specular VMB prepass (e55): the virtual-motion production chain
+// ReLAX Specular VMB prepass: the virtual-motion production chain
 // (dominance/curvature/thin-lens offset/projection/tap validation/history
-// fetch) split out of the TA kernel. The TA kernel's compiled code computed
-// different values for the same variable at different use sites (see the
-// analysis doc, e49-e54); this small kernel compiles correctly and TA
-// consumes its outputs as plain textures.
+// fetch) split out of the TA kernel because the TA kernel's compiled code
+// computed different values for the same variable at different use sites;
+// this small kernel compiles correctly and TA consumes its outputs as plain
+// textures.
 using RelaxSpecVmbPrepassType = Shader<2,
     Buffer<render::RelaxConstants>, // 0: constants
     Image<float>,      // 1: gIn_ViewZ (R32F)
     Image<float>,      // 2: gIn_Normal_Roughness (RGBA16F)
     Image<float>,      // 3: gbuf_bary_motion (.zw = motion vectors)
-    Image<float>,      // 4: gIn_Spec (.w = PrePass stochastic-min hit dist)
-    Image<float>,      // 5: gPrev_SpecHistory (RGBA16F)
-    Image<float>,      // 6: gPrev_SpecFastHistory (RGBA16F)
-    Image<float>,      // 7: gPrev_SpecHitDist (R32F)
-    Image<float>,      // 8: gPrev_Normal_Roughness (RGBA16F)
-    Image<float>,      // 9: gPrev_ViewZ2 (R32F)
-    Image<float>,      // 10: gIn_Tiles (R8, sky-tile early out)
-    Image<float>,      // 11: out_Info   (uv.xy, curvature, |virtualWorldPos|) — always written
-    Image<float>,      // 12: out_Info2  (found, domF, hitDist, prevRoughness) — always written
-    Image<float>,      // 13: out_FetchA (prevSpecVirtual / mode-27 viz) — written only when found
-    Image<float>,      // 14: out_FetchB (prevSpecFastVirtual.rgb, .w) — written only when found
+    Image<float>,      // 4: gIn_PrevViewZ (R32F, NRD 2.5D: producer-written prev-frame depth)
+    Image<float>,      // 5: gIn_Spec (.w = PrePass stochastic-min hit dist)
+    Image<float>,      // 6: gPrev_SpecHistory (RGBA16F)
+    Image<float>,      // 7: gPrev_SpecFastHistory (RGBA16F)
+    Image<float>,      // 8: gPrev_SpecHitDist (R32F)
+    Image<float>,      // 9: gPrev_Normal_Roughness (RGBA16F)
+    Image<float>,      // 10: gPrev_ViewZ2 (R32F)
+    Image<float>,      // 11: gIn_Tiles (R8, sky-tile early out)
+    Image<float>,      // 12: out_Info   (uv.xy, curvature, |virtualWorldPos|) — always written
+    Image<float>,      // 13: out_Info2  (found, domF, hitDist, prevRoughness) — always written
+    Image<float>,      // 14: out_FetchA (prevSpecVirtual / mode-27 viz) — written only when found
+    Image<float>,      // 15: out_FetchB (prevSpecFastVirtual.rgb, .w) — written only when found
     Image<float>      // 15: out_FetchC (prevNormalRoughnessVMBPacked.rgb, .w = prevReflectionHitTVMB) — written only when found
 >;
 
@@ -155,7 +163,7 @@ using RelaxHistoryClampingType = Shader<2,
     Buffer<render::RelaxConstants>, // 0: constants
     Image<float>,      // 1: io_Diff (RGBA16F, in/out = main history)
     Image<float>,      // 2: io_DiffFast (RGBA16F, in/out = fast history)
-    Image<float>,      // 3: io_HistoryLength (R16F, in/out)
+    Image<float>,      // 3: gIn_HistoryLength (R16F, read-only here — P24c dropped the pass-through writeback; TA maintains the slot)
     Image<float>,      // 4: gIn_DiffNoisy (RGBA16F, original noisy input)
     Image<float>,      // 5: gIn_ViewZ (R32F, sky rejection)
     Image<float>,      // 6: gIn_Tiles (R8)
@@ -212,10 +220,13 @@ using RelaxAntiFireflyType = Shader<2,
 >;
 
 // ReLAX Motion Copy: unpacks packed motion from rasterDepth.G into gbufBaryMotion.zw
+// and forwards the raster prevViewZ (.z, NRD 2.5D channel) into gbufPrevViewZ
 using RelaxMotionCopyType = Shader<2,
-    Image<float>,      // 0: rasterDepth (FLOAT2, read packed motion from .y)
+    Image<float>,      // 0: rasterDepth (FLOAT3: .x linear depth, .y packed 16:16 motion, .z prevViewZ)
     Image<uint>,       // 1: gbufVis (read, check is_point flag)
-    Image<float>       // 2: gbufBaryMotion (HALF4, read-modify-write .zw with motion)
+    Image<float>,      // 2: gbufBaryMotion (HALF4, read-modify-write .zw with motion)
+    Image<float>,      // 3: gbufDepth (R32F, static-hypothesis fallback for .z==0 trail pixels)
+    Image<float>       // 4: gbufPrevViewZ (R32F, write)
 >;
 
 // Utility shaders used by denoiser internally
@@ -263,11 +274,10 @@ public:
     // Must be called after feature G-buffer modifications are complete.
     void renderPrefilter(CommandList& cmdlist, const FrameContext& ctx);
 
-    // --- ClassifyTiles (perf R2 item 9) ---
+    // --- ClassifyTiles ---
     // Dispatched with (and ahead of) the prefilter so prefilter's sky-tile
     // early-out sees THIS frame's classification — gbufDepth is final at the
-    // Pass 1.6 batch (post raster-merge wait). Previously ran inside render()
-    // and was one frame stale for the prefilter. render() re-dispatches as a
+    // Pass 1.6 batch (post raster-merge wait). render() re-dispatches as a
     // fallback when the prefilter batch did not run this frame.
     void renderClassifyTiles(CommandList& cmdlist, const FrameContext& ctx);
 
@@ -282,7 +292,7 @@ public:
     bool enabled() const noexcept { return _enabled; }
     void setEnabled(bool v) noexcept { _enabled = v; }
 
-    // --- Compile-time projection specialization (docs §9 perf investigation) ---
+    // --- Compile-time projection specialization ---
     // The projection-sensitive kernels bake this value as a C++ constant at
     // trace time, so the active projection's paths fold away in DXC — the
     // perspective build keeps the pre-projection instruction sequence. A
@@ -295,7 +305,6 @@ public:
 
     uint relaxFrameIdx() const noexcept { return _relaxFrameIdx; }
 
-    // Expose settings for UI
     render::RelaxSettings& settings() noexcept { return _relaxSettings; }
 
     // Debug state — always present (toJson/fromJson serialize it and callers
@@ -340,12 +349,12 @@ private:
 
     // --- ReLAX Persistent Resources (ping-pong) ---
     Buffer<render::RelaxConstants>  _relaxConstantsBuf;
-    // CPU staging (member so the pointer outlives CommandList submission —
-    // the upload now rides the setup CL instead of a direct stream <<).
+    // CPU staging (member so the pointer outlives CommandList submission;
+    // the upload rides the setup CL).
     render::RelaxConstants          _relaxConstantsCpu{};
-    // Non-perspective state rides ELEMENT 1 of _relaxConstantsBuf (§9 perf
-    // fix: keeps the kernel signatures — and thus the perspective shader
-    // hashes — identical to the pre-projection build). Aliased members:
+    // Non-perspective state rides ELEMENT 1 of _relaxConstantsBuf (keeps the
+    // kernel signatures — and thus the perspective shader hashes — stable
+    // across projection changes). Aliased members:
     // gFrustum{Right,Up,Forward} = raw camera basis (current frame),
     // gPrevFrustum* = previous frame, gCameraDelta.xy = (fisheye half-fov
     // rad, tan(fov/2)).
@@ -374,9 +383,12 @@ private:
     Image<float>  _relaxTiles;                // R8
     Image<float>  _relaxDiff[2];              // RGBA16F (ping-pong between passes)
     Image<float>  _relaxSpec[2];              // RGBA16F
-    Image<float>  _relaxDiffFast;             // RGBA16F
-    Image<float>  _relaxSpecFast;             // RGBA16F
-    Image<float>  _relaxHistoryLength;        // R16F
+    Image<float>  _relaxDiffPrepass;          // RGBA16F - prepass OUTPUT (filtered noisy input; ctx.accumBuffer stays raw)
+    Image<float>  _relaxSpecPrepass;          // RGBA16F - prepass OUTPUT
+    // Known residual race (accepted this wave): HistoryClamping's in-place
+    // tile statistics read the history images it also writes, so one tile's
+    // mean/sigma can mix pre- and post-clamp values - bounded
+    // nondeterminism; removing it costs two more HALF4 buffers.
 
     uint _relaxFrameIdx = 0u;
 
@@ -435,5 +447,5 @@ private:
     void compileUtility       (Device& device);
 };
 
-} // namespace core
-} // namespace newtype
+}
+}

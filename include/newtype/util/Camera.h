@@ -68,23 +68,23 @@ struct RoomFaceData {
 };
 
 struct CameraData {
-    ::luisa::float3 position;       // Camera eye point
-    ::luisa::float3 prev_position;  // Previous frame camera eye point (for virtual motion)
+    ::luisa::float3 position;
+    ::luisa::float3 prev_position;
     ::luisa::float3 front;          // View direction (normalized, pointing forward)
     ::luisa::float3 up;             // Up vector (normalized)
     ::luisa::float3 right;          // Right vector (normalized)
-    ::luisa::float3 prev_front;     // Previous frame view direction
-    ::luisa::float3 prev_up;        // Previous frame up vector
-    ::luisa::float3 prev_right;     // Previous frame right vector
+    ::luisa::float3 prev_front;
+    ::luisa::float3 prev_up;
+    ::luisa::float3 prev_right;
     float           fov;            // Vertical field of view in degrees
     float           aspect;         // Width / height aspect ratio
-    float           near_clip;      // Near clip plane distance
-    float           far_clip;       // Far clip plane distance
-    ::luisa::float4x4 view_proj;       // Current frame projection * view matrix
-    ::luisa::float4x4 prev_view_proj;  // Previous frame projection * view matrix
+    float           near_clip;
+    float           far_clip;
+    ::luisa::float4x4 view_proj;
+    ::luisa::float4x4 prev_view_proj;
     ::luisa::float2 jitter;             // Sub-pixel offset in NDC space (TAA)
-    ::luisa::float2 prev_jitter;        // Previous frame jitter (jitter-aware motion vectors)
-    // --- Non-perspective projection state (docs/non_perspective_camera_report.md) ---
+    ::luisa::float2 prev_jitter;
+    // --- Non-perspective projection state ---
     uint32_t        projection = 0u;   // CameraProjection (0 = perspective)
     uint32_t        face_count = 0u;   // active room-rig faces (max 6)
     float           fisheye_fov = 180.0f; // fisheye full-circle FOV in degrees
@@ -92,7 +92,7 @@ struct CameraData {
     RoomFaceData    faces[6];          // room-rig face table (first face_count entries)
 };
 
-} // namespace newtype::util
+}
 
 // Register RoomFaceData with LuisaCompute DSL (must be outside namespace,
 // before CameraData which embeds it by value).
@@ -110,14 +110,13 @@ LUISA_STRUCT(newtype::util::CameraData, position, prev_position, front, up, righ
     // non-perspective bodies only ever execute for non-perspective cameras.
     [[nodiscard]] auto generate_ray(::luisa::compute::Expr<::luisa::float2> p) const noexcept {
         // Function-local: this struct is also compiled in runtime-shader DLLs
-        // that carry no using-directive for luisa::compute (the historical
-        // body resolved everything through ADL alone).
+        // that carry no using-directive for luisa::compute.
         using namespace ::luisa::compute;
-        auto pj = p + jitter;  // apply sub-pixel jitter
+        auto pj = p + jitter;
         Float3 wi_world = def(make_float3(0.0f, 0.0f, 1.0f));
         Float3 ray_origin = def(position);
         $if (projection == 0u) {
-            // Perspective (pinhole) — original formula, kept verbatim
+            // Perspective (pinhole)
             auto fov_radians = radians(fov);
             auto half_tan = tan(0.5f * fov_radians);
             auto wi_local = make_float3(pj.x * aspect * half_tan, pj.y * half_tan, -1.0f);
@@ -278,9 +277,8 @@ LUISA_STRUCT(newtype::util::CameraData, position, prev_position, front, up, righ
                 // the pose), so the CURRENT face table applies to the prev
                 // pose too — only the origin differs. KNOWN LIMITATION: under
                 // pose rotation the previous frame's face table differed, so
-                // these MVs understate rig rotation; the room rig is
-                // offline-only this phase (accumulation resets on motion) and
-                // nothing consumes those MVs today.
+                // these MVs understate rig rotation; accumulation resets on
+                // motion and nothing consumes those MVs today.
                 $case (4u) {
                     $for (fi, 6u) {
                         $if (fi < face_count) {
@@ -312,8 +310,8 @@ LUISA_STRUCT(newtype::util::CameraData, position, prev_position, front, up, righ
 namespace newtype::util {
 
 //==============================================================================
-// Shared point-origin projection helpers (docs/non_perspective_camera_report.md
-// §5.4 — analytic direction evaluation). These mirror the non-perspective
+// Shared point-origin projection helpers — analytic direction evaluation.
+// These mirror the non-perspective
 // branch of CameraData::generate_ray / project and are called by the denoiser
 // reconstruction sites with the RAW camera basis hoisted from RelaxConstants.
 // Perspective (projection == 0) callers never reach them: every call site
@@ -418,7 +416,7 @@ struct RoomRigFaceConfig {
 
 // Room-rig layout: faces are packed into an atlas either as a horizontal
 // strip (1 row) or a grid (cols x rows), all faces at faceRes. Presets are
-// just prefilled face lists (docs/non_perspective_camera_report.md §5.2).
+// just prefilled face lists.
 struct RoomRigConfig {
     std::vector<RoomRigFaceConfig> faces;
     std::string layout = "strip";   // "strip" | "grid"
@@ -562,4 +560,4 @@ private:
         float far_clip = 100.0f);
 };
 
-} // namespace newtype
+}

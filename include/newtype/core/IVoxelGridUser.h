@@ -21,4 +21,4 @@ public:
     [[nodiscard]] virtual luisa::uint shadowDilation() const { return 0u; }
 };
 
-} // namespace newtype::core
+}

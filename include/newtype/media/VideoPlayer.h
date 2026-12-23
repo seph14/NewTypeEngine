@@ -118,7 +118,26 @@ public:
     [[nodiscard]] double current_time_sec() const noexcept;
 
     // The Luisa image — sample this from DX kernels via the bindless slot.
-    [[nodiscard]] luisa::compute::Image<float>& image() noexcept { return _bridge.image(); }
+    // This is the NTE-owned mip-chain image (docs/video-mipchain-plan.md D1),
+    // NOT the decoder's shared texture: decoder surfaces are single-level and
+    // rewritten every frame under the keyed mutex, so the chain lives in an
+    // image we own and is refreshed per publish (level 0 = bit-exact copy of
+    // the shared texture, deeper levels = GPU box filter). The shared texture
+    // is the level-0 source only; the bridge stays internal.
+    [[nodiscard]] luisa::compute::Image<float>& image() noexcept { return _chainImage; }
+
+    // Chain-refresh gate (D3): timeline event signaled on the render stream
+    // after each chain rebuild; the frame head waits the latest fence before
+    // its first dispatch so head-stream video readers never race the rebuild.
+    // Fence 0 = no build ever enqueued (callers skip the wait).
+    [[nodiscard]] luisa::compute::TimelineEvent const& chain_event() const noexcept { return _chainEvent; }
+    [[nodiscard]] uint64_t chain_fence() const noexcept { return _chainFence; }
+
+    // Debug (--video-mip-verify, video-mipchain-plan §4): one-shot blocking
+    // readback of level 0 and `level` from the current chain, compared
+    // against a CPU replica of the box kernel (decode -> 2x2 average ->
+    // encode -> BYTE4 quantize per level). Logs mean/max error + verdict.
+    bool verify_chain(uint32_t level) noexcept;
 
     // Bridge access — needed for per-frame acquire/release around Luisa work
     // if tighter sync than the natural render-thread ordering is required.
@@ -137,12 +156,32 @@ public:
     // clock (node position leads the speakers by one block + endpoint buffer).
     void set_audio_sync_offset(double sec) noexcept { _audioSyncOffsetSec = sec; }
     [[nodiscard]] double audio_sync_offset() const noexcept { return _audioSyncOffsetSec; }
-    // Debug: last audio block underflowed (producer couldn't keep up).
     [[nodiscard]] bool audio_starved() const noexcept;
 
 private:
     VideoDecoderD3D11 _decoder;
     VideoTextureBridge _bridge;
+
+    // ---- video mip chain (docs/video-mipchain-plan.md) ----
+    // NTE-owned BYTE4 chain refreshed at every publish site (D2): the shared
+    // texture is copied bit-exact into level 0, deeper levels box-filtered in
+    // linear light by _boxFilter (sRGB decode -> average -> encode; matches
+    // D3D GenerateMips-on-sRGB-view semantics — Phase 0 stores linear floats,
+    // BYTE4 storage forces the per-level encode). All refreshes enqueue on
+    // Renderer::stream() (FIFO behind the previous frame's tail) and signal
+    // _chainEvent — the render thread is the only caller (publish window /
+    // open / seek), so the fence needs no atomics.
+    luisa::compute::Image<float> _chainImage;
+    luisa::compute::TimelineEvent _chainEvent;
+    uint64_t           _chainFence = 0;
+    // 2x2 box, per-level: src = view(L-1) bound SRV, dst = view(L) bound UAV
+    // (the DX backend maps ImageView::level() to MostDetailedMip / MipSlice).
+    using VideoBoxFilterType =
+        luisa::compute::Shader<2, luisa::compute::Image<float>,
+                                  luisa::compute::Image<float>>;
+    VideoBoxFilterType _boxFilter;
+    void _enqueue_chain_refresh() noexcept;
+
     double            _lastWallTimeSec = -1.0;
     double            _mediaTimeSec    = 0.0;
     bool              _playing         = true;
@@ -210,7 +249,7 @@ private:
     // catch-up after hitches).
     double _smoothedSec = 0.0;
 
-    static constexpr double kVideoPrerollSec = 0.12; // video decode-ahead depth (clock-time)
+    static constexpr double kVideoPrerollSec = 0.12;
     static constexpr double kClockMaxLeadSec     = 0.002;
     static constexpr double kClockMaxLagSec      = 0.050;
 
@@ -255,10 +294,10 @@ private:
     static constexpr double kAudioRingSeconds      = 1.0;  // ring capacity (pow2-rounded)
     static constexpr double kAudioPrerollSeconds   = 0.40; // clock starts once this much is buffered
     static constexpr double kAudioHighWaterSeconds = 0.5;  // pump idles above this level
-    static constexpr double kAudioChunkSeconds     = 0.04; // per-read_next decode granularity
+    static constexpr double kAudioChunkSeconds     = 0.04;
 #endif
 };
 
-} // namespace newtype::media
+}
 
-#endif // NT_ENABLE_MEDIA_PLAYER
+#endif

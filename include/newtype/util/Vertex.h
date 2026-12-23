@@ -1,8 +1,4 @@
 #pragma once
-//
-// Created by Mike Smith on 2022/11/8.
-// Edited by Seph Li on 2026/03/23.
-//
 
 #pragma once
 
@@ -68,9 +64,8 @@ namespace newtype::util {
             return Vertex{ p.x, p.y, p.z, n.x, n.y, n.z,
                            t.x, t.y, t.z, t.w, uv.x, uv.y };
         };
-        // Layout-generic pack surface (A2): the fp32 layout IS the authoring
-        // type, so pack is the identity (pack_vertices' non-template
-        // if-constexpr needs both branches to parse).
+        // The fp32 layout IS the authoring type, so pack is the identity
+        // (pack_vertices' non-template if-constexpr needs both branches to parse).
         [[nodiscard]] static Vertex pack(const Vertex &v) noexcept { return v; }
         [[nodiscard]] static Vertex pack(luisa::float3 p, luisa::float3 n,
                                          luisa::float4 t, luisa::float2 uv) noexcept {
@@ -85,37 +80,21 @@ namespace newtype::util {
     static_assert(sizeof(Vertex) == 48u);
 
     //==========================================================================
-    // GPU packed vertex layout — 32 B (perf review R2 item 15)
-    //
-    // DORMANT (measured): the full engine switch to this layout measured
-    // -2.2..-2.5% fps on cornell (validation build, warm, 1440x1440, the
-    // only uncapped bench scene) — the per-read decode ALU (oct normal +
-    // 4x fp16 tangent per vertex) outweighs the 144->96 B fetch cut on
-    // L2-resident bench meshes. DI/G-Buffer alone DID improve (-1.2..-2.8%),
-    // so the fetch-side win is real; revisit for 4K / render-scale or
-    // out-of-L2 scenes, where bandwidth dominates ALU. Type + pack/unpack
-    // helpers stay for that revisit (the item-2 knob precedent); nothing
-    // consumes them today.
-    //
-    // The 48 B fp32 AoS Vertex remains the CPU authoring type (Physics, VAT,
-    // tests author plain fields) AND the GPU bindless/BLAS layout. Had this
-    // shipped, GpuVertex would have ridden the vertex buffers with:
-    //   - positions fp32 at offset 0 (the BLAS reads them there; a 32 B
-    //     stride is legal — D3D12 requires stride % component size == 0);
-    //   - UVs fp32 (texture filtering identical);
-    //   - the normal octahedral-encoded into one uint (~1e-5 angular);
-    //   - the tangent fp16-packed (xyz + handedness; +/-1 is fp16-exact).
+    // GPU packed vertex layout — 32 B. Positions fp32 at offset 0 (the BLAS
+    // reads them there; a 32 B stride is legal — D3D12 requires stride %
+    // component size == 0); UVs fp32 (texture filtering identical); the
+    // normal octahedral-encoded into one uint (~1e-5 angular); the tangent
+    // fp16-packed (xyz + handedness; +/-1 is fp16-exact).
     //==========================================================================
     struct GpuVertex {
         float    px, py, pz;   // fp32 positions (AS build reads offset 0)
         uint32_t oct_n;        // octahedral-encoded vertex normal
         uint32_t tan_xy;       // fp16(tx) | fp16(ty) << 16
         uint32_t tan_zw;       // fp16(tz) | fp16(tw) << 16
-        float    u, v;         // fp32 UV
+        float    u, v;
 
         [[nodiscard]] static GpuVertex pack(float3 p, float3 n,
                                             float4 t, float2 uv) noexcept;
-        // Convenience overload: pack an authoring Vertex verbatim.
         [[nodiscard]] static GpuVertex pack(const Vertex &v) noexcept {
             return pack(make_float3(v.px, v.py, v.pz),
                         make_float3(v.nx, v.ny, v.nz),
@@ -127,11 +106,10 @@ namespace newtype::util {
     static_assert(sizeof(GpuVertex) == 32u);
 
     //==========================================================================
-    // Cheap-decode packed layouts (track A2, docs/vertex-packing-instancing-
-    // plan.md §5). Same 32 B footprint as GpuVertex, but the normal/tangent
-    // decode is shift/mask/mad (~3-5 ops/component) instead of GpuVertex's
-    // software-fp16 chain (~15 ops/component) — targeting exactly the decode
-    // ALU that made item 15a lose. Selected compile-time via NT_VERTEX_LAYOUT
+    // Packed vertex layouts — same footprint family as GpuVertex (32 B;
+    // PackedVertex40 40 B), but the normal/tangent decode is shift/mask/mad
+    // (~3-5 ops/component) instead of GpuVertex's software-fp16 chain
+    // (~15 ops/component). Selected compile-time via NT_VERTEX_LAYOUT
     // (Config.h); `ActiveVertex` below is the single alias the whole engine
     // binds GPU buffers, reads, and writer kernels through — no per-mesh
     // divergence, no runtime branching.
@@ -142,8 +120,7 @@ namespace newtype::util {
     //                   with 2-bit handedness(4) + fp32 UV(8) + pad(4)
     //                   96 B/triangle (vs 144 fp32).
     //   PackedVertex40: pos(12) + snorm10x3 normal(4) + fp32 tangent(16) +
-    //                   fp32 UV(8) — the fallback rung if snorm tangents
-    //                   show in capture A/B.
+    //                   fp32 UV(8).
     // Decode does NOT renormalize: every consumer already normalizes after
     // barycentric interpolation (reconstruct_normal/tangent, PassGI/PassSSS
     // inline reads). UVs stay fp32 (tiling UVs exceed [0,1]).
@@ -152,8 +129,8 @@ namespace newtype::util {
         float    px, py, pz;   // fp32 positions (AS build reads offset 0)
         uint32_t nrm;          // snorm10x3 vertex normal (2-bit w unused)
         uint32_t tan;          // snorm10x3 tangent.xyz, w2 = handedness (1 = negative)
-        float    u, v;         // fp32 UV
-        uint32_t pad;          // structure padding, zero
+        float    u, v;
+        uint32_t pad;
 
         [[nodiscard]] static PackedVertex32 pack(float3 p, float3 n,
                                                  float4 t, float2 uv) noexcept;
@@ -167,9 +144,9 @@ namespace newtype::util {
     struct PackedVertex40 {
         float    px, py, pz;   // fp32 positions (AS build reads offset 0)
         uint32_t nrm;          // snorm10x3 vertex normal (2-bit w unused)
-        float    tx, ty, tz;   // fp32 tangent
+        float    tx, ty, tz;
         float    tw;           // bitangent handedness (-1 or +1)
-        float    u, v;         // fp32 UV
+        float    u, v;
 
         [[nodiscard]] static PackedVertex40 pack(float3 p, float3 n,
                                                  float4 t, float2 uv) noexcept;
@@ -194,7 +171,7 @@ namespace newtype::util {
     }
     [[nodiscard]] inline float3 snorm10x3_unpack_host(uint32_t code) noexcept {
         auto d = [](uint32_t c10) noexcept {
-            auto s = static_cast<int32_t>(c10 << 22u) >> 22;   // sign-extend
+            auto s = static_cast<int32_t>(c10 << 22u) >> 22;
             return static_cast<float>(s) * (1.f / 511.f);
         };
         return float3{d(code), d(code >> 10u), d(code >> 20u)};
@@ -232,8 +209,6 @@ namespace newtype::util {
     inline constexpr bool kVertexLayoutPacked =
         NT_VERTEX_LAYOUT == 1 || NT_VERTEX_LAYOUT == 2;
 
-    /// Stage CPU-authored vertices into the active GPU layout (identity at
-    /// fp32 — the vector copies through; packed layouts encode per vertex).
     [[nodiscard]] inline std::vector<ActiveVertex> pack_vertices(
         std::span<const Vertex> verts) noexcept {
         if constexpr (std::same_as<ActiveVertex, Vertex>) {
@@ -246,10 +221,6 @@ namespace newtype::util {
         }
     }
 
-    /// Upload CPU-authored vertices into an ActiveVertex GPU buffer.
-    /// Zero-overhead identity at fp32 (direct copy_from); pack-staged for
-    /// the packed layouts. Single upload path for static meshes, deformable
-    /// CPU updates, and legacy util::Mesh.
     inline void upload_vertex_buffer(luisa::compute::Buffer<ActiveVertex> &buffer,
                                      std::span<const Vertex> verts,
                                      luisa::compute::Stream &stream) noexcept {
@@ -262,8 +233,7 @@ namespace newtype::util {
     }
 
 
-    // Host fp16 pack (round-to-nearest-even) — transcription of the GPU
-    // pack_half below; used by GpuVertex::pack on the CPU upload path.
+    // Host fp16 pack (round-to-nearest-even) — transcription of the GPU pack_half below.
     [[nodiscard]] inline uint16_t pack_f16_host(float value) noexcept {
         uint32_t bits = std::bit_cast<uint32_t>(value);
         uint32_t sign = (bits >> 16u) & 0x8000u;
@@ -294,10 +264,9 @@ namespace newtype::util {
         return static_cast<uint16_t>(sign | result);
     }
 
-    // Host twin of the DSL oct_encode (same sentinel + rounding): normalize
-    // (zero-length -> +Z sentinel), octahedral map, two clamped 16-bit
-    // fixed-point components. std::nearbyint is round-to-nearest-even under
-    // the default FP mode, matching HLSL round().
+    // Host twin of the DSL oct_encode (same sentinel + rounding).
+    // std::nearbyint is round-to-nearest-even under the default FP mode,
+    // matching HLSL round().
     [[nodiscard]] inline uint oct_encode_host(float3 n_in) noexcept {
         bool zero = n_in.x == 0.f && n_in.y == 0.f && n_in.z == 0.f;
         float3 n = zero ? float3{0.f, 0.f, 1.f}
@@ -331,21 +300,20 @@ namespace newtype::util {
     }
 
     //==========================================================================
-    // Import-time weld (perf review 2026-09 item 15 follow-up, track A1)
-    //
-    // Merges vertices whose 12 floats are BIT-IDENTICAL — the duplicates
-    // indexed importers emit at attribute-index seams (same position, normal,
-    // tangent AND uv, split only because the source format indexed them
-    // separately). First-occurrence order is preserved and merged values are
-    // untouched, so rendering is bit-identical by construction while the
-    // vertex buffer (and BLAS) shrinks. Returns the number of removed
-    // vertices; `triangles` elements need mutable i0/i1/i2 members.
+    // Import-time weld: merges vertices whose 12 floats are BIT-IDENTICAL —
+    // the duplicates indexed importers emit at attribute-index seams (same
+    // position, normal, tangent AND uv, split only because the source format
+    // indexed them separately). First-occurrence order is preserved and
+    // merged values are untouched, so rendering is bit-identical by
+    // construction while the vertex buffer (and BLAS) shrinks. Returns the
+    // number of removed vertices; `triangles` elements need mutable i0/i1/i2
+    // members.
     //==========================================================================
     namespace weld_detail {
         struct VertexBitsHash {
             size_t operator()(const Vertex &v) const noexcept {
                 const auto *b = reinterpret_cast<const unsigned char *>(&v);
-                size_t h = 1469598103934665603ull;   // FNV-1a 64
+                size_t h = 1469598103934665603ull;
                 for (size_t i = 0; i < sizeof(Vertex); ++i) {
                     h ^= b[i];
                     h *= 1099511628211ull;
@@ -360,7 +328,7 @@ namespace newtype::util {
                 return std::memcmp(&a, &b, sizeof(Vertex)) == 0;
             }
         };
-    }// namespace weld_detail
+    }
 
     template<typename VertexContainer, typename TriangleContainer>
     inline size_t weld_vertices(VertexContainer &vertices,
@@ -390,9 +358,8 @@ namespace newtype::util {
         return removed;
     }
 
-}// namespace luisa::render
+}
 
-// GPU-side fp16 conversions for GpuVertex (round-to-nearest-even, exact).
 // Layering note: duplicated from render/Sharc.h's sharc_pack_f16 /
 // sharc_unpack_f16 (util cannot include render; Sharc's copies stay put —
 // they are parity-harness-covered and must not silently change).
@@ -448,13 +415,9 @@ namespace newtype::util {
         return pack_half(v.x) | (pack_half(v.y) << 16u);
     }
 
-    //==========================================================================
-    // snorm 10-10-10-2 GPU codecs (host twins above; track A2). Decode is
+    // snorm 10-10-10-2 GPU codecs (host twins above). Decode is
     // shift-sign-extend-multiply (~3-4 ops/component); encode is one round +
-    // clamp + pack. Used by the LUISA_STRUCT accessors below (readers) and
-    // the vertex_set_* writer helpers (VAT/Physics per-frame re-encode — a
-    // few ops, unlike the fp16 RNE chain that helped kill item 15a).
-    //==========================================================================
+    // clamp + pack.
     [[nodiscard]] inline UInt snorm10x3_pack(Expr<float3> v, Expr<uint> w2) noexcept {
         auto q = [](Expr<float> c) noexcept {
             return cast<UInt>(cast<Int>(round(clamp(c, -1.f, 1.f) * 511.f))) & 0x3FFu;
@@ -496,7 +459,7 @@ namespace newtype::util {
             v.tx = t.x;  v.ty = t.y;  v.tz = t.z;  v.tw = w;
         }
     }
-}// namespace newtype::util
+}
 
 // clang-format off
 LUISA_STRUCT(newtype::util::GpuVertex, px, py, pz, oct_n, tan_xy, tan_zw, u, v) {
@@ -511,9 +474,9 @@ LUISA_STRUCT(newtype::util::GpuVertex, px, py, pz, oct_n, tan_xy, tan_zw, u, v) 
     [[nodiscard]] auto uv() const noexcept { return luisa::compute::make_float2(u, v); }
 };
 
-// Track A2 packed layouts (snorm10 codecs — see the types above). Accessors
-// mirror util::Vertex so every reader (Shading.h reconstructors, PassGI/SSS
-// raw reads) is layout-agnostic; decode does NOT renormalize.
+// Packed layouts (snorm10 codecs). Accessors mirror
+// util::Vertex so every reader (Shading.h reconstructors, PassGI/SSS raw
+// reads) is layout-agnostic; decode does NOT renormalize.
 LUISA_STRUCT(newtype::util::PackedVertex32, px, py, pz, nrm, tan, u, v, pad) {
     [[nodiscard]] auto position() const noexcept { return luisa::compute::make_float3(px, py, pz); }
     [[nodiscard]] auto normal() const noexcept { return newtype::util::snorm10x3_unpack(nrm); }

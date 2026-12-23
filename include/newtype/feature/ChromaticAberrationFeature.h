@@ -4,18 +4,37 @@
 
 namespace newtype::feature {
 
-// Radial chromatic aberration on the post-bloom HDR render target.
-// Per-channel offset along the direction from a user-tunable UV focus point.
-// Samples are jittered across frames for temporal smoothing.
+// Physics-based chromatic aberration on the post-bloom HDR render target.
+//
+// Models a virtual compound lens whose glass follows the engine's Cauchy/Abbe
+// dispersion convention (BSDF.h dispersed_ior_wavelength — the same closed
+// form the path tracer uses for dispersive refraction). Each wavelength sees
+// a different focal length f(λ) = f_d·(n_d−1)/(n(λ)−1), which produces the
+// two physical CA components:
+//  - lateral: first-order transverse color — fractional image scale error
+//    f(λ)/f_d − 1 applied along the field vector from the optical axis
+//    (grows linearly with field height, independent of focus);
+//  - axial: longitudinal color — per-wavelength image distance vs the sensor
+//    plane, differenced against the d-line so the common defocus (DoF's job)
+//    cancels and only the differential fringe remains. Zero-mean around the
+//    focus plane, sign-flipped in front of it.
+// Object distance per pixel comes from the G-buffer (view-space metric depth).
+// A spectral gather (sampleCount taps across 460–630 nm) with bilinear taps
+// turns the continuous offset sweep into the color fringe.
 class ChromaticAberrationFeature : public core::IFeature {
 public:
     using ShaderType = luisa::compute::Shader<2,
         luisa::compute::Image<float>,   // 0: output (renderTarget, in-place via temp)
         luisa::compute::Image<float>,   // 1: input  (temp copy of renderTarget)
-        float,                          // 2: strength (max pixel offset at unit dir length)
-        luisa::float2,                  // 3: center (UV focus point)
-        luisa::uint,                    // 4: sampleCount
-        luisa::uint                     // 5: frameCount (jitter seed)
+        luisa::compute::Image<float>,   // 2: G-buffer depth (R32F, view-space metric)
+        float,                          // 3: camera vertical FOV (degrees)
+        float,                          // 4: abbe number V (lower = stronger dispersion)
+        float,                          // 5: lateral strength multiplier
+        float,                          // 6: axial strength multiplier
+        float,                          // 7: focus distance (world units)
+        float,                          // 8: aperture diameter (m, scales axial fringe)
+        luisa::float2,                  // 9: optical axis center (UV)
+        luisa::uint                     // 10: spectral sample count
     >;
 
     [[nodiscard]] core::FeaturePoint point() const override {
@@ -29,10 +48,13 @@ public:
     void load(const nlohmann::json& file) override;
     [[nodiscard]] nlohmann::json toJson() const override;
 
-    // Parameters
-    float  strength    = 0.5f;                  // max pixel offset at unit distance from center
-    uint   sampleCount = 3u;                    // radial gather count per channel (≥1)
-    luisa::float2 center {0.5f, 0.5f};          // UV-space focus point; default = screen center
+    float  abbe            = 30.0f;    // Abbe number V of the virtual lens (5–100; flint ~30, crown ~60)
+    float  lateralStrength = 1.0f;     // artistic multiplier on the lateral component (1 = physical)
+    float  axialStrength   = 1.0f;     // artistic multiplier on the axial component (1 = physical)
+    float  focusDistance   = 5.0f;     // world-space focus plane (axial CA is zero-mean around it)
+    float  aperture        = 0.01f;    // aperture diameter in meters (scales the axial fringe)
+    uint   sampleCount     = 6u;       // spectral taps across 460–630 nm (≥1)
+    luisa::float2 center {0.5f, 0.5f}; // optical axis in UV; default = screen center
 
 private:
     ShaderType _shader;
@@ -40,4 +62,4 @@ private:
     bool _compiled = false;
 };
 
-} // namespace newtype::feature
+}

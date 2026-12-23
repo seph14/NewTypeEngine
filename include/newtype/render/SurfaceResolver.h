@@ -42,7 +42,6 @@ public:
         Float2 screen_uv, Float3 wo, Float time,
         const BindlessVar& tex_bindless,
         UInt screen_w, UInt screen_h) const noexcept {
-        // Identity: do nothing
     }
 };
 
@@ -83,4 +82,4 @@ public:
 /// Polymorphic container type for surface resolvers.
 using SurfaceResolverPoly = Polymorphic<SurfaceResolver>;
 
-} // namespace newtype::render
+}

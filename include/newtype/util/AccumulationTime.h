@@ -32,16 +32,16 @@ inline float clampSmoothedFps(float rawFps) noexcept {
     return std::clamp(rawFps, 15.0f, 240.0f);
 }
 
-// RTXDI-canonical: maxAccumulatedFrameNum = min( accumulationTime * fps + 0.5, 63 )
+// RTXDI-canonical maxAccumulatedFrameNum.
 inline uint32_t computeAccumulatedFrames(float accumulationTimeSec, float fps) noexcept {
     float f = accumulationTimeSec * fps + 0.5f;
     f = std::clamp(f, 0.0f, 63.0f);
     return static_cast<uint32_t>(f);
 }
 
-// RTXDI-canonical: maxFastAccumulatedFrameNum = max( slow / 6, 2 )
+// RTXDI-canonical maxFastAccumulatedFrameNum.
 inline uint32_t computeFastAccumulatedFrames(uint32_t slow) noexcept {
     return std::max(slow / 6u, 2u);
 }
 
-} // namespace newtype::util
+}

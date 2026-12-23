@@ -2,6 +2,7 @@
 #include "newtype/core/FeatureContext.h"
 #include "newtype/core/Pipeline.h"
 #include "newtype/core/Renderer.h"
+#include "newtype/core/GpuGraveyard.h"
 #include "newtype/util/Profiler.h"
 #include "cinder/CinderImGui.h"
 
@@ -14,8 +15,6 @@ namespace newtype::feature {
     using namespace luisa::compute;
 
 void BloomFeature::onInit(Device& device) {
-    // === Bright pass: full-res input (FLOAT4) → 1/2-res mips[0] (HALF4) ===
-    // 2x2 box downsample + Karis-style smoothstep threshold on Rec.709 luminance.
     auto bright_kernel = Kernel2D([&](
         ImageFloat output, ImageFloat input,
         Float threshold, Float knee
@@ -140,7 +139,6 @@ void BloomFeature::onInit(Device& device) {
         UInt2 out_size = dispatch_size().xy();
         $if(coord.x >= out_size.x | coord.y >= out_size.y) { $return(); };
 
-        // Higher mip size is ceil(out_size / 2). We compute hp = coord / 2 then tap 3x3 around it.
         UInt2 h_size = (out_size + 1u) / 2u;
         UInt2 h_max = h_size - 1u;
         Int2 hp = make_int2(cast<int>(coord.x) / 2, cast<int>(coord.y) / 2);
@@ -181,7 +179,6 @@ void BloomFeature::onInit(Device& device) {
         UInt2 bloom_size = out_size / 2u;
         Int2 bloom_max = make_int2(cast<int>(bloom_size.x) - 1, cast<int>(bloom_size.y) - 1);
 
-        // Map full-res pixel to bloom-space (centered): full_coord / 2 - 0.5
         Float2 bf = (make_float2(coord) - 0.5f) * 0.5f;
         Int2 b0 = make_int2(cast<int>(floor(bf.x)), cast<int>(floor(bf.y)));
         Float2 f = luisa::compute::fract(bf);
@@ -223,6 +220,10 @@ void BloomFeature::onResize(Device& device, uint width, uint height) {
     }
     _effectiveMips = max(max_mips, 1u);
 
+    // The old mip chain is still bound by this frame's queued bloom passes —
+    // retire before dropping the vector.
+    for (auto& mip : _mips)
+        core::GpuGraveyard::instance().retire(std::move(mip));
     _mips.clear();
     for (uint i = 0u; i < _effectiveMips; ++i) {
         uint w = max(1u, width >> (i + 1u));
@@ -238,13 +239,10 @@ void BloomFeature::onExecute(Stream& stream, const core::FeatureContext& ctx) {
     auto& profiler = util::Profiler::instance(); 
     auto cl = CommandList::create();
 
-    // Pass 1: Bright pass — full-res render target → mips[0] (1/2-res)
     float knee = std::max(threshold * 0.5f, 1e-3f);
     cl << _bright(_mips[0], ctx.renderTarget, threshold, knee)
                   .dispatch(_mips[0].size().x, _mips[0].size().y);
 
-    // Pass 2: Downsample chain — first pass uses Karis luminance-weighted rejection
-    // to kill PT fireflies on direct-visible lights; subsequent passes use plain binomial.
     for (uint i = 1u; i < _effectiveMips; ++i) {
         auto& dst = _mips[i];
         if (i == 1u) {
@@ -256,7 +254,6 @@ void BloomFeature::onExecute(Stream& stream, const core::FeatureContext& ctx) {
         }
     }
 
-    // Pass 3: Upsample chain (mips[N-1] folds back into mips[0])
     float lerp_factor = std::clamp(radius, 0.0f, 1.0f);
     for (uint i = _effectiveMips - 1u; i >= 1u; --i) {
         auto& dst = _mips[i - 1u];
@@ -264,7 +261,6 @@ void BloomFeature::onExecute(Stream& stream, const core::FeatureContext& ctx) {
               .dispatch(dst.size().x, dst.size().y);
     }
 
-    // Pass 4: Composite — additive blend to render target
     profiler.set_pass("PostEffects/Bloom");
     cl << _composite(ctx.renderTarget, _mips[0], strength)
           .dispatch(ctx.width(), ctx.height());
@@ -303,7 +299,6 @@ void BloomFeature::drawUi() {
             int mips = static_cast<int>(mipLevels);
             if (ImGui::SliderInt("Mips", &mips, 1, 8)) {
                 mipLevels = static_cast<uint>(mips);
-                // Re-trigger mip rebuild on next resize; or rebuild immediately if dimensions known.
                 if (_fullW > 0u && _fullH > 0u) {
                     onResize(core::Renderer::device(), _fullW, _fullH);
                 }
@@ -312,4 +307,4 @@ void BloomFeature::drawUi() {
     }
 }
 
-} // namespace newtype::feature
+}

@@ -17,6 +17,9 @@
     <!-- LuisaCompute Paths -->
     <LuisaComputeRoot>..\..\LuisaCompute</LuisaComputeRoot>
     <LuisaComputeInclude>$(LuisaComputeRoot)\include</LuisaComputeInclude>
+    <!-- New in LuisaCompute 2026-10 stable merge: include/luisa/core/stl/map.h
+         publicly includes <fc/btree.h> from the bundled BTree ext. -->
+    <LuisaComputeBTree>$(LuisaComputeRoot)\src\ext\BTree\include</LuisaComputeBTree>
     <LuisaComputeSpdlog>$(LuisaComputeRoot)\src\ext\spdlog\include</LuisaComputeSpdlog>
     <LuisaComputeXxHash>$(LuisaComputeRoot)\src\ext\xxHash</LuisaComputeXxHash>
     <LuisaComputeMagicEnum>$(LuisaComputeRoot)\src\ext\magic_enum\include</LuisaComputeMagicEnum>
@@ -70,18 +73,14 @@
     <FidelityFXBin>$(FidelityFXRoot)\bin</FidelityFXBin>
 
     <!-- NVIDIA DLSS SDK — git submodule of the upstream NVIDIA/DLSS repo
-         (pinned to tag v310.9.1). Same stub libs the vendored subset used,
-         at the upstream layout: stub import libs in lib/Windows_x86_64/x64
-         (nvsdk_ngx_d.lib = /MD release, nvsdk_ngx_d_dbg.lib = /MDd debug;
-         the _s static-CRT variants are not used), feature-provider DLLs in
-         lib/Windows_x86_64/dev, copied next to the exe by the post-build
-         event and discovered by the driver-side NGX core.
-         Headers + the nvsdk_ngx_d[_dbg].lib stubs at compile/link time (the _d
-         variants bind the dynamic CRT /MD //MDd; the _s static-CRT lib is not
-         vendored); the feature DLLs (nvngx_dlss.dll / nvngx_dlssd.dll) are
-         copied next to the exe by a post-build event and discovered by the
-         driver-side NGX core. Anchored at this sheet's own directory like
-         FidelityFX above. -->
+         (pinned to tag v310.9.1). Headers + the nvsdk_ngx_d[_dbg].lib stubs at
+         compile/link time (the _d variants bind the dynamic CRT /MD //MDd; the
+         _s static-CRT lib is not used); the feature DLLs (nvngx_dlss.dll /
+         nvngx_dlssd.dll) are copied next to the exe by a post-build event and
+         discovered by the driver-side NGX core. Anchored at this sheet's own
+         directory like FidelityFX above; stub import libs live in
+         lib/Windows_x86_64/x64 at the upstream layout, feature DLLs in
+         lib/Windows_x86_64/dev. -->
     <DlssRoot>$(MSBuildThisFileDirectory)..\external\NVIDIA\DLSS</DlssRoot>
     <DlssInclude>$(DlssRoot)\include</DlssInclude>
     <DlssLibDebug>$(DlssRoot)\lib\Windows_x86_64\x64\nvsdk_ngx_d_dbg.lib</DlssLibDebug>

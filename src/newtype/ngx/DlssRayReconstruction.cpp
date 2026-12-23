@@ -230,5 +230,5 @@ void DlssRrDenoiser::shutdown() {
     }
 }
 
-} // namespace ngx
-} // namespace newtype
+}
+}

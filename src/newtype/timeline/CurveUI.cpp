@@ -103,12 +103,9 @@ int Bezier(const char* label, float P[]) {
 
     ImVec2 cursor = GetCursorScreenPos();
     ImRect bb(cursor, cursor + Canvas);
-    //ItemSize(bb);
     
-    // Use ImHashStr for ID generation instead of Window->GetID
     ImGuiID id = ImHashStr(label);
     
-    // Create invisible button for interaction (bypasses ItemAdd)
     InvisibleButton(label, Canvas);
     
     if (IsItemHovered())
@@ -189,4 +186,4 @@ int Bezier(const char* label, float P[]) {
     return changed;
 }
 
-} // namespace ImGui
+}

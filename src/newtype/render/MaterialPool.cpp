@@ -1,6 +1,8 @@
 #include "newtype/render/MaterialPool.h"
 #include "newtype/render/TextureConverter.h"
 #include "newtype/render/MaterialSimilarity.h"
+#include "newtype/core/GpuGraveyard.h"
+#include "newtype/util/Profiler.h"
 #include <algorithm>
 #include <bit>
 #include "newtype/util/UiHelper.h"
@@ -13,6 +15,14 @@ namespace newtype::render {
 
 using namespace luisa;
 using namespace luisa::compute;
+
+namespace {
+// Dispersion dead-zone snap, shared by create + update: the field is a raw Abbe V and dispersed_ior() floors max(abbe, 5), so values in (0, 5) render identically to 5 — the strongest art-direction dispersion, whose mid-radius channel deviation (~4.7 deg at 45 deg incidence) legitimately images much brighter background content and reads as a white/opaque sphere. A typed small value almost always means "some dispersion" (normalized-slider intuition), so it snaps to V=20: strong gem glass, fringes clearly visible, content displacement bounded. Explicit Abbe values >= 5 (including the V=8/16/26 validation row) are untouched, and the extreme V=5 look stays reachable by typing 5. The snap range must stay (0, 5) for exactly that reason — do not widen it.
+void snap_material_dispersion(MaterialData& d) noexcept {
+    if (d.dispersion > 0.f && d.dispersion < 5.f)
+        d.dispersion = 20.f;
+}
+}
 
 //==============================================================================
 // MaterialPool - Construction/Destruction
@@ -29,7 +39,6 @@ MaterialPool::MaterialPool(Device& device, uint maxMaterials, uint maxTextures)
         maxMaterials = kMaxMaterials;
     }
 
-    // Create GPU resources
     mMaterialBuffer = device.create_buffer<MaterialData>(maxMaterials);
     mSimKeyBuffer   = device.create_buffer<luisa::float3>(maxMaterials);
     mTextureBindless = device.create_bindless_array(maxTextures);
@@ -45,10 +54,7 @@ MaterialPool::MaterialPool(Device& device, uint maxMaterials, uint maxTextures)
         luisa::float4(0.0f));
     mTextureBindless.emplace_on_update(kResolverParamsBindlessSlot, mResolverParams);
 
-    // Per-instance params placeholder at reserved slot 1 (track B2):
-    // zero-filled so a callable that reads it before any authoring sees
-    // deterministic zeros; grown to the full instance count on the first
-    // uploadInstanceParams. Textures start at slot 2.
+    // Per-instance params placeholder at reserved slot 1: zero-filled so a callable that reads it before any authoring sees deterministic zeros; grown to the full instance count on the first uploadInstanceParams. Textures start at slot 2.
     mInstanceParams = device.create_buffer<luisa::float4>(
         kInstanceParamsDefaultRows * kInstanceParamsPerInstance);
     mInstanceParamsCapacityRows = kInstanceParamsDefaultRows;
@@ -59,16 +65,14 @@ MaterialPool::MaterialPool(Device& device, uint maxMaterials, uint maxTextures)
 
     mNextTextureSlot = kInstanceParamsBindlessSlot + 1u;
 
-    // Create built-in materials using factory functions
     MaterialData defaultData = make_diffuse(
         luisa::make_float3(0.8f, 0.8f, 0.8f), 0.5f);
     mDefaultMaterialIndex = createMaterial("__default__", defaultData);
 
     MaterialData errorData = make_diffuse(
-        luisa::make_float3(1.0f, 0.0f, 1.0f), 0.5f);  // Magenta
+        luisa::make_float3(1.0f, 0.0f, 1.0f), 0.5f);
     mErrorMaterialIndex = createMaterial("__error__", errorData);
 
-    // Initial upload
     rebuild(mStream);
 }
 
@@ -132,26 +136,30 @@ uint MaterialPool::createMaterial(
     const std::string& name,
     const MaterialData& data,
     MaterialTextures&& textures,
-    const TextureCompressionSettings& compression) {
+    const TextureCompressionSettings& compression,
+    luisa::compute::Stream* uploadStream) {
 
-    // Check capacity
     if (mMaterials.size() >= kMaxMaterials) {
         CI_LOG_E("MaterialPool full (" << kMaxMaterials << "), cannot create '" << name << "'");
         return mErrorMaterialIndex;
     }
 
-    // Check for duplicate name
     if (hasMaterial(name)) {
         CI_LOG_W("Material '" << name << "' already exists, returning existing index");
         return getIndex(name);
     }
+
+    // All texture GPU work (compress + upload + bindless registration) must
+    // stay on one queue — the stream the textures will be sampled on when
+    // provided; the pool stream otherwise (legacy path).
+    Stream& texStream = uploadStream ? *uploadStream : mStream;
 
     if (compression.enableCompression) {
         auto tryCompress = [&](Image<float>& tex, bool shouldCompress, PixelStorage format) {
             // compressTexture self-guards (>= 4x4, block-aligned, HALF4/FLOAT4);
             // pre-filtering 1x1 defaults here just avoids skip-log spam.
             if (shouldCompress && tex.valid() && tex.size().x >= 4u && tex.size().y >= 4u) {
-                auto compressed = TextureConverter::compressTexture(tex, mDevice, mStream, format);
+                auto compressed = TextureConverter::compressTexture(tex, mDevice, texStream, format);
                 if (compressed.valid()) {
                     tex = std::move(compressed);
                 }
@@ -164,22 +172,19 @@ uint MaterialPool::createMaterial(
         tryCompress(textures.emissive, compression.compressEmissive, PixelStorage::BC6);
     }
 
-    // Create material
     auto material = std::make_unique<Material>();
     material->name = name;
     material->data = data;
+    snap_material_dispersion(material->data);
     material->textures = std::move(textures);
     material->poolIndex = static_cast<uint>(mMaterials.size());
 
-    // Upload textures to GPU
-    uploadMaterialTextures(*material, mStream);
+    uploadMaterialTextures(*material, texStream);
 
-    // Add to pool
     uint index = material->poolIndex;
     mMaterials.push_back(std::move(material));
     mNameToIndex[name] = index;
 
-    // Mark for upload
     markDirty(index);
 
     CI_LOG_V("Created material '" << name << "' with index " << index
@@ -207,22 +212,23 @@ uint MaterialPool::createMaterialFromFolder(
     const std::string& name,
     const std::filesystem::path& textureFolder,
     const MaterialData& baseData,
-    const TextureCompressionSettings& compression) {
+    const TextureCompressionSettings& compression,
+    luisa::compute::Stream* uploadStream) {
 
-    // Load textures using MaterialTextureLoader
     MaterialTextureLoader loader(mDevice);
-    auto textures = loader.loadMaterial(textureFolder, name, compression);
+    auto textures = loader.loadMaterial(textureFolder, name, compression, uploadStream);
 
-    // Use base data, texture loader will set texture indices
+    // Keep texture indices unset until uploadMaterialTextures assigns real
+    // packed bindless slots for each valid loaded image.
     MaterialData data = baseData;
-    data.albedoTexIdx = textures.albedoIdx;
-    data.normalTexIdx = textures.normalIdx;
-    data.rmaTexIdx = textures.rmaIdx;
-    data.emissiveTexIdx = textures.emissiveIdx;
+    data.albedoTexIdx   = -1;
+    data.normalTexIdx   = -1;
+    data.rmaTexIdx      = -1;
+    data.emissiveTexIdx = -1;
 
     CI_LOG_D("Loaded material '" << name << "' from " << textureFolder);
 
-    return createMaterial(name, data, std::move(textures));
+    return createMaterial(name, data, std::move(textures), compression, uploadStream);
 }
 
 uint MaterialPool::cloneMaterial(
@@ -238,7 +244,6 @@ uint MaterialPool::cloneMaterial(
     const auto& source = getMaterial(sourceIndex);
     MaterialData data = source.data;
 
-    // Apply modifications
     if (modifications) {
         data = *modifications;
         // Preserve texture indices from source if not specified
@@ -308,7 +313,8 @@ bool MaterialPool::hasMaterial(uint index) const {
 // Material Update
 //==============================================================================
 
-void MaterialPool::updateMaterialData(uint index, const MaterialData& data) {
+void MaterialPool::updateMaterialData(uint index, const MaterialData& data,
+                                      bool resetAccumulation) {
     if (!hasMaterial(index)) {
         CI_LOG_E("Cannot update material: index " << index << " not found");
         return;
@@ -316,14 +322,19 @@ void MaterialPool::updateMaterialData(uint index, const MaterialData& data) {
 
     auto& mat = mMaterials[index];
 
+    // Dispersion dead-zone snap (see snap_material_dispersion above): applied
+    // to a local copy so the equality check compares against the effective
+    // value — a UI-typed "1" vs stored 0 reads as a change to 20.
+    MaterialData d = data;
+    snap_material_dispersion(d);
+
     // Skip if no field changed — avoids spurious markDirty, GPU upload,
     // and (critically) mLightsNeedRebuild from the emission-change check below.
-    if (material_data_equal(mat->data, data)) return;
+    if (material_data_equal(mat->data, d)) return;
 
-    // check emissive
     if (!mLightsNeedRebuild && any(mat->data.emission > .0f)) {
-        bool isEmissive = any(data.emission > 0.f);
-        bool emissionChanged = any(mat->data.emission != data.emission);
+        bool isEmissive = any(d.emission > 0.f);
+        bool emissionChanged = any(mat->data.emission != d.emission);
         if (emissionChanged && isEmissive)
             mLightsNeedRebuild = true;
     }
@@ -331,15 +342,18 @@ void MaterialPool::updateMaterialData(uint index, const MaterialData& data) {
     // Capture structural change before mutating mat->data — these fields drive
     // Geometry::_has_visible_glass / _has_transparent_shadow_casters, but the UI
     // path doesn't go through Geometry's setters, so flag for Pipeline to bridge.
-    auto typeChanged    = (mat->data.type != data.type) ||
-                          (mat->data.bsdf_type_override != data.bsdf_type_override);
-    auto alphacutCross  = (mat->data.alphacut > 0.f) != (data.alphacut > 0.f);
+    auto typeChanged    = (mat->data.type != d.type) ||
+                          (mat->data.bsdf_type_override != d.bsdf_type_override);
+    auto alphacutCross  = (mat->data.alphacut > 0.f) != (d.alphacut > 0.f);
 
-    mat->data = data;
+    mat->data = d;
     markDirty(index);
 
     if (typeChanged || alphacutCross)
         mStructureDirty = true;
+
+    // Composed-frame averages (progressive accumulator, glass gather history) must not mix pre-edit and post-edit frames. Narrower than mAccumResetCb on purpose: ReLAX / ReSTIR / SHARC keep converging so parameter dragging doesn't flicker. Opt-out: emission-only light steps may pass false to keep converging (stale-history risk is power-mismatch ghosting, judged per consumer).
+    if (resetAccumulation && mMaterialEditCb) mMaterialEditCb();
 
     CI_LOG_V("Updated material data for index " << index);
 }
@@ -351,8 +365,23 @@ void MaterialPool::updateMaterialTextures(uint index, MaterialTextures&& texture
     }
 
     auto& material    = *mMaterials[index];
+    // The move-assign destroys the OLD images, and the LC DX backend frees
+    // host-side on destroy: without a graveyard retire the descriptor (and
+    // any in-flight read) keeps referencing freed storage. Slots are reused
+    // (see assignTex), so emplace_on_update re-points the same descriptor
+    // GPU-side, ordered on the update() stream.
+    core::GpuGraveyard::instance().retire(std::move(material.textures.albedo));
+    core::GpuGraveyard::instance().retire(std::move(material.textures.normal));
+    core::GpuGraveyard::instance().retire(std::move(material.textures.rma));
+    core::GpuGraveyard::instance().retire(std::move(material.textures.emissive));
+    core::GpuGraveyard::instance().retire(std::move(material.textures.iridescence));
     material.textures = std::move(textures);
-    uploadMaterialTextures(material, mStream);
+    // NO upload here: uploadMaterialTextures enqueues stream work + a host
+    // synchronize on mStream, unordered against the render stream. The
+    // upload rides MaterialPool::update(stream) - Pipeline::beginFrame calls
+    // it on _computeStream behind _signalGeomUpdate, so the write is ordered
+    // against this frame's reads.
+    mDirtyTextureMaterials.push_back(index);
     markDirty(index);
 
     CI_LOG_V("Updated material textures for '" << material.name << "'");
@@ -362,18 +391,23 @@ void MaterialPool::updateMaterialTextures(uint index, MaterialTextures&& texture
 // GPU Synchronization
 //==============================================================================
 
-void MaterialPool::update(Stream& stream) {
-    if (mDirtyMaterials.empty() && !mNeedsRebuild && !mResolverParamsDirty)
-        return;
+bool MaterialPool::update(Stream& stream) {
+    if (mDirtyMaterials.empty() && mDirtyTextureMaterials.empty() &&
+        !mNeedsRebuild && !mResolverParamsDirty)
+        return false;
+
+    // P19a row name: everything below commits on the caller's stream; StatsExt
+    // consumes one name per commit, so this labels the first upload of the
+    // flush (subsequent commits in the same flush export as "Unknown").
+    util::Profiler::instance().set_pass("Update/Materials");
 
     if (mNeedsRebuild) {
         rebuild(stream);
         // rebuild() doesn't touch the resolver params — fall through so a
         // pending params upload still flushes this frame.
-        if (!mResolverParamsDirty) return;
+        if (!mResolverParamsDirty) return true;
     }
 
-    // Sort and merge consecutive dirty indices into batched ranges
     std::sort(mDirtyMaterials.begin(), mDirtyMaterials.end());
 
     size_t i = 0u;
@@ -381,7 +415,6 @@ void MaterialPool::update(Stream& stream) {
         uint rangeStart = mDirtyMaterials[i];
         uint rangeEnd = rangeStart;
 
-        // Extend while next dirty index is consecutive
         while (i + 1 < mDirtyMaterials.size() && mDirtyMaterials[i + 1] == rangeEnd + 1u) {
             rangeEnd = mDirtyMaterials[++i];
         }
@@ -402,7 +435,23 @@ void MaterialPool::update(Stream& stream) {
         i++;
     }
 
+    // Texture swaps: re-upload the swapped-in images and re-point their
+    // bindless slots (same stream as the material-data rows, so shaders see
+    // both atomically after _geomUpdateEvent).
+    for (uint texIdx : mDirtyTextureMaterials) {
+        if (hasMaterial(texIdx))
+            uploadMaterialTextures(*mMaterials[texIdx], stream, /*syncAfter=*/false, /*reuseSlots=*/true);
+    }
+    mDirtyTextureMaterials.clear();
+
     stream << mTextureBindless.update();
+    // Emission edits ride the same dirty list: snapshot the flushed ids while
+    // the lights-rebuild flag is set so Pipeline::update can route to
+    // LightSampler::update_emissions (partial refresh) instead of the full
+    // update_weights rescan.
+    if (mLightsNeedRebuild)
+        mLightsDirtyMaterials.insert(mLightsDirtyMaterials.end(),
+                                     mDirtyMaterials.begin(), mDirtyMaterials.end());
     mDirtyMaterials.clear();
 
     // Resolver params: contents-only upload when dirty (binding is fixed at
@@ -412,6 +461,7 @@ void MaterialPool::update(Stream& stream) {
         stream << mResolverParams.copy_from(mResolverParamShadow.data());
         mResolverParamsDirty = false;
     }
+    return true;
 }
 
 void MaterialPool::rebuild(Stream& stream) {
@@ -431,12 +481,16 @@ void MaterialPool::rebuild(Stream& stream) {
            << mSimKeyBuffer.copy_from(allKeys.data())
            << mTextureBindless.update();
 
+    // Full pool rebuild re-uploads every material — don't pretend the partial
+    // path knows what changed; drop the collected ids so the flag-set-but-
+    // empty case routes to the full update_weights refresh.
     mDirtyMaterials.clear();
+    mLightsDirtyMaterials.clear();
     mNeedsRebuild = false;
 }
 
 //==============================================================================
-// Resolver Runtime Params (docs/resolver_params_abi_plan.md)
+// Resolver Runtime Params" (divider lines L493/L495 unchanged)
 //==============================================================================
 
 void MaterialPool::_packResolverParamShadow(uint idx, const ResolverParamEntry& entry) {
@@ -581,17 +635,16 @@ void MaterialPool::uploadInstanceParams(
     }
     uint neededRows = static_cast<uint>(rows.size()) / kInstanceParamsPerInstance;
     if (neededRows > mInstanceParamsCapacityRows) {
-        // Grow (power-of-two, at least the default) and rebind at the reserved
-        // slot on THIS stream — the rebind must be visible before this frame's
-        // shader reads, so the bindless update rides the same command stream
-        // as the contents upload (MaterialPool::update's texture-bindless
-        // flush on mStream would be a queue too late and cross-stream).
+        // Grow (power-of-two, at least the default) and rebind at the reserved slot. The rebind commit is SERIALIZED on the pool's own stream with a full synchronize before the contents upload: a cross-stream mTextureBindless.update() racing another issuer's update() (boot texture registrations, pool rebuild) could leave the slot-1 descriptor torn/stale. The sync also guarantees the rebind is complete before this frame's reads. Dead code under the default 65536-row pre-size; correct if a scene ever outgrows it.
         mInstanceParamsCapacityRows = std::max(kInstanceParamsDefaultRows,
             std::bit_ceil(neededRows));
+        // Old buffer is read by the previous frame's dispatches — defer its
+        // free through the graveyard instead of destroying it in place.
+        core::GpuGraveyard::instance().retire(std::move(mInstanceParams));
         mInstanceParams = mDevice.create_buffer<luisa::float4>(
             mInstanceParamsCapacityRows * kInstanceParamsPerInstance);
         mTextureBindless.emplace_on_update(kInstanceParamsBindlessSlot, mInstanceParams);
-        stream << mTextureBindless.update();
+        mStream << mTextureBindless.update() << synchronize();
     }
     stream << mInstanceParams.view(0u, static_cast<uint>(rows.size()))
                  .copy_from(rows.data());
@@ -624,15 +677,36 @@ float MaterialPool::resolverParamValue(
 // Internal Helpers
 //==============================================================================
 
-void MaterialPool::uploadMaterialTextures(Material& material, Stream& stream) {
+void MaterialPool::uploadMaterialTextures(Material& material, Stream& stream,
+                                          bool syncAfter, bool reuseSlots) {
     auto& data      = material.data;
     auto& textures  = material.textures;
 
     auto assignTex = [&](const Image<float>& tex, int& idx, const char* texName) {
         if (tex.valid()) {
-            idx = static_cast<int>(mNextTextureSlot++);
-            mTextureBindless.emplace_on_update(idx, tex, Sampler::linear_linear_mirror());
-            CI_LOG_V("  - " << texName << " texture assigned slot " << idx);
+            // Reuse the material's existing slot only on in-place texture swaps:
+            // a fresh mNextTextureSlot++ per update would leak a slot per swap
+            // AND leave the OLD slot's descriptor pointing at the retired image
+            // until the array is rebuilt. New materials always allocate fresh
+            // slots. bits 0..15 of the packed idx are the raw bindless slot
+            // (TextureConverter pack layout).
+            uint slot = (reuseSlots && idx >= 0) ? (static_cast<uint>(idx) & 0xFFFFu)
+                                                 : mNextTextureSlot++;
+            if (slot >= mNextTextureSlot) mNextTextureSlot = slot + 1u;
+            mTextureBindless.emplace_on_update(slot, tex, Sampler::linear_linear_mirror());
+#if NT_ENABLE_RAYCONES
+            // Pack the slot together with its mip metadata so shaders can
+            // select cone LODs without GetDimensions (RayCones.h layout).
+            // A 1-level texture packs mipLevels=1 -> the LOD clamp lands at
+            // mip 0, preserving legacy behavior for placeholder/external
+            // images without chains.
+            auto sz = tex.size();
+            idx = TextureConverter::pack_texture_slot(
+                slot, tex.mip_levels(), sz.x, sz.y);
+#else
+            idx = static_cast<int>(slot);
+#endif
+            CI_LOG_V("  - " << texName << " texture assigned slot " << slot);
         }
     };
 
@@ -642,8 +716,9 @@ void MaterialPool::uploadMaterialTextures(Material& material, Stream& stream) {
     assignTex(textures.emissive, data.emissiveTexIdx, "emissive");
     assignTex(textures.iridescence, data.iridescenceTexIdx, "iridescence");
 
-    stream << mTextureBindless.update()
-           << synchronize();
+    stream << mTextureBindless.update();
+    if (syncAfter)
+        stream << synchronize();
 }
 
 uint MaterialPool::register_external_image(Image<float> const& image, Sampler sampler) {
@@ -651,8 +726,21 @@ uint MaterialPool::register_external_image(Image<float> const& image, Sampler sa
     // Mirrors the per-texture assignment pattern in uploadMaterialTextures.
     uint slot = mNextTextureSlot++;
     mTextureBindless.emplace_on_update(slot, image, sampler);
+#if NT_ENABLE_RAYCONES
+    // Pack mip metadata like uploadMaterialTextures; external images
+    // usually have no chain (video frames, splash renders) and pack
+    // mipLevels=1 -> consumers clamp to mip 0 exactly as before. The
+    // returned packed value flows into MaterialData texture-index fields
+    // opaquely (the -1 sentinel and >= 0 checks are unaffected).
+    auto sz = image.size();
+    uint packed = TextureConverter::pack_texture_slot(
+        slot, image.mip_levels(), sz.x, sz.y);
+    CI_LOG_D("External image registered at bindless slot " << slot);
+    return packed;
+#else
     CI_LOG_D("External image registered at bindless slot " << slot);
     return slot;
+#endif
 }
 
 void MaterialPool::markDirty(uint index) {
@@ -730,7 +818,7 @@ static void resetMaterialForType(MaterialData& data, MaterialType newType) {
     data = fresh;
 }
 
-} // anonymous namespace
+}
 
 void MaterialPool::drawUi() {
     if (!ImGui::CollapsingHeader("Materials"))
@@ -738,12 +826,7 @@ void MaterialPool::drawUi() {
 
     ImGui::Text("Count: %u / %u", count(), kMaxMaterials);
 
-    // Callable-driven glass blending authoring preset (docs/glass_blend_plan.md,
-    // docs/custom_material_callables.md): a custom-type material classified as
-    // Dielectric (bsdf_type_override=3) so the PSR glass branch runs; the
-    // per-pixel blend fraction comes from the resolver's SurfaceData.glass_blend
-    // (e.g. the DLL glass_blend_resolver example). Register the resolver BEFORE
-    // buildScene() — the dispatch tag must match this material's type.
+    // Callable-driven glass blending authoring preset: a custom-type material classified as Dielectric (bsdf_type_override=3) so the PSR glass branch runs; the per-pixel blend fraction comes from the resolver's SurfaceData.glass_blend (e.g. the DLL glass_blend_resolver example). Register the resolver BEFORE buildScene() — the dispatch tag must match this material's type.
     if (ImGui::Button("Add Blendable Glass")) {
         MaterialData d = make_dielectric();
         d.albedo              = luisa::float4{0.85f, 0.45f, 0.15f, 1.0f}; // diffuse-side color
@@ -755,11 +838,7 @@ void MaterialPool::drawUi() {
         createMaterial(name, d);
     }
 
-    // Resolver runtime params (docs/resolver_params_abi_plan.md): live tuning
-    // sliders for callables that registered descriptors (ABI v2). Values are
-    // host-side; update() uploads the 2KB buffer when dirty — no shader
-    // recompile. Accum reset fires on slider COMMIT only (matches material-edit
-    // semantics); the live drag preview intentionally keeps converging history.
+    // Resolver runtime params: live tuning sliders for callables that registered descriptors (ABI v2). Values are host-side; update() uploads the 2KB buffer when dirty — no shader recompile. Accum reset fires on slider COMMIT only (matches material-edit semantics); the live drag preview intentionally keeps converging history.
     if (!mResolverParamNames.empty() && ImGui::CollapsingHeader("Resolver Params")) {
         for (const auto& callable : mResolverParamNames) {
             const auto* descs = resolverParamDescs(callable);
@@ -796,7 +875,6 @@ void MaterialPool::drawUi() {
         // the GPU upload. Working on a copy lets the comparison see the diff.
         MaterialData data = mat.data;
 
-        // Build header label with stable ID
         char label[128];
         snprintf(label, sizeof(label), "[%u] %s (%s)###mat_%u",
                  i, mat.name.c_str(), getMaterialTypeName(data.type), i);
@@ -805,10 +883,9 @@ void MaterialPool::drawUi() {
             continue;
 
         bool dirty = false;
-        auto emissionBefore = data.emission;  // snapshot before UI modifies it
+        auto emissionBefore = data.emission;
         ImGui::PushID(static_cast<int>(i));
 
-        // --- Texture status (read-only) ---
         ImGui::Text("Textures:");
         ImGui::Indent();
         ImGui::Text("Albedo:    %s", data.albedoTexIdx >= 0 ? "assigned" : "none");
@@ -856,7 +933,6 @@ void MaterialPool::drawUi() {
             dirty = true;
         }
 
-        // --- Type-specific parameters ---
         switch (static_cast<MaterialType>(mattype)) {
 
         case MaterialType::Diffuse:
@@ -901,10 +977,11 @@ void MaterialPool::drawUi() {
             dirty |= ImGui::DragFloat("Specular Transmittance", &data.specular_trans, 0.005f, 0.f, 1.f);
             // KHR_materials_dispersion: Abbe number, 0 = off. Lower = stronger
             // rainbow spread (typical glass 50-70, gem/flint 20-40). Values
-            // below 5 are clamped to 5 by dispersed_ior() (BSDF.h art-direction
-            // clamp) — the UI shows the floor so the widget doesn't imply
-            // unlimited strength.
-            dirty |= ImGui::DragFloat("Dispersion (Abbe V)", &data.dispersion, 0.25f, 0.f, 150.f, "%.0f (0=off, min 5)");
+            // below 5 are dead-zone entries (dispersed_ior floors V at 5);
+            // updateMaterialData snaps (0,5) to 20 at pack time — strong sane
+            // dispersion for a typed small value — while 5+ (incl. the
+            // extreme V=5) is honored as typed.
+            dirty |= ImGui::DragFloat("Dispersion (Abbe V)", &data.dispersion, 0.25f, 0.f, 150.f, "%.0f (0=off, 5-150)");
             // Stored in `metallic`, which is dead for Dielectric: nested-dielectric
             // interior priority (Schmidt-Budge). Lower = higher priority; 0 (default)
             // never cuts out other media. Overlapping volumes: give the outer
@@ -993,7 +1070,6 @@ void MaterialPool::drawUi() {
             break;
 
         default:
-            // Unknown/custom type: show type index and all fields
             ImGui::TextColored(ImVec4(1.f, 1.f, 0.f, 1.f), "Custom type #%u", data.type);
             if (static_cast<uint>(data.bsdf_type_override) == 3u ||
                 static_cast<uint>(data.bsdf_type_override) == 11u) {
@@ -1027,7 +1103,6 @@ void MaterialPool::drawUi() {
             break;
         }
 
-        // --- Extra layers (additive lobes not already shown above) ---
         {
             auto mt = static_cast<MaterialType>(mattype);
             bool showClearcoat  = (mt == MaterialType::Diffuse || mt == MaterialType::Conductor ||
@@ -1088,10 +1163,8 @@ void MaterialPool::drawUi() {
 
         ImGui::PopID();
 
-        // Push changes to GPU if any widget was modified
         if (dirty) {
             if (!mLightsNeedRebuild) {
-                // Flag light sampler rebuild if emission changed on an emissive material
                 bool wasEmissive    = (emissionBefore.x > 0.f) || (emissionBefore.y > 0.f) || (emissionBefore.z > 0.f);
                 bool isEmissive     = (data.emission.x > 0.f) || (data.emission.y > 0.f) || (data.emission.z > 0.f);
                 bool emissionChanged= (emissionBefore.x != data.emission.x) ||
@@ -1143,7 +1216,7 @@ ci::Json materialDataToJson(const MaterialData& d) {
     j["k"] = toci(d.conductor_k);
     return j;
 }
-} // anonymous namespace
+}
 
 void materialDataFromJson(const ci::Json& j, MaterialData& d) {
     namespace nt = newtype;
@@ -1224,4 +1297,4 @@ void MaterialPool::materialsFromJson(const ci::Json& j) {
     }
 }
 
-} // namespace newtype::render
+}

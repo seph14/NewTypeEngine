@@ -22,7 +22,6 @@ void RelaxDenoiser::compileUtility(Device& device) {
 		ImageFloat out_Diff,
 		ImageFloat in_Diff,
 		ImageFloat gIn_Tiles,
-		// Specular (4-6): pass-through
 		ImageFloat out_Spec,
 		ImageFloat in_Spec,
 		ImageFloat gIn_Tiles2,
@@ -39,17 +38,15 @@ void RelaxDenoiser::compileUtility(Device& device) {
 			$return();
 		};
 
-		// Tile-based early out (sky) — bare return, matching Atrous/AtrousSmem
-		// (perf R2 item 9). The former out_Diff pass-through was wasted
-		// bandwidth: every consumer of the slot rejects viewZ > range texels
-		// (atrous taps weight them 0, compose takes the envmap branch), and
-		// the atrous ping-pong leaves sky texels unwritten regardless.
+		// Sky tiles early out: every consumer of the diff slot rejects viewZ >
+		// range texels (atrous taps weight them 0, compose takes the envmap
+		// branch), and the atrous ping-pong leaves sky texels unwritten
+		// regardless.
 		UInt2 tilePos = pixelPos >> 4u;
 		$if(gIn_Tiles.read(tilePos).x != 0.0f) {
 			$return();
 		};
 
-		// Read center
 		Float4 centerDiff = in_Diff.read(pixelPos);
 		Float centerLum = luminance(centerDiff.xyz());
 		Float4 centerSpec = in_Spec.read(pixelPos);
@@ -58,7 +55,6 @@ void RelaxDenoiser::compileUtility(Device& device) {
 		// Center material ID (packed in normal_roughness.w as floor(.w))
 		Float centerMaterialID = luisa::compute::floor(gIn_Normal_Roughness.read(pixelPos).w);
 
-		// Track min/max luminance and their colors in 3x3 neighborhood
 		Float minLum = 1e30f;
 		Float maxLum = -1e30f;
 		Float3 minColor = def(make_float3(0.0f));
@@ -114,7 +110,6 @@ void RelaxDenoiser::compileUtility(Device& device) {
 			};
 		};
 
-		// RCRS: clamp center to neighborhood min/max range
 		Float3 result = centerDiff.xyz();
 		result = ite(centerLum > maxLum, maxColor, result);
 		result = ite(centerLum < minLum, minColor, result);
@@ -122,7 +117,6 @@ void RelaxDenoiser::compileUtility(Device& device) {
 		// Preserve 2nd moment
 		out_Diff.write(pixelPos, make_float4(result, centerDiff.w));
 
-		// Specular RCRS: clamp center to neighborhood min/max range.
 		// Rejects isolated fireflies on dark conductor surfaces while preserving
 		// legitimate metal highlights (which have similar-brightness neighbors).
 		Float3 specResult = centerSpec.xyz();
@@ -153,13 +147,9 @@ void RelaxDenoiser::compileUtility(Device& device) {
 		out_frame.write(coord, make_float4(viz, 1.0f));
 	});
 
-	// Spec-temporal viz (modes 13-15) display: RAW passthrough of the TA output
-	// plus the build-epoch marker. The former wiring blitted the ATROUS output
-	// (_relaxSpec[atrousResultIdx]) — 5 edge-aware blur iterations smeared the
-	// debug encoding (a small marker dissolves into the background, channel
-	// ramps smooth out), so every 13/14/15 reading was approximate. This blit
-	// reads the TA history buffer directly: colors arrive exactly as the TA
-	// encoded them (only HistoryFix sparse fills can touch the buffer in between).
+	// Spec-temporal viz (modes 13-15) reads the TA history buffer directly —
+	// colors arrive exactly as TA encoded them; only HistoryFix sparse fills
+	// can touch the buffer in between.
 	_relaxSpecVizBlit = device.compile<2>([](
 		ImageFloat out_frame,
 		ImageFloat spec_input) noexcept {
@@ -167,13 +157,10 @@ void RelaxDenoiser::compileUtility(Device& device) {
 		UInt2 coord = dispatch_id().xy();
 		UInt2 res = dispatch_size().xy();
 		Float3 viz = spec_input.read(coord).xyz();
-		// Build-epoch marker: solid 24x24 block at BOTH left corners, gray =
-		// epoch * 0.25 (light gray, ≈ #D0D0D0 through the display transform).
 		// DSL kernels compile only at app startup, so a capture from a stale
-		// instance is indistinguishable from a live one — except by this
-		// marker (and the window-title tag set at scene load). Both corners
-		// because texture row 0 is screen BOTTOM (y-up uv): epoch 3's marker
-		// landed at the bottom and read as "missing".
+		// instance is indistinguishable from a live one — except by this marker
+		// (and the window-title tag set at scene load). Painted at both left
+		// corners because texture row 0 is screen BOTTOM (y-up uv).
 		constexpr float VIZ_EPOCH_GRAY = float(newtype::render::kRelaxVizEpoch) * 0.25f;
 		$if(coord.x < 24u & (coord.y < 24u | coord.y + 24u >= res.y)) {
 			viz = make_float3(VIZ_EPOCH_GRAY);
@@ -227,6 +214,11 @@ void RelaxDenoiser::compileUtility(Device& device) {
 				Float3x3 env_rot = env_rotation_buffer.read(0u);
 				sky_color = eval_envmap_radiance(normalize(ray->direction()), envmap_img,
 					env_width, env_height, env_rot, env_exp);
+				// Raw-FLOAT4 envmaps carry >65504 sun texels (x env_exposure) — the write
+				// targets are (or become) RGBA16F, where that overflows to Inf and the
+				// tonemap rationals turn it into NaN. Same bound as the pipeline
+				// composite and the [0,256] shade clamp's ceiling * 256.
+				sky_color = luisa::compute::min(sky_color, make_float3(65504.0f));
 			};
 			out_frame.write(coord, make_float4(sky_color, 1.0f));
 		} $else{
@@ -285,7 +277,7 @@ void RelaxDenoiser::compileUtility(Device& device) {
 			out_frame.write(coord, make_float4(combined, 1.0f));
 		};
 	});
-#endif // NT_DEBUG_VIZ
+#endif
 }
 
 }

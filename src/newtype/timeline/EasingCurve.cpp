@@ -63,4 +63,4 @@ bool EasingCurve::drawUi(const std::string& name) {
     return ImGui::Bezier(name.c_str(), mData.points);
 }
 
-} // namespace newtype::timeline
+}

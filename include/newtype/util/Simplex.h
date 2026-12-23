@@ -30,7 +30,6 @@
 #include <random>
 #include <math.h>
 #include <stdlib.h>
-//#include <glm/detail/func_common.hpp>
 #include <glm/geometric.hpp>
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
@@ -38,28 +37,18 @@
 #include <glm/mat2x2.hpp>
 
 // This brings back the returned noise of the dnoise functions into -1,1 range. For some reason this is not the case in Stefan Gustavson implementation
-//#define SIMPLEX_DERIVATIVES_RESCALE
 // This changes the luts types to integers instead of unsigned chars. It might be faster on some platforms
-//#define SIMPLEX_INTEGER_LUTS
 
 namespace Simplex {
 
-//! Returns a 1D simplex noise
 inline float noise( float x );
-//! Returns a 2D simplex noise
 inline float noise( const glm::vec2 &v );
-//! Returns a 3D simplex noise
 inline float noise( const glm::vec3 &v );
-//! Returns a 4D simplex noise
 inline float noise( const glm::vec4 &v );
 
-//! Returns a 1D simplex ridged noise
 inline float ridgedNoise( float x );
-//! Returns a 2D simplex ridged noise
 inline float ridgedNoise( const glm::vec2 &v );
-//! Returns a 3D simplex ridged noise
 inline float ridgedNoise( const glm::vec3 &v );
-//! Returns a 4D simplex ridged noise
 inline float ridgedNoise( const glm::vec4 &v );
 
 //! Returns a 1D simplex noise with analytical derivative.
@@ -73,18 +62,12 @@ typedef std::array<float,5> vec5;
 //! Returns a 4D simplex noise with analytical derivatives
 inline vec5	dnoise( const glm::vec4 &v );
 	
-//! Returns a 2D simplex cellular/worley noise
 inline float worleyNoise( const glm::vec2 &v );
-//! Returns a 3D simplex cellular/worley noise
 inline float worleyNoise( const glm::vec3 &v );
-//! Returns a 2D simplex smooth cellular/worley noise
 inline float worleyNoise( const glm::vec2 &v, float falloff );
-//! Returns a 3D simplex smooth cellular/worley noise
 inline float worleyNoise( const glm::vec3 &v, float falloff );
 
-//! Returns a 2D simplex noise with rotating gradients
 inline float flowNoise( const glm::vec2 &v, float angle );
-//! Returns a 3D simplex noise with rotating gradients
 inline float flowNoise( const glm::vec3 &v, float angle );
 
 //! Returns a 2D simplex noise with rotating gradients and analytical derivatives
@@ -92,40 +75,24 @@ inline glm::vec3 dFlowNoise( const glm::vec2 &v, float angle );
 //! Returns a 3D simplex noise with rotating gradients and analytical derivatives
 inline glm::vec4 dFlowNoise( const glm::vec3 &v, float angle );
 
-//! Returns the curl of a 2D simplex noise
 inline glm::vec2 curlNoise( const glm::vec2 &v );
-//! Returns the curl of a 2D simplex flow noise
 inline glm::vec2 curlNoise( const glm::vec2 &v, float t );
-//! Returns the curl of a 2D simplex noise fractal brownian motion sum
 inline glm::vec2 curlNoise( const glm::vec2 &v, uint8_t octaves, float lacunarity, float gain );
-//! Returns the curl of a 3D simplex noise
 inline glm::vec3 curlNoise( const glm::vec3 &v );
-//! Returns the curl of a 3D simplex flow noise
 inline glm::vec3 curlNoise( const glm::vec3 &v, float t );
-//! Returns the curl approximation of a 3D simplex noise fractal brownian motion sum
 inline glm::vec3 curlNoise( const glm::vec3 &v, uint8_t octaves, float lacunarity, float gain );
 
-//! Returns the curl of a custom 2D potential using finite difference approximation
 inline glm::vec2 curl( const glm::vec2 &v, const std::function<float(const glm::vec2&)> &potential, float delta = 1e-4f );
-//! Returns the curl of a custom 3D potential using finite difference approximation
 inline glm::vec3 curl( const glm::vec3 &v, const std::function<glm::vec3(const glm::vec3&)> &potential, float delta = 1e-4f );
 
-//! Returns a 1D simplex noise fractal brownian motion sum
 inline float fBm( float x, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
-//! Returns a 2D simplex noise fractal brownian motion sum
 inline float fBm( const glm::vec2 &v, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
-//! Returns a 3D simplex noise fractal brownian motion sum
 inline float fBm( const glm::vec3 &v, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
-//! Returns a 4D simplex noise fractal brownian motion sum
 inline float fBm( const glm::vec4 &v, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
 	
-//! Returns a 2D simplex cellular/worley noise fractal brownian motion sum
 inline float worleyfBm( const glm::vec2 &v, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
-//! Returns a 3D simplex cellular/worley noise fractal brownian motion sum
 inline float worleyfBm( const glm::vec3 &v, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
-//! Returns a 2D simplex smooth cellular/worley noise fractal brownian motion sum
 inline float worleyfBm( const glm::vec2 &v, float falloff, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
-//! Returns a 3D simplex smooth cellular/worley noise fractal brownian motion sum
 inline float worleyfBm( const glm::vec3 &v, float falloff, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
 
 //! Returns a 1D simplex noise fractal brownian motion sum with analytical derivatives
@@ -137,13 +104,9 @@ inline glm::vec4 dfBm( const glm::vec3 &v, uint8_t octaves = 4, float lacunarity
 //! Returns a 4D simplex noise fractal brownian motion sum with analytical derivatives
 inline vec5	dfBm( const glm::vec4 &v, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
 	
-//! Returns a 1D simplex ridged multi-fractal noise sum
 inline float ridgedMF( float x, float ridgeOffset = 1.0f, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
-//! Returns a 2D simplex ridged multi-fractal noise sum
 inline float ridgedMF( const glm::vec2 &v, float ridgeOffset = 1.0f, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
-//! Returns a 3D simplex ridged multi-fractal noise sum
 inline float ridgedMF( const glm::vec3 &v, float ridgeOffset = 1.0f, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
-//! Returns a 4D simplex ridged multi-fractal noise sum
 inline float ridgedMF( const glm::vec4 &v, float ridgeOffset = 1.0f, uint8_t octaves = 4, float lacunarity = 2.0f, float gain = 0.5f );
 
 //! Returns the 2D simplex noise fractal brownian motion sum variation by Iñigo Quilez
@@ -154,7 +117,6 @@ inline float iqfBm( const glm::vec3 &v, uint8_t octaves = 4, float lacunarity = 
 //! Returns the 2D simplex noise fractal brownian motion sum variation by Iñigo Quilez that use a mat2 to transform each octave
 inline float iqMatfBm( const glm::vec2 &v, uint8_t octaves = 4, const glm::mat2 &mat = glm::mat2( 1.6, -1.2, 1.2, 1.6 ), float gain = 0.5f );
 
-//! Seeds the permutation table with new random values
 inline void seed( uint32_t s );
 	
 // implementation
@@ -434,12 +396,10 @@ float noise(float x)
 	float n0, n1;
 	
 	float t0 = 1.0f - x0*x0;
-	//  if(t0 < 0.0f) t0 = 0.0f;
 	t0 *= t0;
 	n0 = t0 * t0 * details::grad(details::perm[i0 & 0xff], x0);
 	
 	float t1 = 1.0f - x1*x1;
-	//  if(t1 < 0.0f) t1 = 0.0f;
 	t1 *= t1;
 	n1 = t1 * t1 * details::grad(details::perm[i1 & 0xff], x1);
 	// The maximum value of this noise is 8*(3/4)^4 = 2.53125
@@ -449,13 +409,12 @@ float noise(float x)
 	
 }
 
-// 2D simplex noise
 float noise( const glm::vec2 &v )
 {
-	float n0, n1, n2; // Noise contributions from the three corners
+	float n0, n1, n2;
 	
 	// Skew the input space to determine which simplex cell we're in
-	float s = (v.x+v.y)*F2; // Hairy factor for 2D
+	float s = (v.x+v.y)*F2;
 	float xs = v.x + s;
 	float ys = v.y + s;
 	int i = FASTFLOOR(xs);
@@ -508,18 +467,16 @@ float noise( const glm::vec2 &v )
 		n2 = t2 * t2 * details::grad(details::perm[ii+1+details::perm[jj+1]], x2, y2);
 	}
 	
-	// Add contributions from each corner to get the final noise value.
 	// The result is scaled to return values in the interval [-1,1].
-	return 40.0f * (n0 + n1 + n2); // TODO: The scale factor is preliminary!
+	return 40.0f * (n0 + n1 + n2);
 }
 
-// 3D simplex noise
 float noise( const glm::vec3 &v )
 {
-	float n0, n1, n2, n3; // Noise contributions from the four corners
+	float n0, n1, n2, n3;
 	
 	// Skew the input space to determine which simplex cell we're in
-	float s = (v.x+v.y+v.z)*F3; // Very nice and simple skew factor for 3D
+	float s = (v.x+v.y+v.z)*F3;
 	float xs = v.x+s;
 	float ys = v.y+s;
 	float zs = v.z+s;
@@ -540,14 +497,13 @@ float noise( const glm::vec3 &v )
 	int i1, j1, k1; // Offsets for second corner of simplex in (i,j,k) coords
 	int i2, j2, k2; // Offsets for third corner of simplex in (i,j,k) coords
 	
-	/* This code would benefit from a backport from the GLSL version! */
 	if(x0>=y0) {
 		if(y0>=z0)
 		{ i1=1; j1=0; k1=0; i2=1; j2=1; k2=0; } // X Y Z order
 		else if(x0>=z0) { i1=1; j1=0; k1=0; i2=1; j2=0; k2=1; } // X Z Y order
 		else { i1=0; j1=0; k1=1; i2=1; j2=0; k2=1; } // Z X Y order
 	}
-	else { // x0<y0
+	else {
 		if(y0<z0) { i1=0; j1=0; k1=1; i2=0; j2=1; k2=1; } // Z Y X order
 		else if(x0<z0) { i1=0; j1=1; k1=0; i2=0; j2=1; k2=1; } // Y Z X order
 		else { i1=0; j1=1; k1=0; i2=1; j2=1; k2=0; } // Y X Z order
@@ -602,9 +558,8 @@ float noise( const glm::vec3 &v )
 		n3 = t3 * t3 * details::grad(details::perm[ii+1+details::perm[jj+1+details::perm[kk+1]]], x3, y3, z3);
 	}
 	
-	// Add contributions from each corner to get the final noise value.
-	// The result is scaled to stay just inside [-1,1]
-	return 32.0f * (n0 + n1 + n2 + n3); // TODO: The scale factor is preliminary!
+	// The result is scaled to stay just inside [-1,1].
+	return 32.0f * (n0 + n1 + n2 + n3);
 }
 
 namespace details {
@@ -620,13 +575,12 @@ namespace details {
 	};
 }
 
-// 4D simplex noise
 float noise( const glm::vec4 &v )
 {
-	float n0, n1, n2, n3, n4; // Noise contributions from the five corners
+	float n0, n1, n2, n3, n4;
 	
 	// Skew the (x,y,z,w) space to determine which cell of 24 simplices we're in
-	float s = ( v.x + v.y + v.z + v.w ) * F4; // Factor for 4D skewing
+	float s = ( v.x + v.y + v.z + v.w ) * F4;
 	float xs = v.x + s;
 	float ys = v.y + s;
 	float zs = v.z + s;
@@ -636,7 +590,7 @@ float noise( const glm::vec4 &v )
 	int k = FASTFLOOR(zs);
 	int l = FASTFLOOR(ws);
 	
-	float t = (i + j + k + l) * G4; // Factor for 4D unskewing
+	float t = (i + j + k + l) * G4;
 	float X0 = i - t; // Unskew the cell origin back to (x,y,z,w) space
 	float Y0 = j - t;
 	float Z0 = k - t;
@@ -748,7 +702,7 @@ float noise( const glm::vec4 &v )
 	}
 	
 	// Sum up and scale the result to cover the range [-1,1]
-	return 27.0f * (n0 + n1 + n2 + n3 + n4); // TODO: The scale factor is preliminary!
+	return 27.0f * (n0 + n1 + n2 + n3 + n4);
 }
 
 glm::vec2 dnoise( float x )
@@ -764,7 +718,6 @@ glm::vec2 dnoise( float x )
 	
 	float x20 = x0*x0;
 	float t0 = 1.0f - x20;
-	//  if(t0 < 0.0f) t0 = 0.0f; // Never happens for 1D: x0<=1 always
 	t20 = t0 * t0;
 	t40 = t20 * t20;
 	details::grad1(details::perm[i0 & 0xff], &gx0);
@@ -772,7 +725,6 @@ glm::vec2 dnoise( float x )
 	
 	float x21 = x1*x1;
 	float t1 = 1.0f - x21;
-	//  if(t1 < 0.0f) t1 = 0.0f; // Never happens for 1D: |x1|<=1 always
 	t21 = t1 * t1;
 	t41 = t21 * t21;
 	details::grad1(details::perm[i1 & 0xff], &gx1);
@@ -800,10 +752,10 @@ glm::vec2 dnoise( float x )
 
 glm::vec3 dnoise( const glm::vec2 &v )
 {
-	float n0, n1, n2; // Noise contributions from the three corners
+	float n0, n1, n2;
 	
 	// Skew the input space to determine which simplex cell we're in
-	float s = (v.x+v.y)*F2; // Hairy factor for 2D
+	float s = (v.x+v.y)*F2;
 	float xs = v.x + s;
 	float ys = v.y + s;
 	int i = FASTFLOOR(xs);
@@ -834,7 +786,7 @@ glm::vec3 dnoise( const glm::vec2 &v )
 	int ii = i & 0xff;
 	int jj = j & 0xff;
 	
-	float gx0, gy0, gx1, gy1, gx2, gy2; /* Gradients at simplex corners */
+	float gx0, gy0, gx1, gy1, gx2, gy2;
 
 /* Calculate the contribution from the three corners */
 	float t0 = 0.5f - x0 * x0 - y0 * y0;
@@ -867,8 +819,6 @@ glm::vec3 dnoise( const glm::vec2 &v )
 		n2 = t42 * ( gx2 * x2 + gy2 * y2 );
 	}
 	
-	/* Compute derivative, if requested by supplying non-null pointers
-	 * for the last two arguments */
 	/*  A straight, unoptimised calculation would be like:
 	 *    *dnoise_dx = -8.0f * t20 * t0 * x0 * ( gx0 * x0 + gy0 * y0 ) + t40 * gx0;
 	 *    *dnoise_dy = -8.0f * t20 * t0 * y0 * ( gx0 * x0 + gy0 * y0 ) + t40 * gy0;
@@ -893,25 +843,24 @@ glm::vec3 dnoise( const glm::vec2 &v )
 	dnoise_dx *= 40.0f; /* Scale derivative to match the noise scaling */
 	dnoise_dy *= 40.0f;
 	
-	// Add contributions from each corner to get the final noise value.
 	// The result is scaled to return values in the interval [-1,1].
 #ifdef SIMPLEX_DERIVATIVES_RESCALE
-	return glm::vec3( 70.175438596f * (n0 + n1 + n2), dnoise_dx, dnoise_dy ); // TODO: The scale factor is preliminary!
+	return glm::vec3( 70.175438596f * (n0 + n1 + n2), dnoise_dx, dnoise_dy );
 #else
-	return glm::vec3( 40.0f * (n0 + n1 + n2), dnoise_dx, dnoise_dy ); // TODO: The scale factor is preliminary!
+	return glm::vec3( 40.0f * (n0 + n1 + n2), dnoise_dx, dnoise_dy );
 #endif
 }
 
 
 glm::vec4 dnoise( const glm::vec3 &v )
 {
-	float n0, n1, n2, n3; /* Noise contributions from the four simplex corners */
-	float noise;          /* Return value */
-	float gx0, gy0, gz0, gx1, gy1, gz1; /* Gradients at simplex corners */
+	float n0, n1, n2, n3;
+	float noise;
+	float gx0, gy0, gz0, gx1, gy1, gz1;
 	float gx2, gy2, gz2, gx3, gy3, gz3;
 	
 	/* Skew the input space to determine which simplex cell we're in */
-	float s = (v.x+v.y+v.z)*F3; /* Very nice and simple skew factor for 3D */
+	float s = (v.x+v.y+v.z)*F3;
 	float xs = v.x+s;
 	float ys = v.y+s;
 	float zs = v.z+s;
@@ -932,14 +881,13 @@ glm::vec4 dnoise( const glm::vec3 &v )
 	int i1, j1, k1; /* Offsets for second corner of simplex in (i,j,k) coords */
 	int i2, j2, k2; /* Offsets for third corner of simplex in (i,j,k) coords */
 	
-	/* TODO: This code would benefit from a backport from the GLSL version! */
 	if(x0>=y0) {
 		if(y0>=z0)
 		{ i1=1; j1=0; k1=0; i2=1; j2=1; k2=0; } /* X Y Z order */
 		else if(x0>=z0) { i1=1; j1=0; k1=0; i2=1; j2=0; k2=1; } /* X Z Y order */
 		else { i1=0; j1=0; k1=1; i2=1; j2=0; k2=1; } /* Z X Y order */
 	}
-	else { // x0<y0
+	else {
 		if(y0<z0) { i1=0; j1=0; k1=1; i2=0; j2=1; k2=1; } /* Z Y X order */
 		else if(x0<z0) { i1=0; j1=1; k1=0; i2=0; j2=1; k2=1; } /* Y Z X order */
 		else { i1=0; j1=1; k1=0; i2=1; j2=1; k2=0; } /* Y X Z order */
@@ -965,7 +913,6 @@ glm::vec4 dnoise( const glm::vec3 &v )
 	int jj = j & 0xff;
 	int kk = k & 0xff;
 	
-	/* Calculate the contribution from the four corners */
 	float t0 = 0.6f - x0*x0 - y0*y0 - z0*z0;
 	float t20, t40;
 	if(t0 < 0.0f) n0 = t0 = t20 = t40 = gx0 = gy0 = gz0 = 0.0f;
@@ -1006,16 +953,13 @@ glm::vec4 dnoise( const glm::vec3 &v )
 		n3 = t43 * ( gx3 * x3 + gy3 * y3 + gz3 * z3 );
 	}
 	
-	/*  Add contributions from each corner to get the final noise value.
-	 * The result is scaled to return values in the range [-1,1] */
+	// The result is scaled to return values in the range [-1,1].
 #ifdef SIMPLEX_DERIVATIVES_RESCALE
 	noise = 34.525277436f * (n0 + n1 + n2 + n3);
 #else
 	noise = 28.0f * (n0 + n1 + n2 + n3);
 #endif
 	
-	/* Compute derivative, if requested by supplying non-null pointers
-	 * for the last three arguments */
 	/*  A straight, unoptimised calculation would be like:
 	 *     *dnoise_dx = -8.0f * t20 * t0 * x0 * dot(gx0, gy0, gz0, x0, y0, z0) + t40 * gx0;
 	 *    *dnoise_dy = -8.0f * t20 * t0 * y0 * dot(gx0, gy0, gz0, x0, y0, z0) + t40 * gy0;
@@ -1061,7 +1005,7 @@ glm::vec4 dnoise( const glm::vec3 &v )
 
 vec5 dnoise( const glm::vec4 &v )
 {
-	float n0, n1, n2, n3, n4; // Noise contributions from the five corners
+	float n0, n1, n2, n3, n4;
 	float noise; // Return value
 	float gx0, gy0, gz0, gw0, gx1, gy1, gz1, gw1; /* Gradients at simplex corners */
 	float gx2, gy2, gz2, gw2, gx3, gy3, gz3, gw3, gx4, gy4, gz4, gw4;
@@ -1069,7 +1013,7 @@ vec5 dnoise( const glm::vec4 &v )
 	float t40, t41, t42, t43, t44;
 	
 	// Skew the (x,y,z,w) space to determine which cell of 24 simplices we're in
-	float s = (v.x + v.y + v.z + v.w) * F4; // Factor for 4D skewing
+	float s = (v.x + v.y + v.z + v.w) * F4;
 	float xs = v.x + s;
 	float ys = v.y + s;
 	float zs = v.z + s;
@@ -1079,7 +1023,7 @@ vec5 dnoise( const glm::vec4 &v )
 	int k = FASTFLOOR(zs);
 	int l = FASTFLOOR(ws);
 	
-	float t = (i + j + k + l) * G4; // Factor for 4D unskewing
+	float t = (i + j + k + l) * G4;
 	float X0 = i - t; // Unskew the cell origin back to (x,y,z,w) space
 	float Y0 = j - t;
 	float Z0 = k - t;
@@ -1154,7 +1098,6 @@ vec5 dnoise( const glm::vec4 &v )
 	int kk = k & 0xff;
 	int ll = l & 0xff;
 	
-	// Calculate the contribution from the five corners
 	float t0 = 0.6f - x0*x0 - y0*y0 - z0*z0 - w0*w0;
 	if(t0 < 0.0f) n0 = t0 = t20 = t40 = gx0 = gy0 = gz0 = gw0 = 0.0f;
 	else {
@@ -1201,10 +1144,8 @@ vec5 dnoise( const glm::vec4 &v )
 	}
 	
 	// Sum up and scale the result to cover the range [-1,1]
-	noise = 27.0f * (n0 + n1 + n2 + n3 + n4); // TODO: The scale factor is preliminary!
+	noise = 27.0f * (n0 + n1 + n2 + n3 + n4);
 	
-	/* Compute derivative, if requested by supplying non-null pointers
-	 * for the last four arguments */
 	/*  A straight, unoptimised calculation would be like:
 	 *     *dnoise_dx = -8.0f * t20 * t0 * x0 * dot(gx0, gy0, gz0, gw0, x0, y0, z0, w0) + t40 * gx0;
 	 *    *dnoise_dy = -8.0f * t20 * t0 * y0 * dot(gx0, gy0, gz0, gw0, x0, y0, z0, w0) + t40 * gy0;
@@ -1341,14 +1282,14 @@ float worleyNoise( const glm::vec3 &v, float falloff )
 	
 float flowNoise( const glm::vec2 &v, float angle )
 {
-	float n0, n1, n2; /* Noise contributions from the three simplex corners */
-	float gx0, gy0, gx1, gy1, gx2, gy2; /* Gradients at simplex corners */
-	float sin_t, cos_t; /* Sine and cosine for the gradient rotation angle */
+	float n0, n1, n2;
+	float gx0, gy0, gx1, gy1, gx2, gy2;
+	float sin_t, cos_t;
 	sin_t = sin( angle );
 	cos_t = cos( angle );
 	
 	/* Skew the input space to determine which simplex cell we're in */
-	float s = ( v.x + v.y ) * F2; /* Hairy factor for 2D */
+	float s = ( v.x + v.y ) * F2;
 	float xs = v.x + s;
 	float ys = v.y + s;
 	int i = FASTFLOOR( xs );
@@ -1409,21 +1350,20 @@ float flowNoise( const glm::vec2 &v, float angle )
 		n2 = t42 * details::graddotp2( gx2, gy2, x2, y2 );
 	}
 	
-	/* Add contributions from each corner to get the final noise value.
-	 * The result is scaled to return values in the interval [-1,1]. */
+	// The result is scaled to return values in the interval [-1,1].
 	return 40.0f * ( n0 + n1 + n2 );
 }
 float flowNoise( const glm::vec3 &v, float angle )
 {
-	float n0, n1, n2, n3; /* Noise contributions from the four simplex corners */
-	float gx0, gy0, gz0, gx1, gy1, gz1; /* Gradients at simplex corners */
+	float n0, n1, n2, n3;
+	float gx0, gy0, gz0, gx1, gy1, gz1;
 	float gx2, gy2, gz2, gx3, gy3, gz3;
-	float sin_t, cos_t; /* Sine and cosine for the gradient rotation angle */
+	float sin_t, cos_t;
 	sin_t = sin( angle );
 	cos_t = cos( angle );
 	
 	/* Skew the input space to determine which simplex cell we're in */
-	float s = (v.x+v.y+v.z)*F3; /* Very nice and simple skew factor for 3D */
+	float s = (v.x+v.y+v.z)*F3;
 	float xs = v.x+s;
 	float ys = v.y+s;
 	float zs = v.z+s;
@@ -1444,14 +1384,13 @@ float flowNoise( const glm::vec3 &v, float angle )
 	int i1, j1, k1; /* Offsets for second corner of simplex in (i,j,k) coords */
 	int i2, j2, k2; /* Offsets for third corner of simplex in (i,j,k) coords */
 	
-	/* TODO: This code would benefit from a backport from the GLSL version! */
 	if(x0>=y0) {
 		if(y0>=z0)
 		{ i1=1; j1=0; k1=0; i2=1; j2=1; k2=0; } /* X Y Z order */
 		else if(x0>=z0) { i1=1; j1=0; k1=0; i2=1; j2=0; k2=1; } /* X Z Y order */
 		else { i1=0; j1=0; k1=1; i2=1; j2=0; k2=1; } /* Z X Y order */
 	}
-	else { // x0<y0
+	else {
 		if(y0<z0) { i1=0; j1=0; k1=1; i2=0; j2=1; k2=1; } /* Z Y X order */
 		else if(x0<z0) { i1=0; j1=1; k1=0; i2=0; j2=1; k2=1; } /* Y Z X order */
 		else { i1=0; j1=1; k1=0; i2=1; j2=1; k2=0; } /* Y X Z order */
@@ -1477,7 +1416,6 @@ float flowNoise( const glm::vec3 &v, float angle )
 	int jj = j & 0xff;
 	int kk = k & 0xff;
 	
-	/* Calculate the contribution from the four corners */
 	float t0 = 0.6f - x0*x0 - y0*y0 - z0*z0;
 	float t20, t40;
 	if(t0 < 0.0f) n0 = t0 = t20 = t40 = gx0 = gy0 = gz0 = 0.0f;
@@ -1518,21 +1456,20 @@ float flowNoise( const glm::vec3 &v, float angle )
 		n3 = t43 * details::graddotp3( gx3, gy3, gz3, x3, y3, z3 );
 	}
 	
-	/*  Add contributions from each corner to get the final noise value.
-	 * The result is scaled to return values in the range [-1,1] */
+	// The result is scaled to return values in the range [-1,1].
 	return 28.0f * (n0 + n1 + n2 + n3);
 }
 glm::vec3 dFlowNoise( const glm::vec2 &v, float angle )
 {
 	
-	float n0, n1, n2; /* Noise contributions from the three simplex corners */
-	float gx0, gy0, gx1, gy1, gx2, gy2; /* Gradients at simplex corners */
-	float sin_t, cos_t; /* Sine and cosine for the gradient rotation angle */
+	float n0, n1, n2;
+	float gx0, gy0, gx1, gy1, gx2, gy2;
+	float sin_t, cos_t;
 	sin_t = sin( angle );
 	cos_t = cos( angle );
 	
 	/* Skew the input space to determine which simplex cell we're in */
-	float s = ( v.x + v.y ) * F2; /* Hairy factor for 2D */
+	float s = ( v.x + v.y ) * F2;
 	float xs = v.x + s;
 	float ys = v.y + s;
 	int i = FASTFLOOR( xs );
@@ -1562,7 +1499,6 @@ glm::vec3 dFlowNoise( const glm::vec2 &v, float angle )
 	int ii = i & 0xff;
 	int jj = j & 0xff;
 	
-	/* Calculate the contribution from the three corners */
 	float t0 = 0.5f - x0 * x0 - y0 * y0;
 	float t20, t40;
 	if( t0 < 0.0f ) t40 = t20 = t0 = n0 = gx0 = gy0 = 0.0f; /* No influence */
@@ -1593,12 +1529,9 @@ glm::vec3 dFlowNoise( const glm::vec2 &v, float angle )
 		n2 = t42 * details::graddotp2( gx2, gy2, x2, y2 );
 	}
 	
-	/* Add contributions from each corner to get the final noise value.
-	 * The result is scaled to return values in the interval [-1,1]. */
+	// The result is scaled to return values in the interval [-1,1].
 	float noise = 40.0f * ( n0 + n1 + n2 );
 	
-	/* Compute derivative, if requested by supplying non-null pointers
-	 * for the last two arguments */
 	float dnoise_dx, dnoise_dy;
 	
 	/*  A straight, unoptimised calculation would be like:
@@ -1630,16 +1563,16 @@ glm::vec3 dFlowNoise( const glm::vec2 &v, float angle )
 }
 glm::vec4 dFlowNoise( const glm::vec3 &v, float angle )
 {
-	float n0, n1, n2, n3; /* Noise contributions from the four simplex corners */
-	float noise;          /* Return value */
-	float gx0, gy0, gz0, gx1, gy1, gz1; /* Gradients at simplex corners */
+	float n0, n1, n2, n3;
+	float noise;
+	float gx0, gy0, gz0, gx1, gy1, gz1;
 	float gx2, gy2, gz2, gx3, gy3, gz3;
-	float sin_t, cos_t; /* Sine and cosine for the gradient rotation angle */
+	float sin_t, cos_t;
 	sin_t = sin( angle );
 	cos_t = cos( angle );
 	
 	/* Skew the input space to determine which simplex cell we're in */
-	float s = (v.x+v.y+v.z)*F3; /* Very nice and simple skew factor for 3D */
+	float s = (v.x+v.y+v.z)*F3;
 	float xs = v.x+s;
 	float ys = v.y+s;
 	float zs = v.z+s;
@@ -1660,14 +1593,13 @@ glm::vec4 dFlowNoise( const glm::vec3 &v, float angle )
 	int i1, j1, k1; /* Offsets for second corner of simplex in (i,j,k) coords */
 	int i2, j2, k2; /* Offsets for third corner of simplex in (i,j,k) coords */
 	
-	/* TODO: This code would benefit from a backport from the GLSL version! */
 	if(x0>=y0) {
 		if(y0>=z0)
 		{ i1=1; j1=0; k1=0; i2=1; j2=1; k2=0; } /* X Y Z order */
 		else if(x0>=z0) { i1=1; j1=0; k1=0; i2=1; j2=0; k2=1; } /* X Z Y order */
 		else { i1=0; j1=0; k1=1; i2=1; j2=0; k2=1; } /* Z X Y order */
 	}
-	else { // x0<y0
+	else {
 		if(y0<z0) { i1=0; j1=0; k1=1; i2=0; j2=1; k2=1; } /* Z Y X order */
 		else if(x0<z0) { i1=0; j1=1; k1=0; i2=0; j2=1; k2=1; } /* Y Z X order */
 		else { i1=0; j1=1; k1=0; i2=1; j2=1; k2=0; } /* Y X Z order */
@@ -1693,7 +1625,6 @@ glm::vec4 dFlowNoise( const glm::vec3 &v, float angle )
 	int jj = j & 0xff;
 	int kk = k & 0xff;
 	
-	/* Calculate the contribution from the four corners */
 	float t0 = 0.6f - x0*x0 - y0*y0 - z0*z0;
 	float t20, t40;
 	if(t0 < 0.0f) n0 = t0 = t20 = t40 = gx0 = gy0 = gz0 = 0.0f;
@@ -1734,12 +1665,9 @@ glm::vec4 dFlowNoise( const glm::vec3 &v, float angle )
 		n3 = t43 * details::graddotp3( gx3, gy3, gz3, x3, y3, z3 );
 	}
 	
-	/*  Add contributions from each corner to get the final noise value.
-	 * The result is scaled to return values in the range [-1,1] */
+	// The result is scaled to return values in the range [-1,1].
 	noise = 28.0f * (n0 + n1 + n2 + n3);
 	
-	/* Compute derivative, if requested by supplying non-null pointers
-	 * for the last three arguments */
 	float dnoise_dx, dnoise_dy, dnoise_dz;
 	
 	/*  A straight, unoptimised calculation would be like:

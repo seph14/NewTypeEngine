@@ -2,7 +2,7 @@
 """Tests for tools/cinder_blocks.py.
 
 P1 tests are integration tests against the real Cinder blocks at
-..\\..\\CinderHead\\blocks — they pin the parser's
+../../CinderHead/blocks — they pin the parser's
 behaviour to actual block metadata so future refactors catch regressions.
 The pinned path here is independent of `cb.DEFAULT_CINDER_BLOCKS_DIR` (which
 points at the runtime Cinder\\blocks tree to match the .props <CinderRoot>):
@@ -29,7 +29,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-# Make the module importable when run as a script or via -m unittest.
 TOOLS_DIR = Path(__file__).resolve().parent
 ENGINE_ROOT = TOOLS_DIR.parent
 sys.path.insert(0, str(ENGINE_ROOT))
@@ -67,7 +66,6 @@ class TestParserEdgeCases(unittest.TestCase):
         cls.reg = _registry()
 
     def test_registry_scanned_without_fatal_errors(self):
-        # The scan collects per-block errors but should not crash.
         self.assertGreater(len(self.reg.blocks), 20)
         # Cinder-URG vs Cinder-LDLidar both claim org.libcinder.urg — known
         # metadata bug. Confirmed as a parse-error entry, not a fatal one.
@@ -259,7 +257,6 @@ class TestRegistryLookup(unittest.TestCase):
         b = self.reg.find("org.libcinder.osc")
         self.assertIsNotNone(a)
         self.assertIs(a, b)
-        # Folder-name lookup should also be case-insensitive.
         self.assertIs(self.reg.find("osc"), self.reg.find("OSC"))
 
     def test_find_by_display_name(self):
@@ -308,8 +305,6 @@ class TestResolveDeps(unittest.TestCase):
             cb.resolve_deps(["Nope"], self.reg)
 
     def test_unknown_required_id_raises(self):
-        # Construct a synthetic registry with one block that requires a
-        # non-existent id. cycle-style scenario without modifying real data.
         class _StubRegistry:
             def find(self, name_or_id):
                 if name_or_id.lower() == "a":
@@ -327,7 +322,6 @@ class TestResolveDeps(unittest.TestCase):
         self.assertIn("org.does.not.exist", str(ctx.exception))
 
     def test_cycle_detected(self):
-        # Build a synthetic cycle: A -> B -> A.
         class _CycleRegistry:
             def __init__(self):
                 self._a = cb.BlockManifest(
@@ -358,7 +352,6 @@ class TestResolveDeps(unittest.TestCase):
 
 class TestSidecar(unittest.TestCase):
     def test_missing_sidecar_returns_none(self):
-        # A temp dir with no vc2022/.cinder-blocks.json should yield None.
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -406,7 +399,6 @@ class TestRegionPrimitives(unittest.TestCase):
         self.assertEqual(cb.remove_region(text, "missing"), text)
 
     def test_region_preserves_crlf(self):
-        # Round-trip must work when the host file uses CRLF.
         text = "<Root>\r\n<Anchor />\r\n</Root>\r\n"
         original = text
         out = cb.ensure_region(text, "r", "<Anchor />", content="x")
@@ -438,8 +430,6 @@ class TestInjectSuffix(unittest.TestCase):
         self.assertEqual(out, text)
 
     def test_inject_with_restrict_to(self):
-        # Inject only into elements whose enclosing ItemDefinitionGroup
-        # condition contains the restrict_to substring.
         text = (
             '<ItemDefinitionGroup Condition="A==\'Debug\'"><Foo>a</Foo></ItemDefinitionGroup>\n'
             '<ItemDefinitionGroup Condition="A==\'Release\'"><Foo>b</Foo></ItemDefinitionGroup>\n'
@@ -448,7 +438,6 @@ class TestInjectSuffix(unittest.TestCase):
             text, "Foo", "_DEBUG", restrict_to="=='Debug'"
         )
         self.assertEqual(out.count("_DEBUG</Foo>"), 1)
-        # The Release Foo should not be touched.
         self.assertIn("b</Foo>", out)
 
 
@@ -464,7 +453,6 @@ class TestTextFile(unittest.TestCase):
             p.write_bytes(b"line1\r\nline2\r\n")
             tf = cb.TextFile(p)
             tf.load()
-            # Edit while in \n-normalised form.
             tf.text = tf.text + "line3\n"
             tf.save()
             self.assertEqual(p.read_bytes(), b"line1\r\nline2\r\nline3\r\n")
@@ -583,39 +571,32 @@ class TestProjectEditorRoundTrip(unittest.TestCase):
             self.assertEqual(props.read_bytes(), original)
 
     def test_scaffold_idempotent(self):
-        # Scaffolding an already-scaffolded project is a no-op.
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "Idempotent")
             editor = cb.ProjectEditor(vcx).load()
             self.assertTrue(editor.scaffold())
             after_first = vcx.read_bytes()
-            self.assertFalse(editor.scaffold())  # no change
+            self.assertFalse(editor.scaffold())
             self.assertEqual(vcx.read_bytes(), after_first)
 
     def test_unscaffold_when_not_scaffolded_is_noop(self):
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "NoopUn")
             editor = cb.ProjectEditor(vcx).load()
-            self.assertFalse(editor.unscaffold())  # nothing to undo
+            self.assertFalse(editor.unscaffold())
 
     def test_scaffold_includes_expected_macro_references(self):
-        # Spot-check that scaffold injects the property references into the
-        # right ItemDefinitionGroups.
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "ScaffoldCheck")
             editor = cb.ProjectEditor(vcx).load()
             editor.scaffold()
             text = vcx.read_text(encoding="utf-8")
-            # All ItemDefinitionGroups should reference the include paths macro.
             self.assertEqual(
                 text.count(";$(CinderBlocksIncludePaths)"),
                 text.count("<AdditionalIncludeDirectories>"),
             )
-            # Debug|x64 and Debug_Runtime|x64 both get the debug libs macro.
             self.assertGreaterEqual(text.count(";$(CinderBlocksDebugLibs)"), 2)
-            # Release gets the release libs macro.
             self.assertGreaterEqual(text.count(";$(CinderBlocksReleaseLibs)"), 1)
-            # PostBuild gets the chained macro.
             self.assertEqual(
                 text.count(" $(CinderBlocksPostBuildChained)"),
                 text.count("<Command>"),
@@ -640,8 +621,6 @@ class TestEngineAddonParser(unittest.TestCase):
         cls.reg = _full_registry()
 
     def test_registry_picks_up_engine_addons(self):
-        # The engine addons dir is purely additive — both sim and video
-        # should resolve alongside Cinder blocks like OSC.
         self.assertIsNotNone(self.reg.find("sim"))
         self.assertIsNotNone(self.reg.find("video"))
         self.assertIsNotNone(self.reg.find("OSC"))
@@ -681,7 +660,6 @@ class TestEngineAddonParser(unittest.TestCase):
         self.assertIn("LCSNoInternalFiberScheduler", names)
         # Property count: 8 (LCSRoot + 4 includes + 2 lib paths + scheduler define)
         self.assertEqual(len(m.properties), 8)
-        # Verify a value that references another declared property.
         lcs_inc = next(p for p in m.properties if p.name == "LCSInclude")
         self.assertEqual(lcs_inc.value, r"$(LCSRoot)\Solver")
 
@@ -748,7 +726,6 @@ class TestEngineAddonMacroBuilder(unittest.TestCase):
         macros = cb.build_macros([cb.BlockInstall(manifest=m)])
         self.assertIn("<LCSRoot>", macros.props_lines)
         self.assertIn("<LCSNoInternalFiberScheduler>", macros.props_lines)
-        # 8 properties — 8 lines.
         self.assertEqual(len(macros.props_lines.split("\n")), 8)
 
     def test_sim_macros_split_libs_debug_release(self):
@@ -772,7 +749,6 @@ class TestEngineAddonMacroBuilder(unittest.TestCase):
         macros = cb.build_macros(self._installs("sim", "video"))
         # Combined include paths still carry LCS macros (video contributes none).
         self.assertIn("$(LCSInclude)", macros.include_paths)
-        # Combined debug libs carry both the solver lib AND mf libs.
         self.assertIn(r"$(LCSLibDebug)\luisa-compute-solver-lib.lib", macros.debug_libs)
         self.assertIn("mfplat.lib", macros.debug_libs)
 
@@ -787,7 +763,6 @@ class TestEngineAddonRegionBuilders(unittest.TestCase):
             [cb.BlockInstall(manifest=self.reg.find("sim"))]
         )
         self.assertIn(r'<ClCompile Include="..\src\newtype\physics\Physics.cpp" />', out)
-        # The block-anchor prefix must NOT be prepended.
         self.assertNotIn("$(CinderBlocksDir)", out)
         self.assertNotIn("$(CinderBlocksLocalDir)", out)
 
@@ -838,13 +813,10 @@ class TestEngineAddonScaffoldDefines(unittest.TestCase):
             editor = cb.ProjectEditor(vcx).load()
             editor.scaffold()
             text = vcx.read_text(encoding="utf-8")
-            # All 3 ItemDefinitionGroups have a PreprocessorDefinitions
-            # element, and each carries the defines suffix.
             self.assertEqual(
                 text.count(";$(CinderBlocksDefines)"),
                 text.count("<PreprocessorDefinitions>"),
             )
-            # The scaffold property region exposes the empty default.
             self.assertIn(
                 "<CinderBlocksDefines></CinderBlocksDefines>",
                 text,
@@ -892,17 +864,14 @@ class TestCmdAddEngineAddons(unittest.TestCase):
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "AddSim")
             project = vcx.parent.parent
-            # Construct args namespace with both --blocks-dir defaults.
             import argparse
             args = argparse.Namespace(
                 blocks_dir=None,
                 engine_addons_dir=None,
             )
-            # Bypass CLI to inject our registry.
             blocks_dir = cb._resolve_blocks_dir(None)
             extras = [ENGINE_ADDONS_DIR]
             reg = cb.BlockRegistry(blocks_dir, extra_dirs=extras).scan()
-            # Replicate cmd_add's state transitions on a controlled registry.
             state = cb.ProjectState(project, reg).maybe_load()
             state.ensure_sidecar(blocks_dir)
             closure = cb.resolve_deps(["sim"], reg)
@@ -914,10 +883,8 @@ class TestCmdAddEngineAddons(unittest.TestCase):
             state.apply()
 
             props_text = vcx.with_suffix(".props").read_text(encoding="utf-8")
-            # All 8 LCS properties lines are present inside the marker region.
             for tag in ("<LCSRoot>", "<LCSInclude>", "<LCSNoInternalFiberScheduler>"):
                 self.assertIn(tag, props_text)
-            # Region is populated.
             content = cb.get_region_content(props_text, cb.REGION_PROPS_PROPERTIES)
             self.assertIsNotNone(content)
             self.assertIn("<LCSRoot>", content)
@@ -938,12 +905,10 @@ class TestCmdAddEngineAddons(unittest.TestCase):
             state.apply()
 
             text = vcx.read_text(encoding="utf-8")
-            # The defines macro value contains the LCS_NO_INTERNAL_FIBER_SCHEDULER reference.
             self.assertIn(
                 "<CinderBlocksDefines>$(LCSNoInternalFiberScheduler)</CinderBlocksDefines>",
                 text,
             )
-            # The preprocessor element carries the suffix in all 3 configs.
             self.assertEqual(
                 text.count(";$(CinderBlocksDefines)"),
                 text.count("<PreprocessorDefinitions>"),
@@ -968,7 +933,6 @@ class TestCmdAddEngineAddons(unittest.TestCase):
             self.assertIn("mf.lib", text)
             self.assertIn("mfplat.lib", text)
             self.assertIn("d3d11.lib", text)
-            # Source / header entries are absolute (no block anchor).
             self.assertIn(r'<ClCompile Include="..\src\newtype\media\VideoPlayer.cpp" />', text)
             self.assertIn(r'<ClInclude Include="..\include\newtype\media\VideoPlayer.h" />', text)
 
@@ -987,7 +951,6 @@ class TestCmdAddEngineAddons(unittest.TestCase):
             state.save_sidecar()
             state.apply()
 
-            # The marker region must contain the 8 LCS properties right after add.
             props_path = vcx.with_suffix(".props")
             content_before = cb.get_region_content(
                 props_path.read_text(encoding="utf-8"), cb.REGION_PROPS_PROPERTIES
@@ -1000,23 +963,18 @@ class TestCmdAddEngineAddons(unittest.TestCase):
 
             props_text = props_path.read_text(encoding="utf-8")
             content = cb.get_region_content(props_text, cb.REGION_PROPS_PROPERTIES)
-            # Region still exists (scaffold markers stay) but content is empty.
             self.assertIsNotNone(content)
             self.assertEqual(content, "")
-            # The vcxproj PreprocessorDefinitions no longer references the LCS define.
             vcx_text = vcx.read_text(encoding="utf-8")
             self.assertNotIn(
                 "<CinderBlocksDefines>$(LCSNoInternalFiberScheduler)</CinderBlocksDefines>",
                 vcx_text,
             )
-            # generate_project.py now uses EngineTemplate.props (no LCS baked
-            # in), so the marker region is the ONLY place <LCSRoot> could
-            # appear. After remove, it must be globally absent.
+            # generate_project.py emits EngineTemplate.props (no LCS baked in), so the marker region is the ONLY place <LCSRoot> could appear. After remove, it must be globally absent.
             self.assertNotIn("<LCSRoot>", props_text)
             self.assertNotIn("LCS_NO_INTERNAL_FIBER_SCHEDULER", props_text)
 
     def test_full_round_trip_with_both_addons_byte_identity(self):
-        # add sim + add video → remove both → unscaffold yields original bytes.
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "FullRoundAddons")
             project = vcx.parent.parent
@@ -1035,7 +993,6 @@ class TestCmdAddEngineAddons(unittest.TestCase):
             state.save_sidecar()
             state.apply()
 
-            # Now remove both and explicitly unscaffold.
             state.remove_block("sim")
             state.remove_block("video")
             state.save_sidecar()
@@ -1091,7 +1048,7 @@ class TestDirectMLParser(unittest.TestCase):
         self.assertEqual(m.sources, [])
         self.assertEqual(m.headers, [])
         self.assertEqual(m.include_paths, [])
-        self.assertEqual(m.properties, [])  # No .props property declarations
+        self.assertEqual(m.properties, [])
 
 
 class TestDirectMLMacroBuilder(unittest.TestCase):
@@ -1125,13 +1082,10 @@ class TestAdditionalOptionsScaffold(unittest.TestCase):
             editor = cb.ProjectEditor(vcx).load()
             editor.scaffold()
             text = vcx.read_text(encoding="utf-8")
-            # All 3 ItemDefinitionGroups have an <AdditionalOptions> element;
-            # each carries the macro reference (with leading space).
             self.assertEqual(
                 text.count(" $(CinderBlocksAdditionalOptions)"),
                 text.count("<AdditionalOptions>"),
             )
-            # The scaffold property exposes the empty default.
             self.assertIn(
                 "<CinderBlocksAdditionalOptions></CinderBlocksAdditionalOptions>",
                 text,
@@ -1158,9 +1112,6 @@ class TestGlobalsRegionScaffold(unittest.TestCase):
             text = vcx.read_text(encoding="utf-8")
             self.assertIn(cb.begin_marker(cb.REGION_VCXPROJ_GLOBALS), text)
             self.assertIn(cb.end_marker(cb.REGION_VCXPROJ_GLOBALS), text)
-            # The region sits inside the Globals PropertyGroup: the BEGIN
-            # marker must appear after <Keyword>Win32Proj</Keyword> and the
-            # END marker must appear before </PropertyGroup> that closes Globals.
             keyword_idx = text.find("<Keyword>Win32Proj</Keyword>")
             begin_idx = text.find(cb.begin_marker(cb.REGION_VCXPROJ_GLOBALS))
             self.assertGreater(begin_idx, keyword_idx)
@@ -1216,7 +1167,6 @@ class TestCmdAddDirectML(unittest.TestCase):
                 "<CinderBlocksAdditionalOptions>/bigobj</CinderBlocksAdditionalOptions>",
                 text,
             )
-            # Suffix injected into <AdditionalOptions> of all 3 configs.
             self.assertEqual(
                 text.count(" $(CinderBlocksAdditionalOptions)"),
                 text.count("<AdditionalOptions>"),
@@ -1228,8 +1178,6 @@ class TestCmdAddDirectML(unittest.TestCase):
             self._add_directml(vcx.parent.parent, vcx)
             text = vcx.read_text(encoding="utf-8")
             self.assertIn("<CppWinRTEnabled>true</CppWinRTEnabled>", text)
-            # The flag sits inside the marker region, which sits inside the
-            # Globals PropertyGroup (after <Keyword>Win32Proj</Keyword>).
             keyword_idx = text.find("<Keyword>Win32Proj</Keyword>")
             flag_idx = text.find("<CppWinRTEnabled>true</CppWinRTEnabled>")
             self.assertGreater(flag_idx, keyword_idx)
@@ -1244,7 +1192,6 @@ class TestCmdAddDirectML(unittest.TestCase):
             self.assertIn("/bigobj", text_before)
             self.assertIn("<CppWinRTEnabled>true</CppWinRTEnabled>", text_before)
 
-            # Remove via state flow.
             blocks_dir = cb._resolve_blocks_dir(None)
             reg = cb.BlockRegistry(blocks_dir, extra_dirs=[ENGINE_ADDONS_DIR]).scan()
             state = cb.ProjectState(project, reg).maybe_load()
@@ -1257,13 +1204,11 @@ class TestCmdAddDirectML(unittest.TestCase):
             self.assertNotIn("runtimeobject.lib", text)
             self.assertNotIn("/bigobj", text)
             self.assertNotIn("<CppWinRTEnabled>true</CppWinRTEnabled>", text)
-            # Region markers stay (scaffold still up); content empty.
             content = cb.get_region_content(text, cb.REGION_VCXPROJ_GLOBALS)
             self.assertIsNotNone(content)
             self.assertEqual(content, "")
 
     def test_full_round_trip_byte_identity_with_directml(self):
-        # add directml → remove → unscaffold yields original bytes.
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "FullRoundDml")
             project = vcx.parent.parent
@@ -1293,7 +1238,6 @@ class TestCmdAddDirectML(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    # When run as a script, default to verbose; allow -q to override.
     import argparse as _ap
 
     _p = _ap.ArgumentParser()
@@ -1345,7 +1289,6 @@ class TestMacroBuilder(unittest.TestCase):
         )
         # Universal lib => appears in both Debug and Release.
         self.assertEqual(macros.debug_libs, macros.release_libs)
-        # PostBuild has the xcopy chain.
         self.assertIn(
             'xcopy /y "$(CinderBlocksDir)\\Cinder-NDI\\lib\\NDI\\bin\\$(PlatformTarget)\\Processing.NDI.Lib.$(PlatformTarget).dll" "$(OutDir)\\"',
             macros.post_build,
@@ -1369,7 +1312,6 @@ class TestMacroBuilder(unittest.TestCase):
         macros = cb.build_macros([cb.BlockInstall(manifest=m, mode=cb.MODE_REFERENCE)])
         self.assertIn("libpng.lib", macros.debug_libs)
         self.assertIn("libpng.lib", macros.release_libs)
-        # The absolute path should NOT be wrapped in $(CinderBlocksDir).
         self.assertNotIn("$(CinderBlocksDir)\\Cairo\\libpng.lib", macros.debug_libs)
 
     def test_cinder_attribute_include_path_uses_cinder_root(self):
@@ -1377,12 +1319,10 @@ class TestMacroBuilder(unittest.TestCase):
         m = _manifest("Cinder-WebSocketPP")
         macros = cb.build_macros([cb.BlockInstall(manifest=m, mode=cb.MODE_REFERENCE)])
         self.assertIn(r"$(CinderRoot)\include\asio", macros.include_paths)
-        # The block-local path uses $(CinderBlocksDir) as usual.
         self.assertIn(r"$(CinderBlocksDir)\Cinder-WebSocketPP\src", macros.include_paths)
 
     def test_multiple_blocks_concatenate(self):
         macros = cb.build_macros([_install("OSC"), _install("Cinder-NDI")])
-        # Both block-local include paths appear, OSC first then NDI (input order).
         self.assertEqual(
             macros.include_paths,
             r"$(CinderBlocksDir)\OSC\src"
@@ -1411,17 +1351,13 @@ class TestRegionContentBuilders(unittest.TestCase):
     def test_empty_manifest_list_yields_empty_itemgroup(self):
         out = cb.build_vcxproj_clcompile([])
         self.assertIn("<ItemGroup>", out)
-        # No ClCompile entries.
         self.assertNotIn("ClCompile", out)
 
     def test_filters_creates_per_block_filter_definition(self):
         out = cb.build_filters_filter([_install("OSC")])
-        # Top-level Blocks filter sits alongside Source Files / Header Files.
         self.assertIn(r'<Filter Include="Blocks">', out)
         self.assertIn(r'<Filter Include="Blocks\OSC">', out)
-        # Nested source subdir filter should also be defined.
         self.assertIn(r'<Filter Include="Blocks\OSC\src\cinder\osc">', out)
-        # Intermediate parents should be present too.
         self.assertIn(r'<Filter Include="Blocks\OSC\src\cinder">', out)
 
     def test_filters_src_include_split_for_ndi(self):
@@ -1448,7 +1384,6 @@ class TestRegionContentBuilders(unittest.TestCase):
         self.assertIn(r"<Filter>Blocks\OSC\src\cinder\osc</Filter>", out_h)
 
     def test_filter_guids_are_deterministic(self):
-        # Same block -> same GUID on every call.
         a = cb.build_filters_filter([_install("OSC")])
         b = cb.build_filters_filter([_install("OSC")])
         self.assertEqual(a, b)
@@ -1492,16 +1427,14 @@ class TestCmdAddRemoveUpdate(unittest.TestCase):
     def test_add_osc_populates_vcxproj_regions(self):
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "AddOsc")
-            project = vcx.parent.parent  # vc2022/.. = project root
+            project = vcx.parent.parent
             self.assertEqual(_run_cli("add", "OSC", "--project", str(project)), 0)
 
             text = vcx.read_text(encoding="utf-8")
-            # Macro value populated.
             self.assertIn(
                 r"<CinderBlocksIncludePaths>$(CinderBlocksDir)\OSC\src</CinderBlocksIncludePaths>",
                 text,
             )
-            # ClCompile / ClInclude entries present.
             self.assertIn(
                 r'<ClCompile Include="$(CinderBlocksDir)\OSC\src\cinder\osc\Osc.cpp" />',
                 text,
@@ -1511,7 +1444,6 @@ class TestCmdAddRemoveUpdate(unittest.TestCase):
                 text,
             )
 
-            # Sidecar JSON present with the expected entry.
             sidecar = cb.load_sidecar(project)
             self.assertIn("OSC", sidecar["blocks"])
             self.assertTrue(sidecar["blocks"]["OSC"]["explicit"])
@@ -1523,7 +1455,6 @@ class TestCmdAddRemoveUpdate(unittest.TestCase):
             self.assertEqual(_run_cli("add", "TUIO", "--project", str(project)), 0)
 
             sidecar = cb.load_sidecar(project)
-            # Both installed, TUIO explicit, OSC auto.
             self.assertIn("TUIO", sidecar["blocks"])
             self.assertIn("OSC", sidecar["blocks"])
             self.assertTrue(sidecar["blocks"]["TUIO"]["explicit"])
@@ -1536,7 +1467,6 @@ class TestCmdAddRemoveUpdate(unittest.TestCase):
             project = vcx.parent.parent
             self.assertEqual(_run_cli("add", "OSC", "--project", str(project)), 0)
             after_first = vcx.read_bytes()
-            # Second add should be a no-op for the project files.
             _run_cli("add", "OSC", "--project", str(project))
             self.assertEqual(vcx.read_bytes(), after_first)
 
@@ -1550,7 +1480,6 @@ class TestCmdAddRemoveUpdate(unittest.TestCase):
                 0,
             )
             self.assertEqual(vcx.read_bytes(), original)
-            # Sidecar should not have been created either.
             self.assertIsNone(cb.load_sidecar(project))
 
     def test_remove_keeps_scaffold_but_empties_regions(self):
@@ -1563,20 +1492,15 @@ class TestCmdAddRemoveUpdate(unittest.TestCase):
             self.assertEqual(_run_cli("remove", "OSC", "--project", str(project)), 0)
 
             text = vcx.read_text(encoding="utf-8")
-            # Scaffold markers still present.
             self.assertIn(cb.begin_marker(cb.REGION_PROPERTIES), text)
-            # OSC entries gone.
             self.assertNotIn(r"$(CinderBlocksDir)\OSC", text)
-            # Macro value empty again.
             self.assertIn(
                 "<CinderBlocksIncludePaths></CinderBlocksIncludePaths>", text
             )
-            # Sidecar still exists but blocks dict is empty.
             sidecar = cb.load_sidecar(project)
             self.assertEqual(sidecar["blocks"], {})
 
     def test_remove_then_unscaffold_restores_byte_identity(self):
-        # Full round-trip: add -> remove -> unscaffold = original bytes.
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "FullRound")
             project = vcx.parent.parent
@@ -1589,7 +1513,6 @@ class TestCmdAddRemoveUpdate(unittest.TestCase):
             _run_cli("--blocks-dir", str(BLOCKS_DIR),
                      "remove", "Cinder-NDI", "OSC", "--project", str(project))
 
-            # Explicit unscaffold to strip the dormant markers.
             editor = cb.ProjectEditor(vcx).load()
             self.assertTrue(editor.unscaffold())
 
@@ -1605,15 +1528,12 @@ class TestCmdAddRemoveUpdate(unittest.TestCase):
             vcx = _generate_project(tmp, "RefuseRemove")
             project = vcx.parent.parent
             _run_cli("add", "TUIO", "--project", str(project))
-            # OSC is now required by TUIO; remove should refuse.
             rc = _run_cli("remove", "OSC", "--project", str(project))
             self.assertNotEqual(rc, 0)
-            # OSC should still be installed.
             sidecar = cb.load_sidecar(project)
             self.assertIn("OSC", sidecar["blocks"])
 
     def test_remove_cascade_strips_orphaned_dependency(self):
-        # remove TUIO -> OSC was auto-pulled-in and should be removed too.
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "Cascade")
             project = vcx.parent.parent
@@ -1621,9 +1541,7 @@ class TestCmdAddRemoveUpdate(unittest.TestCase):
             self.assertEqual(_run_cli("remove", "TUIO", "--project", str(project)), 0)
 
             sidecar = cb.load_sidecar(project)
-            # Both should be gone.
             self.assertEqual(sidecar["blocks"], {})
-            # vcxproj should no longer reference either block.
             text = vcx.read_text(encoding="utf-8")
             self.assertNotIn(r"$(CinderBlocksDir)\TUIO", text)
             self.assertNotIn(r"$(CinderBlocksDir)\OSC", text)
@@ -1648,7 +1566,6 @@ class TestCmdAddRemoveUpdate(unittest.TestCase):
             vcx = _generate_project(tmp, "UpdateNoop")
             project = vcx.parent.parent
             _run_cli("add", "OSC", "--project", str(project))
-            # Re-running update should report "already in sync".
             rc = _run_cli("update", "--project", str(project))
             self.assertEqual(rc, 0)
 
@@ -1656,11 +1573,6 @@ class TestCmdAddRemoveUpdate(unittest.TestCase):
 # ===========================================================================
 # P3.1: Multi-block sequential adds (regression coverage)
 # ===========================================================================
-#
-# The user reported that adding multiple blocks back-to-back via separate
-# `add` invocations can corrupt the vcxproj. These tests exercise that flow
-# with increasingly tricky orderings (with deps, without deps, mixed modes,
-# re-adding after a remove). If any one fails, the multi-block bug is back.
 
 
 def _count_region(text: str, region: str) -> int:
@@ -1699,7 +1611,6 @@ def _assert_vcproj_well_formed(testcase: unittest.TestCase, vcx_path: Path):
     except ET.ParseError as e:
         testcase.fail(f"vcxproj is not well-formed XML: {e}")
 
-    # Filters file too.
     filters_path = vcx_path.with_suffix(".vcxproj.filters")
     flt_text = filters_path.read_text(encoding="utf-8")
     for region in (
@@ -1740,12 +1651,10 @@ class TestSequentialAdds(unittest.TestCase):
             self.assertEqual(_run_cli("add", "Box2D", "--project", str(project)), 0)
             _assert_vcproj_well_formed(self, vcx)
 
-            # All three blocks present in sidecar.
             sidecar = cb.load_sidecar(project)
             for folder in ("OSC", "Cairo", "Box2D"):
                 self.assertIn(folder, sidecar["blocks"])
 
-            # Each block contributes at least one ClCompile entry to the vcxproj.
             text = vcx.read_text(encoding="utf-8")
             self.assertIn(r"$(CinderBlocksDir)\OSC\src\cinder\osc\Osc.cpp", text)
             self.assertIn(r"$(CinderBlocksDir)\Cairo\src\Cairo.cpp", text)
@@ -1765,7 +1674,6 @@ class TestSequentialAdds(unittest.TestCase):
             _assert_vcproj_well_formed(self, vcx)
 
             sidecar = cb.load_sidecar(project)
-            # Both stay explicit (OSC from first add, TUIO from second).
             self.assertTrue(sidecar["blocks"]["OSC"]["explicit"])
             self.assertTrue(sidecar["blocks"]["TUIO"]["explicit"])
             # OSC's required_by picks up TUIO (the merge is union, not
@@ -1774,7 +1682,6 @@ class TestSequentialAdds(unittest.TestCase):
             self.assertEqual(sidecar["blocks"]["OSC"]["required_by"], ["TUIO"])
 
             text = vcx.read_text(encoding="utf-8")
-            # Exactly one entry for each (no duplicates from the merge).
             self.assertEqual(text.count(r"$(CinderBlocksDir)\OSC\src\cinder\osc\Osc.cpp"), 1)
             self.assertEqual(text.count(r"$(CinderBlocksDir)\TUIO\src\cinder\tuio\Tuio.cpp"), 1)
 
@@ -1791,13 +1698,10 @@ class TestSequentialAdds(unittest.TestCase):
             _assert_vcproj_well_formed(self, vcx)
 
             sidecar = cb.load_sidecar(project)
-            # OSC is now explicit (user asked for it directly).
             self.assertTrue(sidecar["blocks"]["OSC"]["explicit"])
-            # TUIO still references OSC in its required_by.
             self.assertIn("TUIO", sidecar["blocks"]["OSC"]["required_by"])
 
     def test_five_blocks_back_to_back(self):
-        # Stress test: many sequential adds, including a dep chain.
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "SeqFive")
             project = vcx.parent.parent
@@ -1806,13 +1710,10 @@ class TestSequentialAdds(unittest.TestCase):
                 _assert_vcproj_well_formed(self, vcx)
 
             sidecar = cb.load_sidecar(project)
-            # All five folders (or their auto-pulled deps) should be present.
             for folder in SEQ_ADD_BLOCKS_CINDER:
                 self.assertIn(folder, sidecar["blocks"])
 
     def test_add_then_remove_then_add(self):
-        # add OSC, remove OSC, add OSC again — the re-add must repopulate
-        # the regions without leaving stale markers from the remove.
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "SeqReadd")
             project = vcx.parent.parent
@@ -1843,13 +1744,11 @@ class TestSequentialAdds(unittest.TestCase):
             # Sanity: the freshly-generated bytes match (same name → same GUID).
             self.assertEqual(vcx_a.read_bytes(), vcx_b.read_bytes())
 
-            # Batch A: one call with three blocks
             self.assertEqual(_run_cli(
                 "add", "OSC", "Cairo", "Box2D",
                 "--project", str(project_a)
             ), 0)
 
-            # Batch B: three sequential calls
             self.assertEqual(_run_cli("add", "OSC", "--project", str(project_b)), 0)
             self.assertEqual(_run_cli("add", "Cairo", "--project", str(project_b)), 0)
             self.assertEqual(_run_cli("add", "Box2D", "--project", str(project_b)), 0)
@@ -1859,15 +1758,12 @@ class TestSequentialAdds(unittest.TestCase):
             # Region contents are derived deterministically from the sidecar
             # (sorted by folder), so both should produce identical bytes.
             self.assertEqual(text_a, text_b)
-            # Same for filters.
             self.assertEqual(
                 vcx_a.with_suffix(".vcxproj.filters").read_text(encoding="utf-8"),
                 vcx_b.with_suffix(".vcxproj.filters").read_text(encoding="utf-8"),
             )
 
     def test_full_round_trip_after_sequential_adds(self):
-        # Add 3 blocks sequentially, then remove all 3, then unscaffold —
-        # the project must return to its original generate_project.py bytes.
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "SeqFullRound")
             project = vcx.parent.parent
@@ -1909,10 +1805,8 @@ class TestCopyModeHelpers(unittest.TestCase):
             dst = cb.copy_block_to_project(m, proj)
             self.assertTrue(dst.is_dir())
             self.assertTrue((dst / "src" / "SerialDevice.cpp").is_file())
-            # samples dir must NOT be copied.
             self.assertFalse((dst / "samples").exists(),
                              f"samples should be excluded but exists at {dst}")
-            # tidy up
             self.assertTrue(cb.remove_block_from_project(proj, m.folder_name))
 
     def test_remove_returns_false_when_not_present(self):
@@ -1922,18 +1816,15 @@ class TestCopyModeHelpers(unittest.TestCase):
             self.assertFalse(cb.remove_block_from_project(proj, "Whatever"))
 
     def test_copy_overwrites_existing_destination(self):
-        # Re-copy should produce a clean mirror, not layered on prior contents.
         with _SameDriveTempDir() as tmp:
             proj = tmp / "P"
             (proj / "vc2022").mkdir(parents=True)
             m = _manifest("OSC")
             cb.copy_block_to_project(m, proj)
-            # Pollute the destination with a stray file.
             stray = cb._local_block_dir(proj, m.folder_name) / "stray.txt"
             stray.write_text("noise")
             self.assertTrue(stray.exists())
 
-            # Re-copy; stray file should be gone.
             cb.copy_block_to_project(m, proj)
             self.assertFalse(stray.exists())
 
@@ -1949,19 +1840,16 @@ class TestCmdCopyMode(unittest.TestCase):
                 _run_cli("add", "OSC", "--project", str(project), "--mode", "copy"),
                 0,
             )
-            # Block files are now under <project>/blocks/OSC/.
             self.assertTrue((project / "blocks" / "OSC" / "src" / "cinder" / "osc" /
                              "Osc.cpp").is_file())
             self.assertTrue((project / "blocks" / "OSC" / "src" / "cinder" / "osc" /
                              "Osc.h").is_file())
 
             text = vcx.read_text(encoding="utf-8")
-            # Macro value uses the local macro, not the shared tree.
             self.assertIn(
                 r"<CinderBlocksIncludePaths>$(CinderBlocksLocalDir)\OSC\src</CinderBlocksIncludePaths>",
                 text,
             )
-            # ClCompile/ClInclude entries point at the local copy.
             self.assertIn(
                 r'<ClCompile Include="$(CinderBlocksLocalDir)\OSC\src\cinder\osc\Osc.cpp" />',
                 text,
@@ -1971,11 +1859,9 @@ class TestCmdCopyMode(unittest.TestCase):
                 text,
             )
 
-            # .props file defines CinderBlocksLocalDir.
             props_text = vcx.with_suffix(".props").read_text(encoding="utf-8")
             self.assertIn("<CinderBlocksLocalDir>", props_text)
 
-            # Sidecar records the mode.
             sidecar = cb.load_sidecar(project)
             self.assertEqual(sidecar["blocks"]["OSC"]["mode"], "copy")
 
@@ -2004,7 +1890,6 @@ class TestCmdCopyMode(unittest.TestCase):
                 0,
             )
             self.assertFalse((project / "blocks" / "OSC").exists())
-            # The empty blocks/ parent dir should also be cleaned up.
             self.assertFalse((project / "blocks").exists())
 
     def test_copy_mode_with_dependency_copies_dep_too(self):
@@ -2015,15 +1900,12 @@ class TestCmdCopyMode(unittest.TestCase):
                 _run_cli("add", "TUIO", "--project", str(project), "--mode", "copy"),
                 0,
             )
-            # Both TUIO and its auto-pulled OSC dep should be copied locally.
             self.assertTrue((project / "blocks" / "TUIO").exists())
             self.assertTrue((project / "blocks" / "OSC").exists())
 
             text = vcx.read_text(encoding="utf-8")
-            # Both blocks emit $(CinderBlocksLocalDir) paths.
             self.assertIn(r"$(CinderBlocksLocalDir)\TUIO", text)
             self.assertIn(r"$(CinderBlocksLocalDir)\OSC", text)
-            # No reference-mode paths leak through.
             self.assertNotIn(r"$(CinderBlocksDir)\TUIO", text)
             self.assertNotIn(r"$(CinderBlocksDir)\OSC", text)
 
@@ -2037,16 +1919,13 @@ class TestCmdCopyMode(unittest.TestCase):
             _run_cli("--blocks-dir", str(BLOCKS_DIR),
                      "add", "Watchdog", "--project", str(project), "--mode", "copy")
 
-            # Only Watchdog is locally copied.
             self.assertFalse((project / "blocks" / "OSC").exists())
             self.assertTrue((project / "blocks" / "Watchdog").exists())
 
             text = vcx.read_text(encoding="utf-8")
-            # IncludePaths mixes both anchors.
             self.assertIn(r"$(CinderBlocksDir)\OSC\src", text)
             self.assertIn(r"$(CinderBlocksLocalDir)\Watchdog\include", text)
 
-            # Removing the copy-mode block leaves the reference-mode one intact.
             _run_cli("--blocks-dir", str(BLOCKS_DIR),
                      "remove", "Watchdog", "--project", str(project))
             self.assertFalse((project / "blocks" / "Watchdog").exists())
@@ -2055,17 +1934,14 @@ class TestCmdCopyMode(unittest.TestCase):
             self.assertNotIn("Watchdog", sidecar["blocks"])
 
     def test_update_resyncs_copy_mode_blocks(self):
-        # `update` re-copies so files removed upstream disappear locally.
         with _SameDriveTempDir() as tmp:
             vcx = _generate_project(tmp, "UpdateResync")
             project = vcx.parent.parent
             _run_cli("add", "OSC", "--project", str(project), "--mode", "copy")
 
-            # Pollute the local copy.
             stray = project / "blocks" / "OSC" / "stray.txt"
             stray.write_text("noise")
             self.assertTrue(stray.exists())
 
-            # Update should re-sync and remove the stray file.
             self.assertEqual(_run_cli("update", "--project", str(project)), 0)
             self.assertFalse(stray.exists())

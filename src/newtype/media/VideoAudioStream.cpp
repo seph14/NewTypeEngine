@@ -136,10 +136,10 @@ bool VideoAudioStream::read_next(float* dst, size_t maxFrames, size_t& outFrames
         HRESULT hr = _reader->ReadSample(
             MF_SOURCE_READER_FIRST_AUDIO_STREAM,
             0,           // synchronous (no callback configured)
-            nullptr,     // actualStreamIndex out
-            &flags,      // streamFlags out
-            &pts,        // timestamp out
-            &sample);    // sample out
+            nullptr,
+            &flags,
+            &pts,
+            &sample);
 
         if (FAILED(hr)) {
             CI_LOG_E("VideoAudioStream: ReadSample failed: hr=0x" << std::hex << hr);
@@ -234,6 +234,6 @@ void VideoAudioStream::close() {
     }
 }
 
-} // namespace newtype::media
+}
 
-#endif // NT_ENABLE_MEDIA_PLAYER && NT_ENABLE_AUDIO
+#endif

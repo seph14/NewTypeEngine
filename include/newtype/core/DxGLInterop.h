@@ -44,7 +44,6 @@ public:
                 GLint glFormat = GL_RGBA32F);
     ~DxGLInterop();
 
-    // Non-copyable, non-movable
     DxGLInterop(const DxGLInterop&) = delete;
     DxGLInterop& operator=(const DxGLInterop&) = delete;
     DxGLInterop(DxGLInterop&&) = delete;
@@ -78,7 +77,6 @@ private:
     void _create_resources();
     void _destroy_resources();
 
-    // DX12 resources
     ComPtr<ID3D12Device>              _device;
     ComPtr<ID3D12CommandQueue>        _copyQueue;    // separate queue — never touches LuisaCompute's queue
     ComPtr<ID3D12Resource>            _sharedTexture;
@@ -89,13 +87,11 @@ private:
     HANDLE                            _fenceHandle  = nullptr;
     uint64_t                          _fenceValue   = 0;
 
-    // GL resources
     GLuint                 _memoryObject = 0;
     GLuint                 _semaphore    = 0;
     GLuint                 _glTextureId  = 0;
     ci::gl::Texture2dRef   _glTexture;
 
-    // Config
     uint32_t    _width  = 0;
     uint32_t    _height = 0;
     DXGI_FORMAT _dxFormat;
@@ -103,4 +99,4 @@ private:
     bool        _valid = false;
 };
 
-} // namespace newtype::gl_interop
+}

@@ -48,7 +48,6 @@ public:
     void register_cloud(void* cloud);
     void unregister_cloud(void* cloud);
 
-    // Accessors
     [[nodiscard]] const luisa::compute::Buffer<luisa::half>& occupancy() const noexcept { return _occupancy; }
     [[nodiscard]] const luisa::compute::Buffer<uint>&   summary() const noexcept { return _summary; }
     [[nodiscard]] const luisa::compute::Buffer<uint>&   occupiedCount() const noexcept { return _occupiedCount; }
@@ -59,27 +58,9 @@ public:
     [[nodiscard]] luisa::uint total_voxels() const noexcept { return _totalVoxels; }
     [[nodiscard]] bool created() const noexcept { return _created; }
 
-    // Bundle all GPU resources for passing as a single shader argument.
-    // Params passed as scalar constants (not buffer read) to avoid LUISA_STRUCT layout issues.
-    struct Resources {
-        const luisa::compute::Buffer<luisa::half>& occupancy;
-        const luisa::compute::Buffer<uint>& summary;
-        const luisa::compute::Buffer<uint>& occupied_count;
-        luisa::float3 bounds_min;
-        luisa::float3 bounds_max;
-        luisa::uint3  resolution;
-        float         cell_size;
-        luisa::uint3  summary_resolution;
-    };
-    [[nodiscard]] Resources gpu_resources() const noexcept {
-        return Resources{
-            _occupancy, _summary, _occupiedCount,
-            _params.bounds_min, _params.bounds_max,
-            _params.resolution, _params.cell_size,
-            _params.summary_resolution
-        };
-    }
-
+    // The 3 buffers are engine bindless slots (render/EngineBindlessSlots.h);
+    // the scalars ride the registered VoxelGridParams (passed by value from
+    // params()).
     static constexpr luisa::uint kBlockSize = 8u;
 
 private:
@@ -102,7 +83,6 @@ private:
 
     luisa::vector<void*> _registeredClouds;
 
-    // Compiled kernels
     luisa::compute::Shader<1,
         luisa::compute::Buffer<luisa::half>,
         luisa::uint
@@ -142,13 +122,7 @@ private:
     > _buildSummaryShader;
 };
 
-} // namespace newtype::scene
+}
 
-// LUISA_STRUCT registration
 LUISA_STRUCT(newtype::scene::VoxelGridParams,
              bounds_min, bounds_max, resolution, cell_size, summary_resolution) {};
-
-// Binding group: bundles VoxelGrid GPU resources + scalar params into a single shader parameter
-LUISA_BINDING_GROUP(newtype::scene::VoxelGrid::Resources,
-                    occupancy, summary, occupied_count,
-                    bounds_min, bounds_max, resolution, cell_size, summary_resolution) {};

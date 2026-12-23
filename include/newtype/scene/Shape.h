@@ -1,6 +1,3 @@
-//
-// Created by Claude on 2026/03/23.
-//
 
 #pragma once
 
@@ -41,9 +38,9 @@ struct MeshView {
  * Bit flags stored in Shape::Handle for shader-side queries.
  */
 enum ShapeProperty : uint {
-    PROPERTY_HAS_VERTEX_NORMAL   = 1u << 0u,  // Mesh has per-vertex normals
-    PROPERTY_HAS_VERTEX_UV       = 1u << 1u,  // Mesh has texture coordinates
-    PROPERTY_HAS_VERTEX_TANGENT  = 1u << 7u,  // Mesh has per-vertex tangents
+    PROPERTY_HAS_VERTEX_NORMAL   = 1u << 0u,
+    PROPERTY_HAS_VERTEX_UV       = 1u << 1u,
+    PROPERTY_HAS_VERTEX_TANGENT  = 1u << 7u,
     PROPERTY_HAS_SURFACE         = 1u << 2u,  // Shape has material
     PROPERTY_HAS_LIGHT           = 1u << 3u,  // Shape is emissive
     PROPERTY_HAS_MEDIUM          = 1u << 4u,  // Shape has participating medium
@@ -69,15 +66,14 @@ enum ShapeProperty : uint {
  */
 class Shape {
 public:
-    class Handle;  // Forward declaration
+    class Handle;
 
 protected:
-    uint _properties = 0;  // Property flags
+    uint _properties = 0;
 
 public:
     virtual ~Shape() = default;
 
-    /// Check if shape is a triangle mesh
     [[nodiscard]] virtual bool is_mesh() const noexcept { return false; }
 
     /// Get mesh view (only valid if is_mesh() == true)
@@ -85,7 +81,6 @@ public:
         return MeshView{{}, {}};
     }
 
-    /// Get property flags
     [[nodiscard]] uint properties() const noexcept { return _properties; }
 
     /// Set/clear a property flag at runtime (e.g. PROPERTY_INVISIBLE_TO_CAMERA).
@@ -94,7 +89,6 @@ public:
         _properties = value ? (_properties | flag) : (_properties & ~flag);
     }
 
-    /// Check specific properties
     [[nodiscard]] bool has_vertex_normal() const noexcept {
         return (_properties & PROPERTY_HAS_VERTEX_NORMAL) != 0;
     }
@@ -179,7 +173,7 @@ public:
     /// Decode packed uint4 into Handle
     [[nodiscard]] static Shape::Handle decode(Expr<luisa::uint4> compressed) noexcept;
 
-public: // Shader accessors
+public:
     [[nodiscard]] auto geometry_buffer_base() const noexcept { return _buffer_base; }
     [[nodiscard]] auto property_flags() const noexcept { return _properties; }
     [[nodiscard]] auto vertex_buffer_id() const noexcept {
@@ -221,6 +215,6 @@ public: // Shader accessors
     }
 };
 
-} // namespace newtype::scene
+}
 
 LUISA_DISABLE_DSL_ADDRESS_OF_OPERATOR(newtype::scene::Shape::Handle)

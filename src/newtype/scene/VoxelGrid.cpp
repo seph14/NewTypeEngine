@@ -15,7 +15,6 @@ void VoxelGrid::create(uint base_resolution, float3 bounds_min, float3 bounds_ma
     float max_extent = max(max(extent.x, extent.y), extent.z);
     float cell_size = max_extent / static_cast<float>(base_resolution);
 
-    // Per-axis resolution — each axis gets extent/cell_size cells
     uint3 res = make_uint3(
         max(1u, static_cast<uint>(ceil(extent.x / cell_size))),
         max(1u, static_cast<uint>(ceil(extent.y / cell_size))),
@@ -29,7 +28,6 @@ void VoxelGrid::create(uint base_resolution, float3 bounds_min, float3 bounds_ma
     _params.resolution = res;
     _params.cell_size = cell_size;
 
-    // Summary grid: one coarse cell per kBlockSize³ fine cells
     _summaryRes = make_uint3(
         (res.x + kBlockSize - 1u) / kBlockSize,
         (res.y + kBlockSize - 1u) / kBlockSize,
@@ -37,7 +35,7 @@ void VoxelGrid::create(uint base_resolution, float3 bounds_min, float3 bounds_ma
     _totalSummary = _summaryRes.x * _summaryRes.y * _summaryRes.z;
     _params.summary_resolution = _summaryRes;
 
-    // Allocate occupancy buffers (zeroed by clear() before first use)
+    // Zeroed by clear() before first use." (drops "Allocate occupancy buffers" restatement; keeps cross-function zeroing contract)
     _occupancy     = _device.create_buffer<half>(_totalVoxels);
     _occupancyTemp = _device.create_buffer<half>(_totalVoxels);
     _summary       = _device.create_buffer<uint>(_totalSummary);
@@ -61,7 +59,6 @@ void VoxelGrid::_compileShaders() {
         };
     });
 
-    // Voxelize: per-axis resolution with uniform cell_size
     _voxelizeShader = _device.compile<1>(
         [&](BufferVar<half> occupancy,
             BufferVar<float3> positions,
@@ -78,7 +75,6 @@ void VoxelGrid::_compileShaders() {
         Float3 pos = positions.read(idx);
         Float3 extent = bounds_max - bounds_min;
 
-        // Per-axis cell coordinate
         Float3 cell_f = (pos - bounds_min) * make_float3(cast<Float>(grid_res.x),
                                                            cast<Float>(grid_res.y),
                                                            cast<Float>(grid_res.z)) / extent;
@@ -115,15 +111,12 @@ void VoxelGrid::_compileShaders() {
         Float  radius = particle.w * radius_scale;
         Float3 extent = bounds_max - bounds_min;
 
-        // Cell size (uniform across all axes)
         Float cell_size = max(max(extent.x, extent.y), extent.z)
                         / cast<Float>(max(max(grid_res.x, grid_res.y), grid_res.z));
 
-        // Cell radius: how many cells the sphere spans in each direction
         Float cell_radius_f = max(radius / cell_size, 0.0f);
         Int cell_radius = cast<int>(ceil(cell_radius_f));
 
-        // Center cell
         Float3 cell_f = (pos - bounds_min) * make_float3(cast<Float>(grid_res.x),
                                                            cast<Float>(grid_res.y),
                                                            cast<Float>(grid_res.z)) / extent;
@@ -131,7 +124,6 @@ void VoxelGrid::_compileShaders() {
                                 cast<int>(cell_f.y),
                                 cast<int>(cell_f.z));
 
-        // Loop over AABB of cells overlapped by the sphere
         Int3 lo = max(center - cell_radius, make_int3(0));
         Int3 hi = min(center + cell_radius,
                       make_int3(cast<int>(grid_res.x) - 1,
@@ -146,7 +138,6 @@ void VoxelGrid::_compileShaders() {
                 Int cy = lo.y + dy;
                 $for(dx, hi.x - lo.x + 1) {
                     Int cx = lo.x + dx;
-                    // Cell center in world space
                     Float3 cell_center = bounds_min + cell_size * (make_float3(
                         cast<Float>(cx) + 0.5f,
                         cast<Float>(cy) + 0.5f,
@@ -163,9 +154,6 @@ void VoxelGrid::_compileShaders() {
         };
     });
 
-    // Dilation: 3x3x3 max-filter with shared memory tile (3D dispatch)
-    // Each 8x8x8 block loads a 10x10x10 shared tile (1-cell border).
-    // 512 threads cooperatively load 1000 cells (2 passes), then read from SM.
     _dilateShader = _device.compile<3>(
         [&](BufferVar<half> src, BufferVar<half> dst, UInt3 res) noexcept {
         set_block_size(8u, 8u, 8u);
@@ -176,8 +164,8 @@ void VoxelGrid::_compileShaders() {
 
         constexpr uint B = 8u;
         constexpr uint T = B + 2u;
-        constexpr uint TILE_TOTAL = T * T * T;   // 1000
-        constexpr uint BLOCK_TOTAL = B * B * B;  // 512
+        constexpr uint TILE_TOTAL = T * T * T;
+        constexpr uint BLOCK_TOTAL = B * B * B;
 
         Shared<float> tile(TILE_TOTAL);
 
@@ -186,7 +174,6 @@ void VoxelGrid::_compileShaders() {
 
         UInt flat_tid = lid.x + lid.y * B + lid.z * B * B;
 
-        // Pass 0: each thread loads tile cell #flat_tid
         {
             UInt si = flat_tid;
             UInt tz = si / (T * T);
@@ -207,7 +194,6 @@ void VoxelGrid::_compileShaders() {
             };
         }
 
-        // Pass 1: each thread loads tile cell #(flat_tid + 512)
         $if(flat_tid + BLOCK_TOTAL < TILE_TOTAL) {
             UInt si = flat_tid + BLOCK_TOTAL;
             UInt tz = si / (T * T);
@@ -230,12 +216,10 @@ void VoxelGrid::_compileShaders() {
 
         sync_block();
 
-        // Shared memory coords for this thread's cell (1-cell border offset)
         UInt sx = lid.x + 1u;
         UInt sy = lid.y + 1u;
         UInt sz = lid.z + 1u;
 
-        // 3x3x3 max-filter from shared memory
         Float max_density = 0.f;
         $for(dz, 3u) {
             $for(dy, 3u) {
@@ -246,7 +230,6 @@ void VoxelGrid::_compileShaders() {
             };
         };
 
-        // Write result for valid voxels
         dst.write(coord.x + coord.y * res.x + coord.z * res.x * res.y,
                       cast<half>(max_density));
     });
@@ -314,7 +297,6 @@ void VoxelGrid::clear(Stream& stream) {
 
 void VoxelGrid::buildSummary(Stream& stream) {
     if (!_created || _totalSummary == 0u) return;
-    // Reset count, then build summary + count in one dispatch
     static const uint zero = 0u;
     _occupiedCount.view(0u, 1u).copy_from(&zero);
     stream << _buildSummaryShader(
@@ -378,4 +360,4 @@ void VoxelGrid::unregister_cloud(void* cloud) {
     }
 }
 
-} // namespace newtype::scene
+}

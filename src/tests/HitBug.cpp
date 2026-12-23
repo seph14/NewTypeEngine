@@ -32,18 +32,6 @@ namespace {
             auto& stream = core::Renderer::stream();
             auto matPool = pipeline.material();
 
-            /* {
-                // warm area light panel above the grid
-                auto litMatIdx = pipeline.addMaterial("lit2",
-                    render::make_emissive(8.f * tolc(Color::hex(0xFFD5B8))));
-                TriMesh whiteLightMesh = TriMesh(geom::Plane().normal(vec3(-.707f, -.707f, 0.f)).size(vec2(10.f, 50.f)));
-                auto whiteLight = scene::make_light(device, whiteLightMesh, litMatIdx);
-
-                auto whiteLightTransform = scene::StaticTransform::create(tolc(glm::translate(vec3(10.f, 10.f, 0.f))));
-                auto sideLit = pipeline.addLightShape(std::move(whiteLight), whiteLightTransform.get());
-                pipeline.setShapeCameraVisibility(sideLit, false);
-            }*/
-
             {
                 scene::StaticTransform identity;
                 auto groundMatIdx = pipeline.addMaterial("ground", render::make_diffuse());
@@ -53,7 +41,6 @@ namespace {
                 pipeline.addShape(std::move(groundMesh), &identity);
             }
 
-            // High-frequency checker backdrop (64x32 cells of 8 texels).
             constexpr int kCheckerW = 512, kCheckerH = 256, kCheckerCell = 8;
             ci::Surface8u checker(kCheckerW, kCheckerH, true);
             {
@@ -87,8 +74,8 @@ namespace {
         
     };
 
-} // anonymous namespace
+}
 
 namespace newtype::test {
     ScenePtr createHitBugScene() { return std::make_unique<HitBugScene>(); }
-} // namespace newtype::test
+}

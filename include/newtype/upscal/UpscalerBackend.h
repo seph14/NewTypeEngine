@@ -56,7 +56,7 @@ public:
                         uint displayWidth, uint displayHeight) = 0;
 
     // Submits the upscale dispatch on the stream. color/depth/velocity are at
-    // render resolution; output is FLOAT4 HDR at display resolution.
+    // render resolution; output is RGBA16F HDR at display resolution.
     virtual void dispatch(luisa::compute::Stream& stream,
                           luisa::compute::Image<float>& color,
                           luisa::compute::Image<float>& depth,
@@ -68,5 +68,5 @@ public:
     virtual void shutdown() = 0;
 };
 
-} // namespace upscal
-} // namespace newtype
+}
+}

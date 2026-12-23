@@ -230,8 +230,8 @@ struct ConductorParams {
     int rmaTexIdx         {-1};
     // Complex IOR — the only conductor mode. Defaults: Aluminium
     // (keep in sync with kMetalPresets[MetalPreset::Aluminum]).
-    luisa::float3 eta     {1.357068f, 0.876447f, 0.646272f};  // written to MaterialData.attenuation (overloaded)
-    luisa::float3 k       {7.587795f, 6.447291f, 5.590148f};  // written to MaterialData.conductor_k
+    luisa::float3 eta     {1.357068f, 0.876447f, 0.646272f};
+    luisa::float3 k       {7.587795f, 6.447291f, 5.590148f};
 
     MaterialData to_data() const {
         MaterialData d{};
@@ -740,4 +740,4 @@ inline MaterialData make_fabric(
     return p.to_data();
 }
 
-} // namespace newtype::render
+}

@@ -60,6 +60,12 @@ public:
     [[nodiscard]] const luisa::compute::Buffer<luisa::float4x4> &transform_buffer() const noexcept { return _gpuTransforms; }
 
     /// Read back GPU buffer to CPU mirror, marks dirty. Call after compute shader finishes.
+    /// Contract under pipelined submission: this is a
+    /// BLOCKING pull — the copy + synchronize waits everything queued on
+    /// `stream`, including the previous frame's tail when called mid-frame
+    /// on the render stream. External writers targeting frame k's upload
+    /// should either pass a private stream or accept the drain; the readback
+    /// value then reflects all work submitted so far.
     void apply_gpu_transforms(luisa::compute::Stream &stream) noexcept;
 
     // --- Per-instance material layers (applied on the next flush) ---
@@ -75,7 +81,7 @@ public:
     /// instance unchanged).
     void set_materials(luisa::span<const uint32_t> layers) noexcept;
 
-    // --- Per-instance custom data (track B2; applied on the next flush) ---
+    // --- Per-instance custom data (applied on the next flush) ---
 
     /// Queue one float4 of an instance's 64 B user-params row (slot 0..3,
     /// readable shader-side via instance_params). Applied via
@@ -103,13 +109,13 @@ private:
     MeshShape *_prototype;                              // Non-owning
     uint _count;
 
-    luisa::vector<luisa::float4x4> _cpuTransforms;     // CPU mirror
-    luisa::compute::Buffer<luisa::float4x4> _gpuTransforms; // GPU buffer
-    luisa::vector<ShapeId> _instanceIds;               // Per-instance ShapeIds
+    luisa::vector<luisa::float4x4> _cpuTransforms;
+    luisa::compute::Buffer<luisa::float4x4> _gpuTransforms;
+    luisa::vector<ShapeId> _instanceIds;
     // Queued per-instance layer swaps (kInheritMaterialLayers = nothing
     // pending); applied and cleared in flush_transform_updates.
     luisa::vector<uint32_t> _pendingMaterials;
-    // Queued per-instance user-param writes (track B2); applied and cleared
+    // Queued per-instance user-param writes; applied and cleared
     // in flush_transform_updates alongside _pendingMaterials.
     struct PendingUserParam { uint index; uint slot; luisa::float4 value; };
     luisa::vector<PendingUserParam> _pendingUserParams;
@@ -117,4 +123,4 @@ private:
     bool _dirty = false;
 };
 
-} // namespace newtype::scene
+}

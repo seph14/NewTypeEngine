@@ -41,7 +41,7 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 
 		UInt2 pixelPos = dispatch_id().xy();
 		auto c = consts.read(0u);
-		// Compile-time projection tag (§9 perf fix): C++ constant — every
+		// Compile-time projection tag: C++ constant — every
 		// projection condition below folds in DXC, so the perspective build
 		// keeps the pre-projection instruction sequence.
 		const uint bakedProjection = _bakedProjection;
@@ -51,20 +51,16 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 		Float2 rectSizeInv = make_float2(c.gRectSizeInvX, c.gRectSizeInvY);
 		Float denoisingRange = c.gDenoisingRange;
 
-		// Tile-based early out
 		UInt2 tilePos = pixelPos >> 4u;
-		//Float isSky = gIn_Tiles.read(tilePos).x;
 		$if(Expr{ gIn_Tiles.read(tilePos).x != 0.0f } | pixelPos.x >= rectW | pixelPos.y >= rectH) {
 			$return();
 		};
 
-		// Early out if beyond denoising range
 		Float centerViewZ = luisa::compute::abs(gIn_ViewZ.read(pixelPos).x);
 		$if(centerViewZ > denoisingRange) {
 			$return();
 		};
 
-		// Read center data
 		Float4 centerNR = gIn_Normal_Roughness.read(pixelPos);
 		Float3 centerNormal = luisa::compute::normalize(centerNR.xyz() * 2.0f - 1.0f);
 		Float centerPackedNR   = centerNR.w;
@@ -75,18 +71,14 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 		Float historyLength = 255.0f * _hlRead2.x;
 		Float specConf = _hlRead2.y;
 
-		// Center diffuse + variance
 		Float4 centerDiff = in_Diff.read(pixelPos);
 		Float centerLum = luminance(centerDiff.xyz());
 		Float centerVar = centerDiff.w;
-		// Center specular
 		Float4 centerSpec = in_Spec.read(pixelPos);
 		Float centerSpecLum = luminance(centerSpec.xyz());
 
 		// NRD RELAX_Atrous.cs.hlsl:120 — diffuse normal weight param uses lobeFraction
-		// directly (no relaxation). The invented normalRelaxFactor below used to widen
-		// the acceptance cone by gNormalEdgeStoppingRelaxation, letting cross-curvature
-		// neighbors leak noise into the diffuse filter on metal under rotation.
+		// directly (no relaxation).
 		Float lobeFraction = c.gLobeAngleFraction / luisa::compute::sqrt(cast<Float>(stepSize));
 		lobeFraction = lerp(0.99f, lobeFraction, luisa::compute::saturate(historyLength / 5.0f));
 
@@ -103,7 +95,6 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 		// Simplified: uses diffuse lobe fraction for roughness-disabled path
 		Float specNormalWeightParamSimplified = 1.0f / luisa::compute::max(
 			luisa::compute::atan(lobeFraction), 1.5f / 255.0f);
-		// Full: roughness-based cone angle with view-dependent weight
 		Float specLobeFraction = c.gLobeAngleFraction;
 		Float specRelaxation = luisa::compute::saturate(historyLength / 5.0f);
 		specRelaxation = specRelaxation * lerp(1.0f, specConf, c.gNormalEdgeStoppingRelaxation);
@@ -117,10 +108,7 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 
 		// Luminance weight inverse sigma.
 		// NRD RELAX_Atrous.cs.hlsl:104 — no history-length relaxation on luminance,
-		// only on normal weights (diffuseLobeAngleFraction :50). Earlier code here
-		// multiplied phiInv by lerp(0.2, 1.0, histLen/5); that was invented and
-		// disabled luminance edge-stopping during rotation when histLen drops,
-		// leaking noisy firefly neighbors into mirror surfaces.
+		// only on normal weights (diffuseLobeAngleFraction :50).
 		Float phiInv = 1.0f / luisa::compute::max(1e-4f,
 			c.gDiffPhiLuminance * luisa::compute::sqrt(luisa::compute::max(centerVar, 0.0f)));
 
@@ -128,20 +116,17 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 		Float specPhiInv = 1.0f / luisa::compute::max(1e-4f,
 			c.gSpecPhiLuminance * luisa::compute::sqrt(luisa::compute::max(centerSpec.w, 0.0f)));
 
-		// Luminance edge-stopping relaxation (only for early atrous passes)
 		Float specLumRelax = ite(cast<Float>(stepSize) <= 4.0f,
 			lerp(1.0f, specConf, c.gLuminanceEdgeStoppingRelaxation), 1.0f);
 
-		// Center world position (perspective)
 		Float2 clipXY = (make_float2(pixelPos) + 0.5f) * rectSizeInv * 2.0f - 1.0f;
 		Float3 frustumFwd = c.gFrustumForward.xyz();
 		Float3 frustumRight = c.gFrustumRight.xyz();
 		Float3 frustumUp = c.gFrustumUp.xyz();
 		// True-point reconstruction: viewZ * (fwd + right*cx + up*cy) — the
-		// inverse of Camera::generate_ray; Y-UP texel uv so +cy on the up term
-		// (the former -up mirrored positions; the viewZ/|rayDir| form was
-		// ray-distance semantics, inconsistent with the z-depth viewZ the
-		// TA/PrePass store). centerV must stay unit for the angle gates.
+		// inverse of Camera::generate_ray; Y-UP texel uv so +cy on the up
+		// term; viewZ is z-depth, not ray distance (the TA/PrePass store
+		// z-depth viewZ). centerV must stay unit for the angle gates.
 		// Point-origin projections: viewZ * pixel-direction(uv), exact under
 		// the same relative-position semantics.
 		Float3 reconDir = def((frustumFwd + frustumRight * clipXY.x + frustumUp * clipXY.y));
@@ -156,11 +141,7 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 		Float3 centerV = -luisa::compute::normalize(centerWorldPos);
 
 		// NRD RELAX_Atrous.cs.hlsl:133 — depth threshold is gDepthThreshold * centerViewZ.
-		// Invented stepSize*3 floor removed: it widened the binary plane-distance test
-		// at large step sizes, letting non-coplanar neighbors pass and leak noise into
-		// the diffuse filter under rotation.
 		Float depthThreshold = c.gDepthThreshold * centerViewZ;
-		//Float invDepthThreshold = 1.0f / luisa::compute::max(depthThreshold, 1e-6f);
 
 		// Accumulation: start with center pixel (Gaussian weight 0.44198^2)
 		Float centerW = 0.44198f * 0.44198f;
@@ -194,8 +175,6 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 		Int rectWint = cast<int>(rectW) - 1;
 		Int rectHint = cast<int>(rectH) - 1;
 
-		// === Normal Atrous 3x3 filter ===
-		// 3x3 neighborhood loop
 		$for(j, -1, 2) {
 			$for(i, -1, 2) {
 				$if(i == 0 & j == 0) {
@@ -250,18 +229,17 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 					$continue;
 				};
 
-				// Normal dot product (shared by diffuse + specular)
-				Float cosN = luisa::compute::max(luisa::compute::dot(centerNormal, sampleNormal), -1.0f);
+				Float cosN = luisa::compute::clamp(luisa::compute::dot(centerNormal, sampleNormal), -1.0f, 1.0f);
 				Float angle = luisa::compute::acos(cosN);
-				Float normalW = luisa::compute::clamp(
-					1.0f - luisa::compute::smoothstep(0.0f, 1.0f, luisa::compute::abs(angle * normalWeightParam)),
-					0.0f, 1.0f);
+				// P24d: abs and the outer clamp are identities here — angle =
+				// acos(clamped dot) ∈ [0, π], the param is positive, and
+				// 1 - smoothstep(0, 1, x >= 0) already lands in [0, 1].
+				Float normalW = 1.0f - luisa::compute::smoothstep(0.0f, 1.0f, angle * normalWeightParam);
 				Float diffMaterialW = ite(
 					luisa::compute::max(centerMaterialID, c.gDiffMinMaterial) == luisa::compute::max(sampleMaterialID, c.gDiffMinMaterial),
 					1.0f, 0.0f);
 				Float wDiffuse = w * normalW * diffMaterialW;
 
-				// Diffuse path (separate early-out)
 				$if(wDiffuse > 1e-4f) {
 					Float4 sampleDiff = in_Diff.read(sp);
 					Float sampleLum = luminance(sampleDiff.xyz());
@@ -277,7 +255,6 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 					};
 				};
 
-				// Specular path (uniform $if to skip unused weight computation)
 				Float wSpecPreLum = def(0.0f);
 				Float materialW = ite(
 					luisa::compute::max(centerMaterialID, c.gSpecMinMaterial) == luisa::compute::max(sampleMaterialID, c.gSpecMinMaterial),
@@ -287,7 +264,7 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 					Float3 sampleV = -luisa::compute::normalize(sampleWorldPos + c.gRoughnessEdgeStoppingRelaxation * centerWorldPos);
 					Float cosaV = luisa::compute::dot(centerV, sampleV);
 					Float cosa = luisa::compute::min(cosN, cosaV);
-					Float specA = luisa::compute::acos(luisa::compute::max(cosa, 0.0f));
+					Float specA = luisa::compute::acos(luisa::compute::clamp(cosa, 0.0f, 1.0f));
 					Float specT = luisa::compute::saturate(specA * invSpecAngleParam);
 					Float specSmoothed = specT * specT * (3.0f - 2.0f * specT);
 					Float normalWSpecular = luisa::compute::saturate(1.0f - specSmoothed * specF);
@@ -297,9 +274,8 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 					Float roughnessWSpecular = 1.0f - _dR_spec * _dR_spec * (3.0f - 2.0f * _dR_spec);
 					wSpecPreLum = w * normalWSpecular * roughnessWSpecular * materialW;
 				} $else {
-					Float normalWSpecSimplified = luisa::compute::clamp(
-						1.0f - luisa::compute::smoothstep(0.0f, 1.0f, luisa::compute::abs(angle * specNormalWeightParamSimplified)),
-						0.0f, 1.0f);
+					// P24d: dead abs + clamp (see the normalW note).
+					Float normalWSpecSimplified = 1.0f - luisa::compute::smoothstep(0.0f, 1.0f, angle * specNormalWeightParamSimplified);
 					wSpecPreLum = w * normalWSpecSimplified * materialW;
 				};
 
@@ -321,7 +297,6 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 			};
 		};
 
-		// Normalize diffuse
 		Float sumWSafe = luisa::compute::max(sumW, 1e-6f);
 		Float invW = 1.0f / sumWSafe;
 		Float4 filtered = make_float4(
@@ -338,7 +313,6 @@ void RelaxDenoiser::compileAtrous(Device& device) {
 
 		out_Diff.write(pixelPos, filtered);
 
-		// Normalize specular
 		Float sumSpecWSafe = luisa::compute::max(sumSpecW, 1e-6f);
 		Float specInvW = 1.0f / sumSpecWSafe;
 		Float4 filteredSpec = make_float4(
@@ -373,25 +347,43 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 
 		constexpr uint B = 8u;
 		constexpr uint BORDER = 2u;
-		constexpr uint T = B + 2u * BORDER;  // 12
-		constexpr uint TILE_TOTAL = T * T;   // 144
-		constexpr uint BLOCK_TOTAL = B * B;  // 64
+		constexpr uint T = B + 2u * BORDER;
+		constexpr uint TILE_TOTAL = T * T;
+		constexpr uint BLOCK_TOTAL = B * B;
 
-		// R3 wave/smem pass: vector tiles — one float4 element per cell instead
-		// of 4 scalar floats (Shared<float4> is a native LC type). Same values,
-		// same total footprint; 1 vector store/load per cell instead of 4
-		// scalar ops, and the consecutive-float4 access pattern is bank-
-		// conflict-free by construction (the scalar ×4 layout paid 2-way
-		// conflicts on the wrap groups of the 12-wide tap reads). vz stays
-		// scalar (1 channel).
+		// Vector tiles — one float4 element per cell instead of 4 scalar
+		// floats (Shared<float4> is a native LC type). Same values, same
+		// total footprint; 1 vector store/load per cell instead of 4 scalar
+		// ops, and the consecutive-float4 access pattern is bank-conflict-
+		// free by construction (the scalar ×4 layout paid 2-way conflicts on
+		// the wrap groups of the 12-wide tap reads). vz stays scalar
+		// (1 channel).
+		// fp16 variant (NT_RELAX_ATROUS_FP16_SMEM): identical VALUES — every
+		// preloaded input comes from fp16 storage (HALF4/HALF1 images), so
+		// the round-trip through half is exact — at half the footprint. The
+		// load/store adapters keep both variants source-identical below.
+#if NT_RELAX_ATROUS_FP16_SMEM
+		Shared<half4> nrTile(TILE_TOTAL);
+		Shared<half>  vzTile(TILE_TOTAL);
+		Shared<half4> diffTile(TILE_TOTAL);
+		Shared<half4> specTile(TILE_TOTAL);
+		auto tileLoad4 = [](const auto& tile, UInt i) { return cast<Float4>(tile.read(i)); };
+		auto tileLoad1 = [](const auto& tile, UInt i) { return cast<Float>(tile.read(i)); };
+		auto tileStore4 = [](auto& tile, UInt i, Float4 v) { tile.write(i, cast<half4>(v)); };
+		auto tileStore1 = [](auto& tile, UInt i, Float v) { tile.write(i, cast<half>(v)); };
+#else
 		Shared<float4> nrTile(TILE_TOTAL);
 		Shared<float> vzTile(TILE_TOTAL);
 		Shared<float4> diffTile(TILE_TOTAL);
 		Shared<float4> specTile(TILE_TOTAL);
+		auto tileLoad4 = [](const auto& tile, UInt i) { return tile.read(i); };
+		auto tileLoad1 = [](const auto& tile, UInt i) { return tile.read(i); };
+		auto tileStore4 = [](auto& tile, UInt i, Float4 v) { tile.write(i, v); };
+		auto tileStore1 = [](auto& tile, UInt i, Float v) { tile.write(i, v); };
+#endif
 
 		UInt2 pixelPos = dispatch_id().xy();
 		auto c = consts.read(0u);
-		// Compile-time projection tag (§9 perf fix) — see compileAtrous.
 		const uint bakedProjection = _bakedProjection;
 
 		UInt rectW = cast<uint>(c.gRectSizeX);
@@ -404,18 +396,21 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 
 		// Block-uniform sky-tile early out BEFORE the cooperative preload
 		// (NRD PRELOAD_INTO_SMEM_WITH_TILE_CHECK pattern): an 8x8 block lies
-		// inside a single 16x16 tile, so the branch cannot diverge within the
-		// block and the 144-cell preload + sync_block are skipped for all-sky
-		// tiles. Bare return — sky texels stay unwritten in the ping-pong
-		// buffer and every consumer rejects viewZ > range taps. Only the sky
-		// half of the former combined gate moved up; the per-pixel bounds
-		// half must stay below the preload/sync (edge blocks are not
-		// block-uniform and must not skip the barrier).
-		$if(Expr{ gIn_Tiles.read(pixelPos >> 4u).x != 0.0f }) {
+		// inside a single 16x16 tile, so the branch cannot diverge within
+		// the block and the 144-cell preload + sync_block are skipped for
+		// all-sky tiles. Bare return — sky texels stay unwritten in the
+		// ping-pong buffer and every consumer rejects viewZ > range taps.
+		// The per-pixel bounds half of the gate must stay below the
+		// preload/sync (edge blocks are not block-uniform and must not skip
+		// the barrier). The tile lookup must be a pure function of block_id
+		// — provably block-uniform — because a potentially-divergent branch
+		// before sync_block (lowers to GroupMemoryBarrierWithGroupSync) is
+		// UB; see the TA kernel's gate for the full note.
+		UInt2 blockTilePos = make_uint2((gid.x * B) >> 4u, (gid.y * B) >> 4u);
+		$if(Expr{ gIn_Tiles.read(blockTilePos).x != 0.0f }) {
 			$return();
 		};
 
-		// Cooperative preload: 64 threads load 144 entries in 2 stages
 		$for(stage, 3u) {
 			UInt si = flat_tid + stage * BLOCK_TOTAL;
 			$if(si < TILE_TOTAL) {
@@ -428,34 +423,32 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 					cast<UInt>(max(gyy, 0)));
 				sp = min(sp, make_uint2(rectW - 1u, rectH - 1u));
 				Float4 nr = gIn_Normal_Roughness.read(sp);
-				nrTile.write(si, nr);
+				tileStore4(nrTile, si, nr);
 				Float vz = gIn_ViewZ.read(sp).x;
-				vzTile.write(si, vz);
+				tileStore1(vzTile, si, vz);
 				Float4 d = in_Diff.read(sp);
-				diffTile.write(si, d);
+				tileStore4(diffTile, si, d);
 				Float4 s = in_Spec.read(sp);
-				specTile.write(si, s);
+				tileStore4(specTile, si, s);
 			};
 		};
 		sync_block();
 
-		// Out-of-rect threads (bounds half of the former combined gate — kept
-		// after the preload for barrier uniformity).
+		// Out-of-rect threads: kept after the preload for barrier uniformity.
 		$if(pixelPos.x >= rectW | pixelPos.y >= rectH) {
 			$return();
 		};
 
-		// Read center data from smem
 		Int cx = cast<Int>(pixelPos.x) - cast<Int>(gid.x * B) + cast<Int>(BORDER);
 		Int cy = cast<Int>(pixelPos.y) - cast<Int>(gid.y * B) + cast<Int>(BORDER);
 		UInt cIdx = cast<UInt>(cx) + cast<UInt>(cy) * T;
 
-		Float centerViewZ = luisa::compute::abs(vzTile.read(cIdx));
+		Float centerViewZ = luisa::compute::abs(tileLoad1(vzTile, cIdx));
 		$if(centerViewZ > denoisingRange) {
 			$return();
 		};
 
-		Float4 centerNR = nrTile.read(cIdx);
+		Float4 centerNR = tileLoad4(nrTile, cIdx);
 		Float3 centerNormal = luisa::compute::normalize(centerNR.xyz() * 2.0f - 1.0f);
 		Float centerPackedNR   = centerNR.w;
 		Float centerMaterialID = luisa::compute::floor(centerPackedNR);
@@ -465,12 +458,10 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 		Float historyLength = 255.0f * _hlRead2.x;
 		Float specConf = _hlRead2.y;
 
-		// Center diffuse + variance (from smem)
-		Float4 centerDiff = diffTile.read(cIdx);
+		Float4 centerDiff = tileLoad4(diffTile, cIdx);
 		Float centerLum = luminance(centerDiff.xyz());
 		Float centerVar = centerDiff.w;
-		// Center specular (from smem)
-		Float4 centerSpec = specTile.read(cIdx);
+		Float4 centerSpec = tileLoad4(specTile, cIdx);
 		Float centerSpecLum = luminance(centerSpec.xyz());
 
 		// === Spatial Variance Estimation (5x5) for early-history pixels ===
@@ -479,7 +470,11 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 		// Recompute variance spatially from a 25-tap cross-bilateral neighborhood.
 		// Reads come from smem (no extra bandwidth). Center is included in the loop;
 		// its self-match weight is 1.0.
-		$if(historyLength < c.gHistoryThreshold) {
+		// P24x: FIRST PASS ONLY (NRD runs SVE on iteration 0). The smem variant
+		// hosts stepSize <= 2; on the second pass the tile .w values are pass 1's
+		// OUTPUT variances, not M2 moments — averaging them through the moment
+		// estimator double-filters and clamps early-history pixels toward 0.
+		$if((stepSize == 1u) & (historyLength < c.gHistoryThreshold)) {
 			Float sveNormalWeightParam = 1.0f / luisa::compute::max(
 				luisa::compute::atan(c.gLobeAngleFraction), 1.5f / 255.0f);
 
@@ -498,39 +493,45 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 					Int ssy = cy + sdy;
 					UInt ssIdx = cast<UInt>(ssx) + cast<UInt>(ssy) * T;
 
-					Float4 sampleNR = nrTile.read(ssIdx);
-					Float3 sampleNormal = luisa::compute::normalize(sampleNR.xyz() * 2.0f - 1.0f);
+					Float4 sampleNR = tileLoad4(nrTile, ssIdx);
 					Float sampleMaterialID = luisa::compute::floor(sampleNR.w);
-
-					Float cosN = luisa::compute::clamp(
-						luisa::compute::dot(centerNormal, sampleNormal), -1.0f, 1.0f);
-					Float angle = luisa::compute::acos(cosN);
-					Float normalW = luisa::compute::clamp(
-						1.0f - luisa::compute::smoothstep(0.0f, 1.0f,
-							luisa::compute::abs(angle * sveNormalWeightParam)),
-						0.0f, 1.0f);
-
-					// Diffuse accumulation (material-gated)
 					Bool diffMatOK = luisa::compute::max(centerMaterialID, c.gDiffMinMaterial)
 						== luisa::compute::max(sampleMaterialID, c.gDiffMinMaterial);
-					Float dw = normalW * ite(diffMatOK, 1.0f, 0.0f);
-					Float4 sampleDiff = diffTile.read(ssIdx);
-					Float sampleDiffLum = luminance(sampleDiff.xyz());
-					sumDiffW   = sumDiffW   + dw;
-					sumDiffRad = sumDiffRad + dw * sampleDiff.xyz();
-					sumDiffM1  = sumDiffM1  + dw * sampleDiffLum;
-					sumDiffM2  = sumDiffM2  + dw * sampleDiff.w;
-
-					// Specular accumulation (material-gated)
 					Bool specMatOK = luisa::compute::max(centerMaterialID, c.gSpecMinMaterial)
 						== luisa::compute::max(sampleMaterialID, c.gSpecMinMaterial);
-					Float sw = normalW * ite(specMatOK, 1.0f, 0.0f);
-					Float4 sampleSpec = specTile.read(ssIdx);
-					Float sampleSpecLum = luminance(sampleSpec.xyz());
-					sumSpecW   = sumSpecW   + sw;
-					sumSpecRad = sumSpecRad + sw * sampleSpec.xyz();
-					sumSpecM1  = sumSpecM1  + sw * sampleSpecLum;
-					sumSpecM2  = sumSpecM2  + sw * sampleSpec.w;
+
+					// P24e: the trigonometry, the remaining tile loads and the
+					// accumulation sit behind the material tests — when both
+					// fail, dw and sw were exact zeros and every skipped value
+					// (acos, smoothstep, diff/spec tile reads, luminances)
+					// contributed nothing to the sums.
+					$if(diffMatOK | specMatOK) {
+						Float3 sampleNormal = luisa::compute::normalize(sampleNR.xyz() * 2.0f - 1.0f);
+						Float cosN = luisa::compute::clamp(
+							luisa::compute::dot(centerNormal, sampleNormal), -1.0f, 1.0f);
+						Float angle = luisa::compute::acos(cosN);
+						// P24d: dead abs + clamp (see the normalW note).
+						Float normalW = 1.0f - luisa::compute::smoothstep(0.0f, 1.0f, angle * sveNormalWeightParam);
+
+						$if(diffMatOK) {
+							Float dw = normalW;
+							Float4 sampleDiff = tileLoad4(diffTile, ssIdx);
+							Float sampleDiffLum = luminance(sampleDiff.xyz());
+							sumDiffW   = sumDiffW   + dw;
+							sumDiffRad = sumDiffRad + dw * sampleDiff.xyz();
+							sumDiffM1  = sumDiffM1  + dw * sampleDiffLum;
+							sumDiffM2  = sumDiffM2  + dw * sampleDiff.w;
+						};
+						$if(specMatOK) {
+							Float sw = normalW;
+							Float4 sampleSpec = tileLoad4(specTile, ssIdx);
+							Float sampleSpecLum = luminance(sampleSpec.xyz());
+							sumSpecW   = sumSpecW   + sw;
+							sumSpecRad = sumSpecRad + sw * sampleSpec.xyz();
+							sumSpecM1  = sumSpecM1  + sw * sampleSpecLum;
+							sumSpecM2  = sumSpecM2  + sw * sampleSpec.w;
+						};
+					};
 				};
 			};
 
@@ -566,10 +567,7 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 		};
 
 		// NRD RELAX_Atrous.cs.hlsl:120 — diffuse normal weight param uses lobeFraction
-		// directly (no relaxation), matching _relaxAtrous above. The invented
-		// normalRelaxFactor widened the acceptance cone by
-		// gNormalEdgeStoppingRelaxation, letting cross-curvature neighbors leak
-		// noise into the diffuse filter on metal under rotation.
+		// directly (no relaxation), matching _relaxAtrous above.
 		Float lobeFraction = c.gLobeAngleFraction / luisa::compute::sqrt(cast<Float>(stepSize));
 		lobeFraction = lerp(0.99f, lobeFraction, luisa::compute::saturate(historyLength / 5.0f));
 
@@ -594,27 +592,23 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 		specAngleParam = luisa::compute::min(specAngleParam, 1.5707963f);
 		Float invSpecAngleParam = 1.0f / luisa::compute::max(specAngleParam, 1e-6f);
 
-		// Luminance weight inverse sigma (relaxed for short-history pixels)
 		Float phiInv = 1.0f / luisa::compute::max(1e-4f,
 			c.gDiffPhiLuminance * luisa::compute::sqrt(luisa::compute::max(centerVar, 0.0f)));
 
-		// Specular luminance weight
 		Float specPhiInv = 1.0f / luisa::compute::max(1e-4f,
 			c.gSpecPhiLuminance * luisa::compute::sqrt(luisa::compute::max(centerSpec.w, 0.0f)));
 
 		Float specLumRelax = ite(cast<Float>(stepSize) <= 4.0f,
 			lerp(1.0f, specConf, c.gLuminanceEdgeStoppingRelaxation), 1.0f);
 
-		// Center world position (perspective)
 		Float2 clipXY = (make_float2(pixelPos) + 0.5f) * rectSizeInv * 2.0f - 1.0f;
 		Float3 frustumFwd = c.gFrustumForward.xyz();
 		Float3 frustumRight = c.gFrustumRight.xyz();
 		Float3 frustumUp = c.gFrustumUp.xyz();
 		// True-point reconstruction: viewZ * (fwd + right*cx + up*cy) — the
-		// inverse of Camera::generate_ray; Y-UP texel uv so +cy on the up term
-		// (the former -up mirrored positions; the viewZ/|rayDir| form was
-		// ray-distance semantics, inconsistent with the z-depth viewZ the
-		// TA/PrePass store). centerV must stay unit for the angle gates.
+		// inverse of Camera::generate_ray; Y-UP texel uv so +cy on the up
+		// term; viewZ is z-depth, not ray distance (the TA/PrePass store
+		// z-depth viewZ). centerV must stay unit for the angle gates.
 		// Point-origin projections: viewZ * pixel-direction(uv), exact under
 		// the same relative-position semantics.
 		Float3 reconDir = def((frustumFwd + frustumRight * clipXY.x + frustumUp * clipXY.y));
@@ -629,11 +623,8 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 		Float3 centerV = -luisa::compute::normalize(centerWorldPos);
 
 		// NRD RELAX_Atrous.cs.hlsl:133 — depth threshold is gDepthThreshold * centerViewZ
-		// (matches _relaxAtrous; the invented stepSize*3 floor widened the binary
-		// plane-distance test at large step sizes, letting non-coplanar neighbors
-		// pass and leak noise under rotation).
+		// (matches _relaxAtrous).
 		Float depthThreshold = c.gDepthThreshold * centerViewZ;
-		//Float invDepthThreshold = 1.0f / luisa::compute::max(depthThreshold, 1e-6f);
 
 		// Accumulation: start with center pixel (Gaussian weight 0.44198^2)
 		Float centerW = 0.44198f * 0.44198f;
@@ -644,7 +635,6 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 		Float4 sumSpec = centerSpec * sw4;
 		Float sumSpecW = centerW;
 
-		// Random offset for large step sizes
 		Int2 offset = def(make_int2(0));
 		$if(stepSize > 4u) {
 			UInt h = pixelPos.x * 747558u + pixelPos.y * 19349669u + c.gFrameIndex * 2654435769u;
@@ -667,7 +657,6 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 		Int rectWint = cast<int>(rectW) - 1;
 		Int rectHint = cast<int>(rectH) - 1;
 
-		// 3x3 neighborhood loop (reads NR+ViewZ from smem)
 		$for(j, -1, 2) {
 			$for(i, -1, 2) {
 				$if(i == 0 & j == 0) {
@@ -686,20 +675,18 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 				samplePosInt = clamp(samplePosInt, make_int2(0), make_int2(rectWint, rectHint));
 				UInt2 sp = make_uint2(samplePosInt);
 
-				// Read from smem
 				Int sx = cast<Int>(sp.x) - cast<Int>(gid.x * B) + cast<Int>(BORDER);
 				Int sy = cast<Int>(sp.y) - cast<Int>(gid.y * B) + cast<Int>(BORDER);
-				// Clamp smem coords for out-of-tile neighbors (can happen at edges)
 				sx = clamp(sx, 0, cast<Int>(T - 1u));
 				sy = clamp(sy, 0, cast<Int>(T - 1u));
 				UInt sIdx = cast<UInt>(sx) + cast<UInt>(sy) * T;
 
-				Float sampleViewZ = luisa::compute::abs(vzTile.read(sIdx));
+				Float sampleViewZ = luisa::compute::abs(tileLoad1(vzTile, sIdx));
 				$if(sampleViewZ > denoisingRange) {
 					$continue;
 				};
 
-				Float4 sampleNR = nrTile.read(sIdx);
+				Float4 sampleNR = tileLoad4(nrTile, sIdx);
 				Float3 sampleNormal = luisa::compute::normalize(sampleNR.xyz() * 2.0f - 1.0f);
 				Float sampleMaterialID = luisa::compute::floor(sampleNR.w);
 				Float sampleRoughness  = sampleNR.w - sampleMaterialID;
@@ -726,20 +713,19 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 					$continue;
 				};
 
-				// Normal dot product (shared by diffuse + specular)
-				Float cosN = luisa::compute::max(luisa::compute::dot(centerNormal, sampleNormal), -1.0f);
+				Float cosN = luisa::compute::clamp(luisa::compute::dot(centerNormal, sampleNormal), -1.0f, 1.0f);
 				Float angle = luisa::compute::acos(cosN);
-				Float normalW = luisa::compute::clamp(
-					1.0f - luisa::compute::smoothstep(0.0f, 1.0f, luisa::compute::abs(angle * normalWeightParam)),
-					0.0f, 1.0f);
+				// P24d: abs and the outer clamp are identities here — angle =
+				// acos(clamped dot) ∈ [0, π], the param is positive, and
+				// 1 - smoothstep(0, 1, x >= 0) already lands in [0, 1].
+				Float normalW = 1.0f - luisa::compute::smoothstep(0.0f, 1.0f, angle * normalWeightParam);
 				Float diffMaterialW = ite(
 					luisa::compute::max(centerMaterialID, c.gDiffMinMaterial) == luisa::compute::max(sampleMaterialID, c.gDiffMinMaterial),
 					1.0f, 0.0f);
 				Float wDiffuse = w * normalW * diffMaterialW;
 
-				// Diffuse path
 				$if(wDiffuse > 1e-4f) {
-					Float4 sampleDiff = diffTile.read(sIdx);
+					Float4 sampleDiff = tileLoad4(diffTile, sIdx);
 					Float sampleLum = luminance(sampleDiff.xyz());
 					Float lumW = luisa::compute::abs(centerLum - sampleLum) * phiInv;
 					lumW = luisa::compute::min(lumW, c.gDiffMaxLuminanceRelativeDifference);
@@ -753,7 +739,6 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 					};
 				};
 
-				// Specular path
 				Float wSpecPreLum = def(0.0f);
 				Float materialW = ite(
 					luisa::compute::max(centerMaterialID, c.gSpecMinMaterial) == luisa::compute::max(sampleMaterialID, c.gSpecMinMaterial),
@@ -763,7 +748,7 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 					Float3 sampleV = -luisa::compute::normalize(sampleWorldPos + c.gRoughnessEdgeStoppingRelaxation * centerWorldPos);
 					Float cosaV = luisa::compute::dot(centerV, sampleV);
 					Float cosa = luisa::compute::min(cosN, cosaV);
-					Float specA = luisa::compute::acos(luisa::compute::max(cosa, 0.0f));
+					Float specA = luisa::compute::acos(luisa::compute::clamp(cosa, 0.0f, 1.0f));
 					Float specT = luisa::compute::saturate(specA * invSpecAngleParam);
 					Float specSmoothed = specT * specT * (3.0f - 2.0f * specT);
 					Float normalWSpecular = luisa::compute::saturate(1.0f - specSmoothed * specF);
@@ -773,14 +758,13 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 					Float roughnessWSpecular = 1.0f - _dR_spec * _dR_spec * (3.0f - 2.0f * _dR_spec);
 					wSpecPreLum = w * normalWSpecular * roughnessWSpecular * materialW;
 				} $else {
-					Float normalWSpecSimplified = luisa::compute::clamp(
-						1.0f - luisa::compute::smoothstep(0.0f, 1.0f, luisa::compute::abs(angle * specNormalWeightParamSimplified)),
-						0.0f, 1.0f);
+					// P24d: dead abs + clamp (see the normalW note).
+					Float normalWSpecSimplified = 1.0f - luisa::compute::smoothstep(0.0f, 1.0f, angle * specNormalWeightParamSimplified);
 					wSpecPreLum = w * normalWSpecSimplified * materialW;
 				};
 
 				$if(wSpecPreLum > 1e-4f) {
-					Float4 sampleSpec = specTile.read(sIdx);
+					Float4 sampleSpec = tileLoad4(specTile, sIdx);
 					Float sampleSpecLum = luminance(sampleSpec.xyz());
 					Float specLumW = luisa::compute::abs(centerSpecLum - sampleSpecLum) * specPhiInv;
 					specLumW = luisa::compute::min(specLumW, c.gSpecMaxLuminanceRelativeDifference);
@@ -797,7 +781,6 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 			};
 		};
 
-		// Normalize diffuse
 		Float sumWSafe = luisa::compute::max(sumW, 1e-6f);
 		Float invW = 1.0f / sumWSafe;
 		Float4 filtered = make_float4(
@@ -814,7 +797,6 @@ void RelaxDenoiser::compileAtrousSmem(Device& device) {
 
 		out_Diff.write(pixelPos, filtered);
 
-		// Normalize specular
 		Float sumSpecWSafe = luisa::compute::max(sumSpecW, 1e-6f);
 		Float specInvW = 1.0f / sumSpecWSafe;
 		Float4 filteredSpec = make_float4(

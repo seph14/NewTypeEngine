@@ -167,7 +167,6 @@ public:
     // Physics creates the mesh (caller takes ownership via addShape) and
     // caches a non-owning pointer for per-frame updates.
 
-    // From ci::geom::Source (Teapot, Sphere, etc.)
     [[nodiscard]] scene::DeformableMesh* add_body(
         const ci::geom::Source& geom,
         const ClothBodyConfig&  cfg,
@@ -194,7 +193,6 @@ public:
     // surface faces and never rendered. Normals/UVs/tangents are auto-derived
     // by MeshShape::load_from on the NT side (UVs default to (0,0)).
 
-    // Tet mesh from explicit arrays (positions + 4-index tets).
     [[nodiscard]] scene::DeformableMesh* add_body(
         const TetrahedralBodyConfig&            cfg,
         uint                                    material_id,
@@ -264,4 +262,4 @@ private:
     luisa::unique_ptr<Impl> _impl;
 };
 
-} // namespace newtype::physics
+}

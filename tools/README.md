@@ -51,7 +51,7 @@ manifests (all 83 original tests still pass).
 ### Discovery
 
 `BlockRegistry` walks both the Cinder blocks directory (default
-`..\..\Cinder\blocks`, override via `--blocks-dir` or
+`../../Cinder/blocks`, override via `--blocks-dir` or
 `CINDER_BLOCKS_DIR`) **and** the engine addons directory (default
 `<engine>/engine_addons/`, override via `--engine-addons-dir` or
 `NT_ENGINE_ADDONS_DIR`). The Cinder dir is required; the engine addons dir
@@ -100,7 +100,7 @@ A from-scratch port of Cinder's TinderBox block-management logic, adapted for Ne
 ### Prerequisites
 
 - Python 3.10+ (uses `@dataclass` slots, PEP 604 unions).
-- The default Cinder blocks tree is `..\..\Cinder\blocks`. Override per-invocation with `--blocks-dir` or set `CINDER_BLOCKS_DIR` in the environment. This matches `$(CinderRoot)` in `vc2022/*.props`.
+- The default Cinder blocks tree is `../../Cinder/blocks`. Override per-invocation with `--blocks-dir` or set `CINDER_BLOCKS_DIR` in the environment. This matches `$(CinderRoot)` in `vc2022/*.props`.
 
 ### Commands
 
@@ -252,10 +252,10 @@ The same building blocks used by the CLI are importable for custom scripts:
 from tools import cinder_blocks as cb
 
 # Parse one block:
-m = cb.parse_manifest(Path(r"..\..\Cinder\blocks\OSC"))
+m = cb.parse_manifest(Path(r"../../Cinder/blocks\OSC"))
 
 # Scan a whole blocks tree:
-reg = cb.BlockRegistry(Path(r"..\..\Cinder\blocks")).scan()
+reg = cb.BlockRegistry(Path(r"../../Cinder/blocks")).scan()
 osc = reg.find("org.libcinder.osc")  # by id, name, or folder (case-insensitive)
 
 # Resolve a dependency closure:

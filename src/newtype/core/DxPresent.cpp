@@ -43,7 +43,7 @@ bool DxPresent::init(ci::app::RendererD3d12* renderer) {
         CI_LOG_E("DxPresent: CreateCommandList failed (hr=0x" << std::hex << hr << ")");
         return false;
     }
-    _cmdList->Close(); // start closed; reset before each frame
+    _cmdList->Close();
 
     // Own fence for destroy(): see the member comment in DxPresent.h.
     hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&_destroyFence));
@@ -120,7 +120,8 @@ void DxPresent::_closeUiFrameWithoutRendering() {
     }
 }
 
-void DxPresent::presentFrame(ID3D12Resource* source, uint32_t srcWidth, uint32_t srcHeight) {
+void DxPresent::presentFrame(ID3D12Resource* source, uint32_t srcWidth, uint32_t srcHeight,
+                             ID3D12Fence* renderTailFence, uint64_t tailFenceValue) {
     if (!_valid)
         return;
 
@@ -158,7 +159,6 @@ void DxPresent::presentFrame(ID3D12Resource* source, uint32_t srcWidth, uint32_t
     // backend assumes the app called OMSetRenderTargets.
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = _renderer->getCurrentRtvHandle();
     _cmdList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    _cmdList->ClearRenderTargetView(rtv, kBackground, 0, nullptr);
 
     // Source may differ from the back buffer while a render-size override is
     // active (non-perspective projections: equirect 2:1, room-rig atlases) —
@@ -166,6 +166,16 @@ void DxPresent::presentFrame(ID3D12Resource* source, uint32_t srcWidth, uint32_t
     // take the original full-screen path.
     const bool hasSource = source != nullptr;
     const bool imguiReady = ImGui::IsUsingD3D12() && _uiFrameActive;
+
+    // P39a (PERF-21): the clear is redundant under a full-coverage opaque
+    // blit — same-size source (the rect is then the whole buffer, see
+    // _blitFrameBackground) and a drawn image (tonemap writes alpha 1). The
+    // clear stays for _presentSkip frames and non-Int8 display (both present
+    // with a null source), letterboxed sources, and missing-UI frames.
+    if (!(hasSource && imguiReady &&
+          srcWidth == bbWidth && srcHeight == bbHeight)) {
+        _cmdList->ClearRenderTargetView(rtv, kBackground, 0, nullptr);
+    }
 
     if (hasSource) {
         if (imguiReady) {
@@ -177,7 +187,8 @@ void DxPresent::presentFrame(ID3D12Resource* source, uint32_t srcWidth, uint32_t
             // row 0 out at the TOP. Flipping V here is the single-place fix.
             _blitFrameBackground(source, static_cast<float>(bbWidth),
                                  static_cast<float>(bbHeight),
-                                 srcWidth, srcHeight);
+                                 srcWidth, srcHeight,
+                                 kFirstBlitSrvSlot + frameIndex);
         } else {
             static bool sWarned = false;
             if (!sWarned) {
@@ -209,21 +220,40 @@ void DxPresent::presentFrame(ID3D12Resource* source, uint32_t srcWidth, uint32_t
 
     _cmdList->Close();
 
+    // Cross-queue ordering: the blit samples a display target that the
+        // render COMPUTE queue wrote this frame. Gate Cinder's DIRECT queue on
+        // the render tail fence BEFORE the blit list executes — a Wait issued
+        // after ExecuteCommandLists would not order the blit itself. Null fence
+        // = no render submitted yet (startup / clear-only frames): present as-is.
+    if (renderTailFence != nullptr)
+        _queue->Wait(renderTailFence, tailFenceValue);
+
     // Cinder's queue: finishDraw() presents and signals the per-buffer fence
     // right after this, keeping the back-buffer cadence correct.
     ID3D12CommandList* cmdLists[] = { _cmdList.Get() };
     _renderer->getCommandQueue()->ExecuteCommandLists(1, cmdLists);
 }
 
+// CinderImGui's shader-visible heap holds kImGuiSrvHeapSlots (64) descriptors:
+// slot 0 is the backend's font atlas, slots kFirstBlitSrvSlot..kFirstUserSrvSlot-1
+// are ours (one per swap-chain back buffer; layout asserted in DxPresent.h).
+
 void DxPresent::_blitFrameBackground(ID3D12Resource* source, float width, float height,
-                                     uint32_t srcWidth, uint32_t srcHeight) {
-    // SRV in CinderImGui's shader-visible heap, fixed slot 1 (slot 0 is the
-    // backend's legacy single font-atlas descriptor). Recreated per frame —
-    // the display target ping-pongs between two Luisa images, and a CPU-side
-    // descriptor write is negligible. Sampling without a source barrier is
-    // legal for the same reason the old interop copy was: Luisa's stream is
-    // fully synchronized by contract, so the texture is effectively COMMON and
-    // implicitly promotes to SRV read on this direct queue.
+                                     uint32_t srcWidth, uint32_t srcHeight,
+                                     uint32_t srvSlot) {
+    // SRV in CinderImGui's shader-visible heap, one slot PER BACK BUFFER
+    // (slot 1 + back-buffer index; slot 0 is the font atlas). A single fixed
+    // slot rewritten every frame raced the ring: with 2+ frames in flight,
+    // frame k's blit list could execute AFTER frame k+1 had already
+    // re-pointed the descriptor at the next display image - present showed
+    // the wrong frame's texture. Slot 1+i is rewritten only when back buffer
+    // i is reused, and Cinder's startDraw() has already waited on that
+    // buffer's own fence, so the write can never race an in-flight blit.
+    // Sampling without a source barrier is legal because the display targets
+    // are simultaneous-access images and presentFrame() gated this queue on
+    // the render tail fence above: the texture is effectively COMMON and
+    // implicitly promotes to SRV read on this direct queue, ordered after
+    // the compute-queue write.
     ID3D12DescriptorHeap* heap = ImGui::GetD3D12SrvHeap();
     if (!heap)
         return;
@@ -232,9 +262,9 @@ void DxPresent::_blitFrameBackground(ID3D12Resource* source, float width, float 
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
-    cpu.ptr += inc; // slot 1
+    cpu.ptr += inc * srvSlot;
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap->GetGPUDescriptorHandleForHeapStart();
-    gpu.ptr += inc;
+    gpu.ptr += inc * srvSlot;
 
     D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
     srvDesc.Format                    = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -244,10 +274,6 @@ void DxPresent::_blitFrameBackground(ID3D12Resource* source, float width, float 
     srvDesc.Texture2D.MostDetailedMip = 0;
     _renderer->getDevice()->CreateShaderResourceView(source, &srvDesc, cpu);
 
-    // Flipped V (uv_min=(0,1) at screen top): row 0 of the source is the image
-    // bottom, the swap chain scans row 0 out at the top.
-    // Letterbox when the source aspect differs from the back buffer (render-
-    // size override): fit inside the window, centered, bars take kBackground.
     ImVec2 pMin(0.0f, 0.0f), pMax(width, height);
     if (srcWidth > 0u && srcHeight > 0u &&
         (srcWidth != static_cast<uint32_t>(width) ||
@@ -265,4 +291,4 @@ void DxPresent::_blitFrameBackground(ID3D12Resource* source, float width, float 
         ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f));
 }
 
-} // namespace newtype::core
+}

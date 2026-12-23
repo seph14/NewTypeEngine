@@ -14,13 +14,11 @@ namespace newtype::util {
 		{
 		}
 
-		//! Re-seeds the random generator
 		void seed(uint32_t seedValue)
 		{
 			mBase.seed(seedValue);
 		}
 
-		//! returns a random boolean value
 		bool nextBool()
 		{
 			return mBase() & 1;
@@ -109,18 +107,14 @@ namespace newtype::util {
 			return mNormDist(mBase);
 		}
 
-		// STATICS
-		//! Resets the static random generator to a random seed
 		static void randomize() {
 			sBase.seed(std::random_device{}());
 		}
 
-		//! Resets the static random generator to the specific seed \a seedValue
 		static void	randSeed(uint32_t seedValue) {
 			sBase.seed(seedValue);
 		}
 
-		//! returns a random boolean value
 		static bool randBool() {
 			return sBase() & 1;
 		}
@@ -212,13 +206,10 @@ namespace newtype::util {
 		static std::uniform_real_distribution<float> sFloatGen;
 	};
 
-	//! Resets the static random generator to the specific seed \a seedValue
 	inline void randSeed(uint32_t seedValue) { Rand::randSeed(seedValue); }
 
-	//! returns a random boolean value
 	inline bool randBool() { return Rand::randBool(); }
 
-	//! returns a random integer in the range [0,2147483647]
 	inline int32_t randInt() { return Rand::randInt(); }
 
 	//! returns a random integer in the range [0,v)
@@ -227,16 +218,12 @@ namespace newtype::util {
 	//! returns a random integer in the range [a,b)
 	inline int32_t randInt(int32_t a, int32_t b) { return Rand::randInt(a, b); }
 
-	//! returns a random float in the range [0.0f,1.0f]
 	inline float randFloat() { return Rand::randFloat(); }
 
-	//! returns a random float in the range [0.0f,v]
 	inline float randFloat(float v) { return Rand::randFloat(v); }
 
-	//! returns a random float in the range [a,b]
 	inline float randFloat(float a, float b) { return Rand::randFloat(a, b); }
 
-	//! returns a random float in the range [a,b] or the range [-b,-a]
 	inline float randPosNegFloat(float a, float b) { return Rand::randPosNegFloat(a, b); }
 
 	//! returns a random vec3 that represents a point on the unit sphere
@@ -248,4 +235,4 @@ namespace newtype::util {
 	//! returns a random float via Gaussian distribution with a mean of 0 and a standard deviation of 1.0
 	CI_API inline float randGaussian() { return Rand::randGaussian(); }
 
-} // namespace cinder
+}

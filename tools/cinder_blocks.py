@@ -333,7 +333,6 @@ def _walk_block(
                 # If both outer and inner specify config, inner wins (matches
                 # MSBuild's most-specific-wins semantics).
                 _walk_block(child, m, config_filter=config_val or config_filter)
-            # Non-MSW platform branch: skip entirely.
 
         # Unknown tags: skip silently. The cinderblock.xml schema is loose and
         # blocks may carry engine-specific extensions we don't yet recognise.
@@ -476,7 +475,7 @@ def resolve_deps(
     """
     visited: set[str] = set()
     result: list[tuple[str, str]] = []
-    stack: list[str] = []  # current DFS path, for cycle detection
+    stack: list[str] = []
 
     def visit(name: str, origin: str) -> None:
         m = registry.find(name)
@@ -729,7 +728,6 @@ def inject_suffix_before_tag(
         body = text[open_match.end() : idx]
 
         if suffix in body:
-            # Already injected.
             pos = idx + len(close_tag)
             continue
 
@@ -774,7 +772,7 @@ class TextFile:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._text: str | None = None
-        self._newline: str = "\r\n"  # default for newly-created files
+        self._newline: str = "\r\n"
 
     def load(self) -> str:
         if not self.path.exists():
@@ -784,7 +782,6 @@ class TextFile:
             self._newline = "\r\n"
         else:
             self._newline = "\n"
-        # Normalise to \n internally. Decode after preserving byte content.
         self._text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         return self._text
 
@@ -802,7 +799,6 @@ class TextFile:
 
     @text.setter
     def text(self, value: str) -> None:
-        # Normalise incoming text to \n; save() will re-encode.
         self._text = value.replace("\r\n", "\n").replace("\r", "\n")
 
     def is_modified(self) -> bool:
@@ -827,7 +823,6 @@ _ANCHOR_LAST_ITEMGROUP_CLOSE = "</ItemGroup>"
 # tools/generate_project.py; safe to key off regardless of project name.
 _ANCHOR_GLOBALS_KEYWORD = "<Keyword>Win32Proj</Keyword>"
 
-# Region names.
 REGION_PROPERTIES = "properties"
 REGION_CLCOMPILE = "ClCompile"
 REGION_CLINCLUDE = "ClInclude"
@@ -941,7 +936,6 @@ class VcxprojEditor:
             content="",
         )
 
-        # 2. Inject `;$(...)` / ` $(...)` suffixes into existing element bodies.
         for tag, suffix, restrict in _ALL_SUFFIX_INJECTIONS:
             text = inject_suffix_before_tag(text, tag, suffix, restrict_to=restrict)
 
@@ -1133,8 +1127,6 @@ class PropsEditor:
         insertion = _PROPS_CINDER_BLOCKS_LINES.replace("\n", nl)
         insert_at = idx + len(_PROPS_CINDERROOT_CLOSE)
         text = text[:insert_at] + insertion + text[insert_at:]
-        # Now ensure the properties region is in place, anchored on the
-        # freshly-inserted </CinderBlocksLocalDir> close tag.
         text = self._ensure_properties_region(text)
         self.file.text = text
         return True
@@ -1222,7 +1214,6 @@ class ProjectEditor:
             raise FileNotFoundError(f"Missing filters file: {self.filters_path}")
         if not self.props_path.exists():
             raise FileNotFoundError(f"Missing props file: {self.props_path}")
-        # Ensure all editors have loaded text.
         self.load()
         if self.vcxproj.scaffold():
             changed = True
@@ -1540,7 +1531,6 @@ def build_macros(installs: list[BlockInstall]) -> MacroValues:
             elif cfg == "debug":
                 debug_libs.append(path)
             else:
-                # Universal: emit into both pipelines.
                 debug_libs.append(path)
                 release_libs.append(path)
         for bc in m.build_copies:
@@ -1708,7 +1698,7 @@ def build_filters_clinclude(installs: list[BlockInstall]) -> str:
 class _InstalledBlock:
     """A block listed in the sidecar, augmented with its parsed manifest."""
 
-    info: dict  # raw sidecar entry
+    info: dict
     manifest: BlockManifest
 
 
@@ -1817,7 +1807,6 @@ class ProjectState:
             return False
         del blocks[folder]
         self._manifests.pop(folder, None)
-        # Strip the folder from any remaining required_by lists.
         for info in blocks.values():
             rb = info.get("required_by") or []
             if folder in rb:
@@ -1877,9 +1866,6 @@ class ProjectState:
         new_vcx = replace_region_content(
             new_vcx, REGION_CLINCLUDE, build_vcxproj_clinclude(installs)
         )
-        # Rewrite the vcxproj globals-properties region (empty content is OK;
-        # markers stay holding an empty body until a <globalsProperty> addon
-        # is installed).
         globals_existing = get_region_content(new_vcx, REGION_VCXPROJ_GLOBALS)
         if globals_existing is not None and globals_existing != macros.globals_lines:
             new_vcx = replace_region_content(
@@ -1903,15 +1889,11 @@ class ProjectState:
             flt.text = new_flt
             changed = True
 
-        # Rewrite the addon-properties region in .props (empty content is OK;
-        # the markers stay in place holding an empty body until an addon
-        # contributes properties).
         props = editor.props
         if props.path.exists():
             new_props = props.text
             region_text = get_region_content(new_props, REGION_PROPS_PROPERTIES)
             if region_text is not None:
-                # Normalise: content is `;`-joined `;`-separated lines.
                 target = macros.props_lines
                 if region_text != target:
                     new_props = replace_region_content(
@@ -1930,9 +1912,7 @@ def _replace_region_property_macros(text: str, macros: MacroValues) -> str:
     """Update the macro values inside the scaffold's PropertyGroup region."""
     content = get_region_content(text, REGION_PROPERTIES)
     if content is None:
-        return text  # not scaffolded; nothing to update
-    # Sub-element bodies are bounded by their open/close tags. We rewrite
-    # each known tag's inner text. Use a small per-tag regex.
+        return text
     replacements = {
         "CinderBlocksIncludePaths": macros.include_paths,
         "CinderBlocksLibPaths": macros.lib_paths,
@@ -1945,7 +1925,6 @@ def _replace_region_property_macros(text: str, macros: MacroValues) -> str:
     }
     new_content = content
     for tag, value in replacements.items():
-        # Match <tag ...>inner</tag>; tolerate attribute on the open tag.
         pat = re.compile(
             rf"(<{tag}(?:\s[^>]*)?>)(.*?)(</{tag}>)",
             re.DOTALL,
@@ -1985,8 +1964,6 @@ def _copyignore_factory(copy_excludes: list[str]):
     """
     import fnmatch
 
-    # User-provided excludes + always-on defaults. VCS metadata and other
-    # common noise directories should never land in the host project tree.
     always_exclude = {".git", ".gitignore", ".github", ".gitmodules", ".svn", ".hg"}
     user_patterns = [p.strip() for p in copy_excludes if p.strip()]
 
@@ -2016,7 +1993,6 @@ def _robust_rmtree(path: Path) -> None:
     import stat
 
     def _onexc(func, pathname, exc_info):
-        # Best-effort recovery: chmod and retry once.
         try:
             os.chmod(pathname, stat.S_IWRITE | stat.S_IREAD)
         except OSError:
@@ -2072,7 +2048,6 @@ def remove_block_from_project(project_dir: Path, folder: str) -> bool:
     if not dst.exists():
         return False
     _robust_rmtree(dst)
-    # If the parent blocks/ dir is now empty, tidy it up too.
     parent = dst.parent
     try:
         next(parent.iterdir())
@@ -2098,7 +2073,6 @@ def cmd_add(args) -> int:
     state = ProjectState(project_dir, registry).maybe_load()
     state.ensure_sidecar(blocks_dir)
 
-    # Resolve dependencies transitively for every requested block.
     try:
         closure = resolve_deps(list(args.blocks), registry)
     except (UnknownBlockError, DependencyCycleError) as e:
@@ -2132,7 +2106,6 @@ def cmd_add(args) -> int:
             explicit = True
             required_by: list[str] = []
         else:
-            # origin is "dependency:<requiring_folder>"
             explicit = False
             required_by = [origin.split(":", 1)[1]]
         # Merge required_by into any pre-existing entry (e.g. two requesters
@@ -2142,7 +2115,6 @@ def cmd_add(args) -> int:
             required_by = sorted(
                 set((existing.get("required_by") or [])) | set(required_by)
             )
-            # If the block is already explicit, keep it explicit.
             explicit = explicit or bool(existing.get("explicit"))
         if state.add_block(folder, mode=mode, explicit=explicit, required_by=required_by):
             changed_blocks.append((folder, origin))
@@ -2186,7 +2158,6 @@ def cmd_remove(args) -> int:
         return 1
     state.load()
 
-    # Check each requested block for reverse-dependencies.
     blocked: list[tuple[str, list[str]]] = []
     cascaded: list[str] = []
     for name in args.blocks:
@@ -2215,8 +2186,6 @@ def cmd_remove(args) -> int:
             if other_info.get("explicit"):
                 continue
             other_rb = other_info.get("required_by") or []
-            # Orphan check after this removal: would required_by only contain
-            # things we're removing?
             survivors = [x for x in other_rb if x not in cascaded and x != folder]
             if not survivors and other_folder not in cascaded:
                 cascaded.append(other_folder)
@@ -2251,7 +2220,6 @@ def cmd_remove(args) -> int:
     state.save_sidecar()
     state.apply()
 
-    # Remove copied block directories for any block that was in copy mode.
     removed_copies: list[str] = []
     for folder, m in folder_modes.items():
         if m == MODE_COPY:
@@ -2360,7 +2328,6 @@ def cmd_list(args) -> int:
                 print(f"      {folder}: {err}")
         return 0
 
-    # Default: list installed
     if not installed:
         print("No blocks installed in this project.")
         print("Run with --available to see installable blocks.")

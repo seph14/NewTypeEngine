@@ -7,6 +7,17 @@ NewTypeEngine has two shader-registration paths through `newtype::core::ShaderMa
 
 The same call site (`sm.shader<dim, Args...>(name, ...)`) works for both — switching configurations does not require touching dispatch code.
 
+> **What is (and is not) hot-reloadable — read this first.**
+>
+> | Surface | Edit → see result |
+> |---------|-------------------|
+> | Custom material callables (`SurfaceResolveFn` DLLs) | DLL rebuild + swap, no app restart — **wired into the engine** (`Pipeline` polls the DLL, recompiles consumers, resets accumulation). This is the live iteration lane. |
+> | Your own shader DLLs (`IShaderGenerator` path below) | DLL rebuild + swap, no app restart — **you** wire `loadShader`/`processPendingReloads` in your app; the engine itself currently ships no DLL shaders on this path. |
+> | Engine DSL kernels (G-buffer, deferred shade, ReSTIR DI/GI, denoiser, SHARC, glass/tonemap) | **Full exe rebuild + app restart.** These are compiled into the executable; a single-kernel edit recompiles its TU (a `Shading.h`-class header edit fans out to most TUs). |
+>
+> Use the callable path for material-side experimentation, DLLs for your own
+> kernels, and plan engine-kernel edits as rebuild iterations.
+
 ---
 
 ## Mode Detection
@@ -74,7 +85,7 @@ The `Args...` template parameters on `shader<dim, Args...>` must match the **hos
 
 ## Quick Start: DLL Hot-Reload
 
-Use this for any shader you want to edit without restarting the app — typically the path tracer, deferred shade, or any heavy kernel under active iteration.
+Use this for your own kernels that you want to edit without restarting the app (post effects, custom passes, experiments). Note that the engine's built-in rendering kernels are **not** DLLs — see the boundary table at the top of this doc.
 
 ### 1. Implement `IShaderGenerator<dim>`
 
@@ -96,7 +107,7 @@ public:
 };
 ```
 
-The DLL project must export `createMyShader(Device&)` and `destroyMyShader(Resource*)`. See `runtime_shaders/SimpleTestShader/SimpleTestShader.cpp` for a complete reference — the export macros (`SIMPLETEST_API`) and the `#ifndef RT_RUNTIME` guard around the `extern "C"` block are the load-bearing pieces.
+The DLL project must export `createMyShader(Device&)` and `destroyMyShader(Resource*)`. See `runtime_shaders/TestShader/TestShader.cpp` for a complete reference — the export macros (`TESTSHADER_API`) and the `#ifndef RT_RUNTIME` guard around the `extern "C"` block are the load-bearing pieces.
 
 ### 2. Load with hot-reload enabled
 
@@ -149,12 +160,18 @@ The watch thread only flags changed files. The actual destroy-rebuild-compile ha
 
 `PipelineRender.cpp` already wires this. If you are integrating ShaderManager into a different loop, you must add the call yourself.
 
-### 5. (Optional) Reset accumulation on reload
+### 5. Reset accumulation on reload
+
+The engine does this automatically: `Pipeline::render` resets temporal
+accumulation (full tier) whenever `processPendingReloads` swaps in a new
+kernel — old and new kernels must not blend in the history. A failed reload
+that restored the last-good DLL does **not** reset (same code, history stays
+valid). The reload callback below remains available for extra user-side work
+on a successful swap:
 
 ```cpp
 sm.setReloadCallback([](std::string_view name) {
-    // E.g., reset path-tracer accumulation when the kernel changes
-    requestAccumReset();
+    // E.g., re-author shader-driven CPU state when the kernel changes
 });
 ```
 
@@ -215,7 +232,17 @@ Use this path for **material-side** experimentation (albedo/roughness/emission t
 
 ## Adding a New Runtime Shader DLL
 
-1. Copy `runtime_shaders/TestShader/` as a template — the `.vcxproj` already has the right preprocessor defs (`RT_RUNTIME`, `PATH_TRACER_API` equivalent) and output path.
+The preferred route is the generator tool — it scaffolds the vcxproj, API header, and export glue in one step:
+
+```bash
+python tools/shader_generator/shader_generator.py MyShader
+```
+
+See `tools/shader_generator/README.md` (also covers the material-callable generator, `material_generator.py`).
+
+Manually:
+
+1. Copy `runtime_shaders/TestShader/` as a template — the `.vcxproj` already has the right preprocessor defs (`RT_RUNTIME`, the `*_API` export macro) and output path.
 2. Rename files and the exported `createXxx`/`destroyXxx` functions.
 3. Add the new `.vcxproj` to the solution if you want IDE builds, or build it manually:
    ```bash
@@ -277,4 +304,4 @@ The watch thread polls every 500 ms — saving the `.cpp` file in your editor tr
 - **`Args...` mismatch**: the template params on `shader<2, Image<float>, Accel, ...>` must match dispatch call-site types **exactly**, in order. A mismatch compiles (the cast is inside the manager) but throws `std::runtime_error` at dispatch. If you change a kernel signature, update every call site.
 - **Forgetting `processPendingReloads`**: the watch thread will log "will reload on main thread" forever but no swap ever happens. Always wire the pump into your render loop in runtime mode.
 - **DLL built against the wrong config**: hot-reload requires the **Debug_Runtime** configuration for both the app and the shader DLL. A Debug-built DLL will link but crash on first dispatch because the `Resource` vtable layout differs.
-- **Static-allocated shaders in DLLs**: avoid `static Shader s = device.compile(...)` inside the DLL. The destructor runs during `DLL_PROCESS_DETACH` and calls into the device vtable after the device-side teardown has begun. Heap-allocate and delete explicitly in `destroyXxx` — see `SimpleTestShader.cpp:241-256` (`destroySimpleTest`) for the pattern.
+- **Static-allocated shaders in DLLs**: avoid `static Shader s = device.compile(...)` inside the DLL. The destructor runs during `DLL_PROCESS_DETACH` and calls into the device vtable after the device-side teardown has begun. Heap-allocate and delete explicitly in `destroyXxx` — see `TestShader.cpp` for the pattern.

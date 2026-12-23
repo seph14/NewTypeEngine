@@ -22,7 +22,7 @@ IPLAudioBuffer makeView( int numChannels, IPLint32 numSamples, float **data ) {
     return view;
 }
 
-} // namespace
+}
 
 // ============================================================================
 // AmbisonicsEncodeNode
@@ -106,9 +106,8 @@ void AmbisonicsEncodeNode::sumInputs()
         return;
     }
 
-    // Fold all inputs to mono. Multi-channel inputs are L/R-averaged (spatial
-    // assets should be authored mono; SoundController sums stereo buffers at
-    // load — this is the safety net).
+    // Inputs are folded to mono as a safety net: spatial assets should be
+        // authored mono (SoundController sums stereo buffers at load)." (drops the L/R-average restatement; keeps the cross-module safety-net why)
     mMonoCapture.zero();
     float *capture = mMonoCapture.getChannel( 0 );
     for ( auto &input : getInputs() ) {
@@ -250,7 +249,6 @@ void AmbisonicsBinauralNode::sumInputs()
         return;
     }
 
-    // Sum every encoder's world-space B-format into the staging bus.
     mBus.zero();
     for ( auto &input : getInputs() ) {
         if ( !input )
@@ -271,7 +269,6 @@ void AmbisonicsBinauralNode::sumInputs()
 
     const int order = mState->loadOrder( mMaxOrder );
 
-    // Rotate the bus into the listener frame.
     IPLCoordinateSpace3 orientation;
     orientation.right = IPLVector3{ mState->rightX.load( std::memory_order_relaxed ),
                                     mState->rightY.load( std::memory_order_relaxed ),
@@ -309,6 +306,6 @@ void AmbisonicsBinauralNode::sumInputs()
     iplAmbisonicsBinauralEffectApply( mBinaural, &binauralParams, &rotView, &outView );
 }
 
-} // namespace newtype::audio
+}
 
 #endif // NT_ENABLE_AUDIO && NT_ENABLE_SPATIAL_AUDIO

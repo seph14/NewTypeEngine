@@ -30,7 +30,6 @@ public:
     [[nodiscard]] nlohmann::json toJson() const override;
 
 private:
-    // Parameters
     float shutterScale = 1.0f;
     uint  sampleCount = 8u;
     int   debugMode = 0;  // 0=off, 1=show speed heatmap, 2=pass-through
@@ -40,4 +39,4 @@ private:
     bool _compiled = false;
 };
 
-} // namespace newtype::plugin
+}

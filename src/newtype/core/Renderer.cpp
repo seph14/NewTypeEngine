@@ -7,14 +7,12 @@
 #include <luisa/luisa-compute.h>
 #include <iostream>
 
-// CUDA headers only needed for CUDA backend path
 #if NT_ALLOW_CUDA
 #include <cuda_runtime.h>
 #include <cuda_gl_interop.h>
 #include <cuda.h>
 #endif
 
-// DX12 headers only needed for DX backend path
 #include "newtype/core/DxGLInterop.h"
 #include "newtype/core/DxPresent.h"
 #include <luisa/backends/ext/dx_config_ext.h>
@@ -40,7 +38,6 @@ namespace {
     Microsoft::WRL::ComPtr<ID3D12Device> g_AdoptedDeviceRef;
 }
 
-// Define static members
 luisa::compute::Device   Renderer::_device;
 luisa::compute::Context* Renderer::_context = nullptr;
 luisa::compute::Stream   Renderer::_stream;
@@ -92,7 +89,6 @@ Renderer::Renderer(ci::ivec2 size, Backend backend, bool enableValidation,
 }
 
 Renderer::~Renderer() {
-    // Drains Cinder's queue + releases command objects before Luisa teardown
     _dxPresent.reset();
     _recorder.reset();
     _captureFbo.reset();
@@ -102,6 +98,26 @@ Renderer::~Renderer() {
         delete _context;
         _context = nullptr;
     }
+
+    // Tear the Luisa statics down NOW, while the Cinder app (windows, WndProc,
+    // app heap) is still alive. Left to exit()'s atexit phase, _device dies
+    // after the app is destroyed: the D3D12MA leak-assert inside the DX device
+    // teardown then pops a MessageBox, whose modal message pump re-enters the
+    // already-destroyed Cinder WndProc (AppImplMsw::setWindow assigns a
+    // shared_ptr<Window> on freed memory) and crashes at exit with
+    // 0xC000041D. By this point the Pipeline (streams synced, graveyard
+    // drained) and every Renderer-owned resource above are gone, so the
+    // device's refcount is the last one.
+#if NT_PROFILING
+    g_compile_profiler.dump_live_allocations("Renderer dtor, before device teardown (NT_LEAK_REPORT)");
+#endif
+    ShaderManager::instance().clear(); // compiled shaders are device resources
+    ShaderManager::setDevice(nullptr); // renderer is a friend; avoids dangling use
+    _stream = luisa::compute::Stream{};
+    _device = luisa::compute::Device{};
+    // Luisa's runtime has finished releasing its child objects; drop our
+    // keeping-alive ref to Cinder's ID3D12Device (see g_AdoptedDeviceRef).
+    g_AdoptedDeviceRef.Reset();
 }
 
 void Renderer::initLuisaContext() {
@@ -109,28 +125,29 @@ void Renderer::initLuisaContext() {
     // file:line before abort()) into a file. The default console sink is lost
     // in windowed runs and in stderr redirects (Cinder's console support
     // reopens stdout); err-level messages flush before abort so the assert
-    // trail survives crashes.
-    static bool sLuisaFileSinkAdded = false;
-    if (!sLuisaFileSinkAdded) {
-        sLuisaFileSinkAdded = true;
-        try {
-            luisa::detail::default_logger_add_sink(
-                std::make_shared<spdlog::sinks::basic_file_sink_mt>(
-                    "build/luisa_log.txt", /*truncate=*/true));
-        } catch (...) {
-            CI_LOG_W("Could not attach Luisa file log sink (build/luisa_log.txt)");
+    // trail survives crashes. Compiled out of the prebuilt distro lib
+    // (NT_ENGINE_FILE_LOG=0 there) so consumer apps don't sprout a build/
+    // dir — see Config.h.
+    if constexpr (config::kEngineFileLog) {
+        static bool sLuisaFileSinkAdded = false;
+        if (!sLuisaFileSinkAdded) {
+            sLuisaFileSinkAdded = true;
+            try {
+                luisa::detail::default_logger_add_sink(
+                    std::make_shared<spdlog::sinks::basic_file_sink_mt>(
+                        "build/luisa_log.txt", /*truncate=*/true));
+            } catch (...) {
+                CI_LOG_W("Could not attach Luisa file log sink (build/luisa_log.txt)");
+            }
         }
     }
 
-    // Get the full executable path for LuisaCompute Context
     char exePath[MAX_PATH];
     GetModuleFileNameA(NULL, exePath, MAX_PATH);
 
-    // Initialize LuisaCompute with full executable path
     _context = new (std::nothrow) compute::Context(exePath);
     CI_ASSERT_MSG(_context != nullptr, "Failed to create LuisaCompute Context");
 
-    // Select backend based on configuration
 #if NT_ALLOW_CUDA
     const char* backendName = (_backend == Backend::DirectX) ? "dx" : "cuda";
 #else
@@ -139,8 +156,6 @@ void Renderer::initLuisaContext() {
 #endif
 
 #if NT_ENABLE_VALIDATION
-    // Opt-in LC validation layer (Config.h); the compile profiler bound
-    // below works without it.
     _enableValidation = true;
 #endif
 
@@ -216,7 +231,6 @@ bool Renderer::appendInteropTexture(std::string_view name, const ci::uvec2 size,
 
 [[nodiscard]] const luisa::compute::Image<float>& Renderer::getInteropImage(std::string_view name) {
     string strname = string(name);
-    // todo: throw error
     auto it = _sharedTextures.find(strname);
     return it->second->render_target;
 }
@@ -244,7 +258,6 @@ FrmRscPtr Renderer::createFrameInterop(ci::uvec2 size, ci::gl::Texture2d::Format
 
     auto frm = std::make_unique<FrameResource>();
 
-    // Create LuisaCompute Image as render target
     frm->render_target = _device.create_image<float>(
         luFmt, luisa::uint2(size.x, size.y));
 
@@ -253,7 +266,6 @@ FrmRscPtr Renderer::createFrameInterop(ci::uvec2 size, ci::gl::Texture2d::Format
         // (Dx12-present mode needs none of this — DxPresent copies on-device)
         auto dxDevice = static_cast<ID3D12Device*>(_device.native_handle());
 
-        // Map GL format to DXGI format
         DXGI_FORMAT dxFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;
         if (ciFmt == GL_RGBA16F)       dxFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
         else if (ciFmt == GL_RGBA8)    dxFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -266,7 +278,6 @@ FrmRscPtr Renderer::createFrameInterop(ci::uvec2 size, ci::gl::Texture2d::Format
     }
 #if NT_ALLOW_CUDA
     else {
-        // CUDA path: create Cinder texture + register with CUDA
         frm->texture = ci::gl::Texture2d::create(size.x, size.y, fmt);
         frm->cuda_interop = std::make_unique<gl_interop::LuisaGLInterop>(
             frm->texture, cudaGraphicsMapFlagsWriteDiscard);
@@ -290,21 +301,30 @@ void Renderer::createFrameResources(TextureType type) {
 
     for (size_t i = 0; i < FRAME_COUNT; ++i) {
         if (type == TextureType::Int8) {
-            // RGBA8 dual-path: FLOAT4 render target (no interop) + BYTE4 display target (with interop).
+            // RGBA8 dual-path: RGBA16F render target (no interop) + BYTE4 display target (with interop).
             // Render target is at RENDER resolution (display * renderScale) — the upscaler
             // stage reads it and produces the display-res HDR frame the tonemap consumes.
             auto frm = std::make_unique<FrameResource>();
 
-            // 1. FLOAT4 render target — pipeline renders into this in full precision
+            // 1. RGBA16F render target — the composed-HDR tail runs on
+                        //    half storage: every writer is bounded (≤256 shaded via the
+                        //    DI_Shade clamp, ≤65504 sky via the composite clamp) and
+                        //    the signal is post-denoise, 8-bit-destined (11-bit mantissa
+                        //    ≈ 8× the 1/255 output step). Engine-internal image — never
+                        //    interop'd (the Int8 interop surface is display_target).
             frm->render_target = _device.create_image<float>(
-                luisa::compute::PixelStorage::FLOAT4, luisa::uint2(_renderWidth, _renderHeight));
+                luisa::compute::PixelStorage::HALF4, luisa::uint2(_renderWidth, _renderHeight));
 
             // 2. BYTE4 display target — tone-mapped output for the interop
-            //    copy. PRESENT dims: window-res normally, render-res while a
-            //    render-size override is active (recorder then captures at
-            //    render resolution; DxPresent letterboxes the preview).
+                        //    copy. PRESENT dims: window-res normally, render-res while a
+                        //    render-size override is active (recorder then captures at
+                        //    render resolution; DxPresent letterboxes the preview).
+                        //    Simultaneous access: DxPresent samples it on Cinder's
+                        //    DIRECT queue gated only by the render tail fence — a cross-
+                        //    queue read that must stay barrier-free (COMMON promotion).
             frm->display_target = _device.create_image<float>(
-                luisa::compute::PixelStorage::BYTE4, luisa::uint2(_presentWidth, _presentHeight));
+                luisa::compute::PixelStorage::BYTE4, luisa::uint2(_presentWidth, _presentHeight),
+                1u, true);
 
             // 3. GL_RGBA8 texture + interop for display_target
             //    (Dx12-present mode: display_target stays a plain Luisa image;
@@ -333,7 +353,6 @@ void Renderer::createFrameResources(TextureType type) {
             _frames[i] = std::move(frm);
             CI_LOG_D("Created RGBA8 dual-path frame " << i);
         } else {
-            // Float32/Float16 path: single resource with interop on render_target
             ci::gl::Texture2d::Format fmt;
             fmt.internalFormat(glFmt).dataType(GL_FLOAT)
                 .wrap(GL_CLAMP_TO_EDGE)
@@ -358,9 +377,6 @@ void Renderer::createFrameResources(TextureType type) {
 void Renderer::destroyFrameResources() {
     for (size_t i = 0; i < FRAME_COUNT; ++i) {
         if (_frames[i]) {
-            // interop is automatically cleaned up by unique_ptr
-            // render_target is automatically cleaned up by Image destructor
-            // texture is reference-counted by Cinder
             _frames[i].reset();
         }
     }
@@ -368,8 +384,7 @@ void Renderer::destroyFrameResources() {
 
 void Renderer::updateRenderSize() noexcept {
     // Round to nearest, never below 1 pixel. Scale is clamped defensively;
-    // the Pipeline owns the "renderScale < 1 requires an active upscaler"
-    // invariant (docs/upscaling_feasibility_report.md Phase 0).
+        // the Pipeline owns the "renderScale < 1 requires an active upscaler
     _renderScale  = std::clamp(_renderScale, 1.0f / 3.0f, 1.0f);
     if (_renderSizeOverride) {
         // Explicit decoupled resolution (non-perspective projections):
@@ -379,15 +394,19 @@ void Renderer::updateRenderSize() noexcept {
     } else {
         uint32_t rw = std::max(1u, static_cast<uint32_t>(_width  * _renderScale + 0.5f));
         uint32_t rh = std::max(1u, static_cast<uint32_t>(_height * _renderScale + 0.5f));
-        // DLSS feature creation fails on odd render dimensions (the network's
-        // 2-pixel phase grid — NVSDK create returns an error and the backends
-        // would sit in the failed state). Align down to even whenever the
-        // render size is decoupled from the window; FSR and the native path
-        // are parity-agnostic, so the uniform rule costs them at most 1 px.
-        if (_renderScale < 1.0f) {
-            rw = std::max(2u, rw & ~1u);
-            rh = std::max(2u, rh & ~1u);
-        }
+        // Render-size lattice alignment: every ReLAX SMEM kernel runs fixed
+                // thread blocks (8x16 TA / 8x8 atrous-family / 16x16 prefilter /
+                // 16x16 tile grid) dispatched at rect size, and partial edge blocks
+                // corrupt the ping-pong/history edge region. Rounding the render
+                // dims UP to multiples of 16 removes partial blocks on both axes
+                // entirely. Cost is <= ~1.4 % extra pixels at 1080p-class sizes;
+                // presenting the extra rows rides the existing render!=present
+                // support (tonemap's OOB display writes are discarded, DxPresent
+                // aspect-fits when src != backbuffer). The alignment also keeps
+                // dims even, which subsumes the DLSS odd-dimension guard (NVSDK's
+                // 2-pixel phase grid).
+        rw = std::max(16u, (rw + 15u) & ~15u);
+        rh = std::max(16u, (rh + 15u) & ~15u);
         _renderWidth  = rw;
         _renderHeight = rh;
     }
@@ -411,8 +430,6 @@ void Renderer::setRenderSizeOverride(const std::optional<luisa::uint2>& size) {
     if (same)
         return;
 
-    // Same safety envelope as resize()/setRenderScale(): sync in-flight work
-    // before destroying frame resources.
     _stream << luisa::compute::synchronize();
     _renderSizeOverride = sane;
     _renderScale = 1.0f; // mutually exclusive with scaled rendering
@@ -439,8 +456,6 @@ void Renderer::setRenderScale(float scale) {
     if (clamped == _renderScale)
         return;
 
-    // Same safety envelope as resize(): sync in-flight work before
-    // destroying frame resources.
     _stream << luisa::compute::synchronize();
     _renderScale = clamped;
     updateRenderSize();
@@ -464,9 +479,12 @@ void Renderer::updateRecorder() {
         return;
     if (_presentMode == PresentMode::Dx12) {
         if (_type == TextureType::Int8) {
-            // Downloads the last-presented (ready) frame. Must run BEFORE this
-            // frame's render()/beginFrame(): the blocking synchronize then only
-            // waits for work beginFrame would have waited for anyway.
+            // Downloads the last-presented (ready) frame on the render
+            // stream: FIFO orders the copy behind that frame's tail fence,
+            // and the blocking synchronize below covers it — correct under
+            // pipelined submission without any drained-stream assumption.
+            // The wait is inherent to a blocking recorder and only paid on
+            // frames with an active capture consumer.
             _recorder->updateDx(_frames[_ready_frame_index]->display_target);
         }
     } else {
@@ -479,8 +497,9 @@ FrameResource& Renderer::beginFrame() {
     return *_frames[_current_frame_index];
 }
 
-void Renderer::markFrameReady() {
-    _ready_frame_index = _current_frame_index;// (_current_frame_index + FRAME_COUNT - 1) % FRAME_COUNT;
+void Renderer::markFrameReady(uint64_t renderTailFenceValue) {
+    _ready_frame_index = _current_frame_index;
+    _frames[_ready_frame_index]->fence_value = renderTailFenceValue;
 }
 
 void Renderer::endFrame() {
@@ -501,13 +520,19 @@ void Renderer::endFrame() {
         auto& ready_frame = *_frames[_ready_frame_index];
         if (_type == TextureType::Int8) {
             // RGBA8 path: present the BYTE4 display_target (tone-mapped by
-            // Pipeline) — same format as the swap chain back buffer. Source
-            // dims are the PRESENT dims: equal to the back buffer normally;
-            // under a render-size override DxPresent letterboxes the smaller/
-            // larger image into the window.
+                        // Pipeline) — same format as the swap chain back buffer. Source
+                        // dims are the PRESENT dims: equal to the back buffer normally;
+                        // under a render-size override DxPresent letterboxes the smaller/
+                        // larger image into the window. The blit is execution-ordered
+                        // against the render COMPUTE queue via the tail fence —
+                        // frames still in flight are legal to hand over here.
             _dxPresent->presentFrame(
                 static_cast<ID3D12Resource*>(ready_frame.display_target.native_handle()),
-                _presentWidth, _presentHeight);
+                _presentWidth, _presentHeight,
+                _renderTailEvent != nullptr
+                    ? static_cast<ID3D12Fence*>(_renderTailEvent->native_handle())
+                    : nullptr,
+                ready_frame.fence_value);
         } else {
             // Swap chain is R8G8B8A8; only the tonemapped BYTE4 display target
             // matches. Float display modes are not wired for Dx12 present.
@@ -527,8 +552,15 @@ void Renderer::endFrame() {
     }
     auto& ready_frame = *_frames[_ready_frame_index];
 
+    // The interop copy queue is not fence-ordered against Luisa's render
+    // queue, so the pipelined handoff's GPU-side wait (Dx12 path above) has
+    // no equivalent here: host-wait the ready frame's tail value before the
+    // copy. Usually long-completed (the recorder / present lag submission);
+    // costs a real CPU wait only when the render stream is genuinely ahead.
+    if (_renderTailEvent != nullptr && ready_frame.fence_value != 0u)
+        _renderTailEvent->synchronize(ready_frame.fence_value);
+
     if (_type == TextureType::Int8) {
-        // RGBA8 path: copy from BYTE4 display_target (tone-mapped by Pipeline)
         if (_backend == Backend::DirectX) {
             auto source = static_cast<ID3D12Resource*>(ready_frame.display_target.native_handle());
             ready_frame.dx_display_interop->copy_to_gl(source, _width, _height);
@@ -543,7 +575,6 @@ void Renderer::endFrame() {
         }
 #endif
     } else {
-        // Float32/Float16 path: copy from render_target directly
         if (_backend == Backend::DirectX) {
             auto source = static_cast<ID3D12Resource*>(ready_frame.render_target.native_handle());
             ready_frame.dx_interop->copy_to_gl(source, _width, _height);
@@ -570,7 +601,7 @@ const luisa::compute::Image<float>& Renderer::currentRenderTarget() const {
 
 void Renderer::resize(uint32_t width, uint32_t height) {
     if (width == _width && height == _height)
-        return;  // No resize needed
+        return;
 
     CI_LOG_D("NewTypeRenderer: Resizing to " << width << "x" << height);
 
@@ -581,13 +612,10 @@ void Renderer::resize(uint32_t width, uint32_t height) {
     _height = height;
     updateRenderSize();
 
-    // Recreate all frame resources with new size
     destroyFrameResources();
     createFrameResources (_type);
     _presentSkip = true;
 
-    // Recreate visual recorder for new dimensions (present dims — render-res
-    // while a size override is active)
     _recorder = std::make_unique<util::VisualRecorder>(
         ci::ivec2(_presentWidth, _presentHeight), _presentMode == PresentMode::Gl);
 }
@@ -634,6 +662,6 @@ void copyImageToGlArray(
         std::cerr << "cuMemcpy2DAsync failed: " << error_str << " (result=" << result << ")" << std::endl;
     }
 }
-#endif // NT_ALLOW_CUDA
+#endif
 
-} // namespace newtype::core
+}

@@ -1,0 +1,136 @@
+{
+    "cameras": [],
+    "format": "newtype.model",
+    "geometries": [
+        {
+            "file": "mesh/scene_mat_29.obj",
+            "format": "obj",
+            "material": "mat_29",
+            "name": "scene_mat_29",
+            "triangles": 4117,
+            "vertices": 5510
+        },
+        {
+            "file": "mesh/scene_mat_5_002.obj",
+            "format": "obj",
+            "material": "mat_5.002",
+            "name": "scene_mat_5_002",
+            "triangles": 1078,
+            "vertices": 1519
+        }
+    ],
+    "lights": [],
+    "materials": [
+        {
+            "data": {
+                "albedo": [
+                    1.0,
+                    1.0,
+                    1.0,
+                    1.0
+                ],
+                "alphacut": 0.0,
+                "anisotropic": 0.0,
+                "anisotropic_rot": 0.0,
+                "attenuation": [
+                    1.0,
+                    1.0,
+                    1.0
+                ],
+                "attenuation_distance": 1.0,
+                "bsdf_type_override": 0.0,
+                "clearcoat": 0.0,
+                "clearcoat_gloss": 0.5,
+                "diffuse_trans": 0.0,
+                "dispersion": 0.0,
+                "emission": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "fabric": 0.0,
+                "flatness": 0.0,
+                "ior": 1.5,
+                "iridescence": 0.0,
+                "iridescence_ior": 1.2999999523162842,
+                "iridescence_thickness": 0.0,
+                "iridescence_thickness_max": -1.0,
+                "k": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "meta": 0.0,
+                "metallic": 0.0,
+                "roughness": 1.0,
+                "sheen": 0.0,
+                "sheen_tint": 0.0,
+                "specular_tint": 0.0,
+                "specular_trans": 0.0,
+                "type": 1
+            },
+            "gltf": {
+                "albedo": "textures/mat_29_baseColor.png"
+            },
+            "name": "mat_29"
+        },
+        {
+            "data": {
+                "albedo": [
+                    1.0,
+                    1.0,
+                    1.0,
+                    1.0
+                ],
+                "alphacut": 0.0,
+                "anisotropic": 0.0,
+                "anisotropic_rot": 0.0,
+                "attenuation": [
+                    1.0,
+                    1.0,
+                    1.0
+                ],
+                "attenuation_distance": 1.0,
+                "bsdf_type_override": 0.0,
+                "clearcoat": 0.0,
+                "clearcoat_gloss": 0.5,
+                "diffuse_trans": 0.0,
+                "dispersion": 0.0,
+                "emission": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "fabric": 0.0,
+                "flatness": 0.0,
+                "ior": 1.5,
+                "iridescence": 0.0,
+                "iridescence_ior": 1.2999999523162842,
+                "iridescence_thickness": 0.0,
+                "iridescence_thickness_max": -1.0,
+                "k": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "meta": 0.0,
+                "metallic": 0.0,
+                "roughness": 1.0,
+                "sheen": 0.0,
+                "sheen_tint": 0.0,
+                "specular_tint": 0.0,
+                "specular_trans": 0.0,
+                "type": 1
+            },
+            "gltf": {
+                "albedo": "textures/mat_5.002_baseColor.png"
+            },
+            "name": "mat_5.002"
+        }
+    ],
+    "source": {
+        "file": "scene.gltf",
+        "normalized": true
+    },
+    "version": 1
+}

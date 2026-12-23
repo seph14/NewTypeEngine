@@ -7,6 +7,9 @@
 #include "newtype/render/SurfaceData.h"
 #include "newtype/render/MaterialPool.h"   // LUISA_STRUCT(MaterialData) + get_albedo() etc.
 #include "newtype/render/SurfaceResolver.h"
+// RayCones.h self-guards its DSL core; kConeLodDisabled (perturb_normal's
+// default LOD) lives outside the feature gate.
+#include "newtype/render/RayCones.h"
 #if NT_ENABLE_PROCEDURAL
 #include "newtype/render/ProceduralTrace.h"
 #include "newtype/render/ProcBindlessSlots.h"
@@ -46,21 +49,21 @@ static constexpr uint kCameraInvisibleFlag = 1u << 9u;
 /// Interleaved gradient noise (Jiménez 2014), STATIC in frame count.
 /// Glass-blend rolls seed from this — a rotating/per-frame seed would flip the
 /// stored-surface identity every frame and reset ReLAX history to salt-and-
-/// pepper (same contract as the dispersion d-line fix, RC1). No frame term.
+/// pepper. No frame term.
 [[nodiscard]] inline Float ign_static(UInt2 pixel) noexcept {
     Float2 p = make_float2(cast<float>(pixel.x), cast<float>(pixel.y));
     return fract(52.9829189f * fract(dot(p, make_float2(0.06711056f, 0.00583715f))));
 }
 
-/// Stored-surface consumer reclass for callable-driven glass blending
-/// (docs/glass_blend_plan.md). The G-Buffer PSR stochastically rolls blendable
-/// dielectrics per pixel: rolled-GLASS pixels trace through and store the
-/// background (glass bit set); rolled-OPAQUE pixels store the blendable
-/// surface itself — whose re-resolved bsdf_type is still 3/11 via
-/// bsdf_type_override. Every such consumer must reclass those pixels to a
-/// shadable opaque type (1) or they render black (delta BSDF, no NEE).
-/// Safe for legacy content: a stored 3/11 surface with a clear glass bit only
-/// exists for rolled-opaque blend pixels (real glass always accumulates
+/// Stored-surface consumer reclass for callable-driven glass blending. The
+/// G-Buffer PSR stochastically rolls blendable dielectrics per pixel: rolled-
+/// GLASS pixels trace through and store the background (glass bit set);
+/// rolled-OPAQUE pixels store the blendable surface itself — whose
+/// re-resolved bsdf_type is still 3/11 via bsdf_type_override. Every such
+/// consumer must reclass those pixels to a shadable opaque type (1) or they
+/// render black (delta BSDF, no NEE).
+/// Safe for legacy content: a stored 3/11 surface with a clear glass bit
+/// only exists for rolled-opaque blend pixels (real glass always accumulates
 /// fresnel > 0; the false-hit passthrough stores the non-glass background).
 inline void reclass_blend_rolled_opaque(SurfaceData &s, Expr<bool> gbuf_is_glass) noexcept {
     Bool rolled = ((s.bsdf_type == 3u) | (s.bsdf_type == 11u)) & !gbuf_is_glass;
@@ -84,25 +87,24 @@ using SurfaceResolveFn = std::function<SurfaceData(
     SurfaceData, Var<MaterialData>, Float2, Float3, Float,
     const BindlessVar&, UInt, UInt)>;
 
-/// Read a callable's runtime tuning params (docs/resolver_params_abi_plan.md).
-/// The params buffer occupies the reserved texture-bindless slot
-/// (MaterialPool::kResolverParamsBindlessSlot) the resolver already receives
-/// as `tex`; `base` is the callable's float4 base (host-assigned at
-/// registration — the ABI v2 paramFn's return value, captured by value in the
-/// resolver lambda). Values never enter the AST: editing them host-side is a
-/// buffer upload with no shader recompile. `i` indexes float4s within the
-/// callable's block (scalar j is component j%4 of i=j/4).
+/// Read a callable's runtime tuning params. The params buffer occupies the
+/// reserved texture-bindless slot (MaterialPool::kResolverParamsBindlessSlot)
+/// the resolver already receives as `tex`; `base` is the callable's float4
+/// base (host-assigned at registration — the ABI v2 paramFn's return value,
+/// captured by value in the resolver lambda). Values never enter the AST:
+/// editing them host-side is a buffer upload with no shader recompile. `i`
+/// indexes float4s within the callable's block (scalar j is component j%4 of
+/// i=j/4).
 [[nodiscard]] inline auto resolver_params(const BindlessVar& tex, UInt base, UInt i) noexcept {
     return tex.buffer<luisa::float4>(MaterialPool::kResolverParamsBindlessSlot).read(base + i);
 }
 
-/// Read one float4 of an instance's per-instance custom data row (track B2,
-/// docs/vertex-packing-instancing-plan.md §4). Rows live at the reserved
-/// texture-bindless slot 1 and cover every TLAS instance once the app has
-/// authored any row (Pipeline::setInstanceUserData materializes them);
-/// before that the slot holds a small zero-filled placeholder — callables
-/// should read it only for scenes that author per-instance data. Mesh
-/// surfaces only: `s.instance_index` on a procedural surface is the
+/// Read one float4 of an instance's per-instance custom data row. Rows live
+/// at the reserved texture-bindless slot 1 and cover every TLAS instance once
+/// the app has authored any row (Pipeline::setInstanceUserData materializes
+/// them); before that the slot holds a small zero-filled placeholder —
+/// callables should read it only for scenes that author per-instance data.
+/// Mesh surfaces only: `s.instance_index` on a procedural surface is the
 /// procedural index, not a TLAS row. Zero cost unless a callable reads it.
 [[nodiscard]] inline auto instance_params(const BindlessVar& tex, UInt instance_index, UInt i) noexcept {
     return tex.buffer<luisa::float4>(MaterialPool::kInstanceParamsBindlessSlot)
@@ -130,7 +132,7 @@ uint registerCustomCallable(SurfaceResolverPoly& poly, const std::string& name, 
     Float denom = abs(n.x) + abs(n.y) + abs(n.z);
     Float2 enc = make_float2(n.x, n.y) / max(denom, 1e-10f);
     enc = ite(n.z < 0.0f,
-        (make_float2(1.0f) - abs(enc)) * make_float2(
+        (make_float2(1.0f) - abs(enc.yx())) * make_float2(
             ite(n.x >= 0.0f, 1.0f, -1.0f),
             ite(n.y >= 0.0f, 1.0f, -1.0f)),
         enc);
@@ -151,13 +153,14 @@ uint registerCustomCallable(SurfaceResolverPoly& poly, const std::string& name, 
 }
 
 /// Reconstruct shading normal from G-Buffer hit data via bindless vertex access.
-/// Caller reads instance_buffer once and passes the pre-extracted bindless slots.
+/// Caller passes the instance data it read once (instance_buffer is a direct
+/// Buffer arg) plus the pre-extracted vertex/tri slots.
 /// Inline — BindlessVar is non-copyable so must be passed by reference.
 [[nodiscard]] inline Float3 reconstruct_normal(
     const BindlessVar& vertex_bindless,
     UInt vertex_slot, UInt tri_slot, UInt prim_id, Float2 bary) noexcept {
     using Triangle = luisa::compute::Triangle;
-    using Vertex   = newtype::util::ActiveVertex;   // GPU layout (A2)
+    using Vertex   = newtype::util::ActiveVertex;
 
     auto tri = vertex_bindless.buffer<Triangle>(tri_slot).read(prim_id);
     auto v0  = vertex_bindless.buffer<Vertex>(vertex_slot).read(tri.i0);
@@ -177,7 +180,7 @@ uint registerCustomCallable(SurfaceResolverPoly& poly, const std::string& name, 
     const BindlessVar& vertex_bindless,
     UInt vertex_slot, UInt tri_slot, UInt prim_id) noexcept {
     using Triangle = luisa::compute::Triangle;
-    using Vertex   = newtype::util::ActiveVertex;   // GPU layout (A2)
+    using Vertex   = newtype::util::ActiveVertex;
 
     auto tri = vertex_bindless.buffer<Triangle>(tri_slot).read(prim_id);
     auto v0  = vertex_bindless.buffer<Vertex>(vertex_slot).read(tri.i0);
@@ -199,7 +202,7 @@ uint registerCustomCallable(SurfaceResolverPoly& poly, const std::string& name, 
     const BindlessVar& vertex_bindless,
     UInt vertex_slot, UInt tri_slot, UInt prim_id, Float2 bary) noexcept {
     using Triangle = luisa::compute::Triangle;
-    using Vertex   = newtype::util::ActiveVertex;   // GPU layout (A2)
+    using Vertex   = newtype::util::ActiveVertex;
 
     auto tri = vertex_bindless.buffer<Triangle>(tri_slot).read(prim_id);
     auto v0  = vertex_bindless.buffer<Vertex>(vertex_slot).read(tri.i0);
@@ -217,7 +220,7 @@ uint registerCustomCallable(SurfaceResolverPoly& poly, const std::string& name, 
     const BindlessVar& vertex_bindless,
     UInt vertex_slot, UInt tri_slot, UInt prim_id, Float2 bary) noexcept {
     using Triangle = luisa::compute::Triangle;
-    using Vertex   = newtype::util::ActiveVertex;   // GPU layout (A2)
+    using Vertex   = newtype::util::ActiveVertex;
 
     auto tri = vertex_bindless.buffer<Triangle>(tri_slot).read(prim_id);
     auto v0  = vertex_bindless.buffer<Vertex>(vertex_slot).read(tri.i0);
@@ -248,7 +251,7 @@ struct MeshTriVerts {
     const BindlessVar& vertex_bindless,
     UInt vertex_slot, UInt tri_slot, UInt prim_id) noexcept {
     using Triangle = luisa::compute::Triangle;
-    using Vertex   = newtype::util::ActiveVertex;   // GPU layout (A2)
+    using Vertex   = newtype::util::ActiveVertex;
     auto tri = vertex_bindless.buffer<Triangle>(tri_slot).read(prim_id);
     auto v0  = vertex_bindless.buffer<Vertex>(vertex_slot).read(tri.i0);
     auto v1  = vertex_bindless.buffer<Vertex>(vertex_slot).read(tri.i1);
@@ -287,24 +290,50 @@ struct MeshTriVerts {
            tv.v2->uv() * bary.y;
 }
 
-/// Transform object-space direction to world space using 4×4 instance transform.
-/// Extracts the 3×3 portion and multiplies (w=0 ignores translation).
-/// LuisaCompute float4x4 is row-major (xform[row][col]), so gather columns across rows.
-[[nodiscard]] inline Float3 transform_normal(
-    const Float4x4& xform, Float3 n) noexcept {
-    Float3 col0 = make_float3(xform[0][0], xform[1][0], xform[2][0]);
-    Float3 col1 = make_float3(xform[0][1], xform[1][1], xform[2][1]);
-    Float3 col2 = make_float3(xform[0][2], xform[1][2], xform[2][2]);
-    return normalize(col0 * n.x + col1 * n.y + col2 * n.z);
+/// Cofactor frame of an object-to-world matrix's upper 3×3. Build once per
+/// resolve: n' = (M⁻¹)ᵀ n = adj(M)ᵀ n / det, and XIR performs no CSE
+/// (PassDI.cpp probe), so sharing one frame across a resolve's normals saves
+/// the three cross products per call. LC float4x4 is COLUMN-major
+/// (basic_types.h: xform[i] is column i), which the plain column gathers
+/// below rely on — the pre-BUG-08 "row-major" reading built math rows and
+/// computed Mᵀ·n (inverse rotation on every rotated instance).
+struct NormalFrame { Float3 c0, c1, c2; Float sgn; };
+
+[[nodiscard]] inline NormalFrame make_normal_frame(const Float4x4& xform) noexcept {
+    Float3 c0 = xform[0].xyz(), c1 = xform[1].xyz(), c2 = xform[2].xyz();
+    Float det = dot(c0, cross(c1, c2));
+    return {cross(c1, c2), cross(c2, c0), cross(c0, c1),
+            ite(det < 0.0f, -1.0f, 1.0f)};   // degenerate keeps +1: finite output
+}
+[[nodiscard]] inline Float3 transform_normal(const NormalFrame& f, Float3 n) noexcept {
+    Float3 t = (f.c0 * n.x + f.c1 * n.y + f.c2 * n.z) * f.sgn;
+    // rsqrt(max(.)) instead of normalize(): a degenerate frame (zero matrix)
+    // gives t = 0 and normalize() would return 0 * (1/0) = NaN - the guard
+    // keeps the output finite (P9 acceptance). No-op for real transforms
+    // (|t|^2 >> 1e-20 for any unit normal and non-degenerate 3x3).
+    return t * rsqrt(max(dot(t, t), 1e-20f));
+}
+/// Object-space direction (tangent, edge) to world: M·v (columns gathered,
+/// w=0 would ignore translation — the 3×3 part suffices).
+[[nodiscard]] inline Float3 transform_vector(const Float4x4& xform, Float3 v) noexcept {
+    return xform[0].xyz() * v.x + xform[1].xyz() * v.y + xform[2].xyz() * v.z;
 }
 
-/// Transform all surface normals/tangent from object space to world space,
-/// then flip ns and geo_ns to face the incoming direction wo.
+/// One-shot form for call sites that transform a single normal: builds the
+/// cofactor frame and applies it. (M⁻¹)ᵀ·n up to the (constant) 1/det —
+/// the normalize removes it.
+[[nodiscard]] inline Float3 transform_normal(
+    const Float4x4& xform, Float3 n) noexcept {
+    return transform_normal(make_normal_frame(xform), n);
+}
+
 inline void transform_surface_normals(
-    SurfaceData& surface, const Float4x4& xform, const Float3& wo) noexcept {
-    surface.ns      = transform_normal(xform, surface.ns);
-    surface.geo_ns  = transform_normal(xform, surface.geo_ns);
-    surface.tangent = normalize(transform_normal(xform, surface.tangent));
+    SurfaceData& surface, const Float4x4& xform,
+    const NormalFrame& frame, const Float3& wo) noexcept {
+    surface.ns      = transform_normal(frame, surface.ns);
+    surface.geo_ns  = transform_normal(frame, surface.geo_ns);
+    // Direction, not a normal: the plain columns (M·v), NOT the cofactor.
+    surface.tangent = normalize(transform_vector(xform, surface.tangent));
     // Don't flip geo_ns — it must remain the true geometric normal for shadow
     // ray offsets and entering/exiting checks. Only ns is flipped for shading.
     surface.ns      = ite(dot(wo, surface.ns) < 0.f, -surface.ns, surface.ns);
@@ -369,12 +398,6 @@ inline void nrd_material_factors(
 
 #if NT_ENABLE_PROCEDURAL
 
-// Minimal inline helpers for procedural reconstruction (avoids pulling full ProceduralTrace.h)
-/*namespace newtype::render::proc_helpers {
-[[nodiscard]] inline UInt unpack_index_offset(UInt packed) noexcept { return packed >> 16u; }
-[[nodiscard]] inline UInt unpack_position_offset(UInt packed) noexcept { return packed & 0xFFFFu; }
-}*/ // namespace proc_helpers
-
 /// Reconstruct world-space position from procedural triangle mesh (VAT or deform).
 /// After pre-interpolation, single-frame read from active buffer.
 [[nodiscard]] inline Float3 reconstruct_procedural_position(
@@ -422,7 +445,6 @@ inline void nrd_material_factors(
     UInt idx_base = unpack_index_offset(inst.packed_offsets);
     auto tri = proc_bindless.buffer<Triangle>(kSlot_ProcIndices).read(idx_base + local_tri);
 
-    // UVs packed in .w channels: position.w = uv_u, normal.w = uv_v
     Float u0 = proc_bindless.buffer<float4>(kSlot_ProcPositions).read(pos_base + tri.i0).w;
     Float u1 = proc_bindless.buffer<float4>(kSlot_ProcPositions).read(pos_base + tri.i1).w;
     Float u2 = proc_bindless.buffer<float4>(kSlot_ProcPositions).read(pos_base + tri.i2).w;
@@ -443,8 +465,8 @@ inline void nrd_material_factors(
 /// reconstruct_proc_face_normal + reconstruct_procedural_uv in sequence would cause).
 /// UVs are unpacked from .w channels (see reconstruct_procedural_uv).
 struct ProceduralTriData {
-    Float3 p0, p1, p2;    // vertex positions (.xyz)
-    Float3 n0, n1, n2;    // vertex normals  (.xyz)
+    Float3 p0, p1, p2;
+    Float3 n0, n1, n2;
     Float2 uv0, uv1, uv2; // (pos.w, norm.w) per vertex
 };
 [[nodiscard]] inline ProceduralTriData read_procedural_triangle(
@@ -472,11 +494,11 @@ struct ProceduralTriData {
     return t;
 }
 
-/// Procedural equivalent of reconstruct_unjittered_bary (Shading.h:691).
-/// Reprojects the unjittered camera ray onto the procedural triangle plane and
-/// solves for barycentric coordinates. Falls back to jit_bary when the unjit
-/// ray grazes the triangle (silhouette / edge pixels) — same validity gates
-/// as the mesh version.
+/// Procedural equivalent of reconstruct_unjittered_bary. Reprojects the
+/// unjittered camera ray onto the procedural triangle plane and solves for
+/// barycentric coordinates. Falls back to jit_bary when the unjit ray grazes
+/// the triangle (silhouette / edge pixels) — same validity gates as the mesh
+/// version.
 ///
 /// Used to stabilize texture sampling on procedural geometry: the G-Buffer
 /// stores jittered bary (Halton sub-pixel jitter), and without this recompute
@@ -557,9 +579,9 @@ struct ProceduralTriData {
 // bsdf.evaluate*() — no rebuild from scalars. Use these whenever a SurfaceData
 // is available (so make_bsdf() can produce the layered/composed LobeList path).
 // Required for correct target_pdf under vertical layering: the scalar rebuild
-// below calls make_material_bsdf() (Phase-1 single-layer path) and never sees
+// below calls make_material_bsdf() (single-layer path) and never sees
 // the coat/fuzz fields, producing a target_pdf that disagrees with the shade
-// path's bsdf.evaluate() — see plan resilient-herding-kahn.md.
+// path's bsdf.evaluate().
 //
 // Glass gate reads bsdf.bsdf_type (the BSDF carries the same value as
 // SurfaceData::bsdf_type — make_bsdf() propagates it verbatim).
@@ -606,15 +628,10 @@ struct ProceduralTriData {
     return result;
 }
 
-[[nodiscard]] inline Float evaluate_p_hat(
-    const MaterialBSDF& bsdf,
-    Float3 emission,
-    Float3 light_normal,
-    Float3 light_point, Float3 world_pos, Float3 ns,
-    Float3 wo) noexcept {
-    return max(luminance(evaluate_direct_illuminance(
-        bsdf, emission, light_normal, light_point, world_pos, ns, wo)), 0.0f);
-}
+// The eligibility predicate (cheap_phat_eligible) lives in BSDF.h
+// beside its constants — used by the three wrappers below and
+// unit-exercised by tools/bsdf_harness (it needs only MaterialBSDF view
+// fields).
 
 [[nodiscard]] inline Float evaluate_p_hat_with_geometry(
     const MaterialBSDF& bsdf,
@@ -622,29 +639,70 @@ struct ProceduralTriData {
     Float3 light_dir, Float dist_sq,
     Float cos_shading, Float cos_light,
     Float3 ns, Float3 wo) noexcept {
-    return max(luminance(evaluate_direct_illuminance_with_geometry(
-        bsdf, emission, light_dir, dist_sq, cos_shading, cos_light, ns, wo)), 0.0f);
+    // $if, NOT ite — LC executes both ite arms. The cheap arm must stay
+    // expression-identical to the full arm except the brdf factor, which is
+    // the Lambertian albedo/π target.
+    Float result = def(0.0f);
+    $if(cheap_phat_eligible(bsdf)) {
+        Float3 r = def(make_float3(0.0f));
+        $if(bsdf.bsdf_type != 3u) {
+            r = emission * (bsdf.albedo * inv_pi) * cos_shading * cos_light / dist_sq;
+        };
+        result = max(luminance(r), 0.0f);
+    } $else {
+        result = max(luminance(evaluate_direct_illuminance_with_geometry(
+            bsdf, emission, light_dir, dist_sq, cos_shading, cos_light, ns, wo)), 0.0f);
+    };
+    return result;
+}
+
+[[nodiscard]] inline Float evaluate_p_hat(
+    const MaterialBSDF& bsdf,
+    Float3 emission,
+    Float3 light_normal,
+    Float3 light_point, Float3 world_pos, Float3 ns,
+    Float3 wo) noexcept {
+    // ONE eligibility branch and ONE cheap-target expression cover both
+    // light forms (the single-target invariant by construction).
+    Float3 to_light    = light_point - world_pos;
+    Float  dist_sq     = max(dot(to_light, to_light), 1e-6f);
+    Float3 light_dir   = to_light * rsqrt(dist_sq);
+    Float  cos_shading = max(0.0f, dot(ns, light_dir));
+    Float  cos_light   = max(0.0f, dot(light_normal, -light_dir));
+    return evaluate_p_hat_with_geometry(
+        bsdf, emission, light_dir, dist_sq, cos_shading, cos_light, ns, wo);
 }
 
 [[nodiscard]] inline Float evaluate_p_hat_env(
     const MaterialBSDF& bsdf,
     Float3 env_radiance, Float3 wi, Float3 ns, Float3 wo) noexcept {
-    return max(luminance(evaluate_env_contribution(
-        bsdf, env_radiance, wi, ns, wo)), 0.0f);
+    Float result = def(0.0f);
+    $if(cheap_phat_eligible(bsdf)) {
+        Float cos_theta = max(0.0f, dot(ns, wi));
+        Float3 r = def(make_float3(0.0f));
+        $if(bsdf.bsdf_type != 3u) {
+            r = env_radiance * (bsdf.albedo * inv_pi) * cos_theta;
+        };
+        result = max(luminance(r), 0.0f);
+    } $else {
+        result = max(luminance(evaluate_env_contribution(
+            bsdf, env_radiance, wi, ns, wo)), 0.0f);
+    };
+    return result;
 }
 
 //==============================================================================
 // Legacy scalar p_hat / direct-illuminance helpers
 //
 // Rebuild a MaterialBSDF from scalar surface fields and call build_lobe_list()
-// (Phase-1 single-layer path). Use ONLY when no SurfaceData is available
-// (e.g. x2-NEE in gi_bounce, mirror_nee_at_x2, raster shade path). For
-// primary-surface evaluation, prefer the MaterialBSDF const& overloads above
-// so coat/fuzz/composed-LobeList propagate into target_pdf.
+// (single-layer path). Use ONLY when no SurfaceData is available (e.g. the
+// raster shade path).
+//
+// For any evaluation where the surface is resolved, prefer the MaterialBSDF
+// const& overloads above so coat/fuzz/composed-LobeList propagate into
+// target_pdf.
 //==============================================================================
 
-/// Compute unshadowed direct illumination with diffuse/specular separated.
-/// Returns diffuse contribution; specular via out_param.
 [[nodiscard]] inline Float3 evaluate_direct_illuminance_split(
     Float3 emission,
     Float3 light_normal,
@@ -734,36 +792,6 @@ struct ProceduralTriData {
     return result;
 }
 
-/// p_hat variant that accepts pre-computed geometry terms. Used by the
-/// ReSTIR candidate loop where the same geometry is needed for BRDF-PDF MIS
-/// blending — computing it once instead of twice per candidate.
-[[nodiscard]] inline Float evaluate_p_hat_with_geometry(
-    Float3 emission,
-    Float3 light_dir, Float dist_sq,
-    Float cos_shading, Float cos_light,
-    Float3 ns, Float3 wo,
-    Float3 base_color, Float roughness, Float metallic, Float ior,
-    UInt material_type,
-    Float sheen_val = 0.f, Float sheen_tint_val = 0.f,
-    Float clearcoat_val = 0.f, Float clearcoat_gloss_val = 0.5f,
-    Float iridescence_val = 0.f,
-    Float iridescence_ior_val = 1.3f,
-    Float iridescence_thickness_val = 0.f,
-    Float anisotropic_val = 0.f,
-    Float anisotropic_rot_val = 0.f,
-    Float3 tangent_dir = luisa::compute::make_float3(1.f, 0.f, 0.f),
-    Float bitangent_sign = 1.f,
-    Float3 conductor_eta = luisa::compute::make_float3(1.f, 1.f, 1.f),
-    Float3 conductor_k = luisa::compute::make_float3(0.f, 0.f, 0.f)) noexcept {
-    return max(luminance(evaluate_direct_illuminance_with_geometry(
-        emission, light_dir, dist_sq, cos_shading, cos_light,
-        ns, wo, base_color, roughness, metallic, ior, material_type,
-        sheen_val, sheen_tint_val, clearcoat_val, clearcoat_gloss_val,
-        iridescence_val, iridescence_ior_val, iridescence_thickness_val,
-        anisotropic_val, anisotropic_rot_val, tangent_dir, bitangent_sign,
-        conductor_eta, conductor_k)), 0.0f);
-}
-
 /// Compute unshadowed direct illumination from environment light (Float3 RGB).
 /// No cos_light/dist_sq terms — environment light is infinitely far away.
 [[nodiscard]] inline Float3 evaluate_env_contribution(
@@ -799,32 +827,6 @@ struct ProceduralTriData {
     return result;
 }
 
-/// Evaluate p_hat (scalar luminance) for environment light RIS weights.
-[[nodiscard]] inline Float evaluate_p_hat_env(
-    Float3 env_radiance, Float3 wi, Float3 ns, Float3 wo,
-    Float3 base_color, Float roughness, Float metallic, Float ior,
-    UInt material_type,
-    Float sheen_val = 0.f, Float sheen_tint_val = 0.f,
-    Float clearcoat_val = 0.f, Float clearcoat_gloss_val = 0.5f,
-    Float iridescence_val = 0.f,
-    Float iridescence_ior_val = 1.3f,
-    Float iridescence_thickness_val = 0.f,
-    Float anisotropic_val = 0.f,
-    Float anisotropic_rot_val = 0.f,
-    Float3 tangent_dir = luisa::compute::make_float3(1.f, 0.f, 0.f),
-    Float bitangent_sign = 1.f,
-    Float3 conductor_eta = luisa::compute::make_float3(1.f, 1.f, 1.f),
-    Float3 conductor_k = luisa::compute::make_float3(0.f, 0.f, 0.f)) noexcept {
-    return max(luminance(evaluate_env_contribution(
-        env_radiance, wi, ns, wo,
-        base_color, roughness, metallic, ior, material_type,
-        sheen_val, sheen_tint_val, clearcoat_val, clearcoat_gloss_val,
-        iridescence_val, iridescence_ior_val, iridescence_thickness_val,
-        anisotropic_val, anisotropic_rot_val, tangent_dir, bitangent_sign,
-        conductor_eta, conductor_k)), 0.0f);
-}
-
-/// Convert equirectangular UV to world direction (with envmap rotation).
 [[nodiscard]] inline Float3 envmap_uv_to_direction(Float u, Float v, UInt width, UInt height,
     Float3x3 env_rotation) noexcept {
     Float theta = 3.14159265359f * (cast<float>(cast<uint>(v * cast<float>(height))) + 0.5f) / cast<float>(height);
@@ -834,21 +836,25 @@ struct ProceduralTriData {
     return env_rotation * local_dir;
 }
 
-/// Convert world direction to equirectangular UV (with inverse envmap rotation).
 [[nodiscard]] inline Float2 direction_to_envmap_uv(Float3 dir, UInt width, UInt height,
     Float3x3 env_rotation) noexcept {
     Float3 local_dir = transpose(env_rotation) * dir;
-    Float u = atan2(local_dir.z, local_dir.x) * (1.0f / (2.0f * 3.14159265359f)) + 0.5f;
+    // phi = 2*pi*u (the CDF family's convention; BUG-06): atan2 in (-pi, pi]
+    // maps through fract to u in [0, 1) — the seam wrap in
+    // sample_envmap_bilinear handles both ends.
+    Float u = fract(atan2(local_dir.z, local_dir.x) * (1.0f / (2.0f * 3.14159265359f)));
     Float v = acos(clamp(local_dir.y, -1.0f, 1.0f)) * (1.0f / 3.14159265359f);
     return make_float2(u, v);
 }
 
 /// Sample environment map direction using hierarchical CDF (binary search).
-/// Returns (direction, uv.x, uv.y, pdf_solid_angle). Direction is in world space.
+/// Returns (direction, col, row, pdf_solid_angle). Direction is in world
+/// space; col/row are the CDF texel (P20b — the presample pool packs them;
+/// the texel-centre uv is the two expressions this function used to return,
+/// (col+0.5)/W and (row+0.5)/H).
 [[nodiscard]] inline auto sample_envmap_cdf(
-    Float2 u, const BufferVar<float> &marginal_cdf, const BufferVar<float> &conditional_cdf,
+    Float2 u, luisa::compute::detail::BindlessBuffer<float> marginal_cdf, luisa::compute::detail::BindlessBuffer<float> conditional_cdf,
     UInt width, UInt height, Float integral, Float3x3 env_rotation) noexcept {
-    // Binary search marginal CDF for row
     Float u_marginal = u.x * integral;
     UInt lo = def(0u);
     UInt hi = height;
@@ -862,7 +868,6 @@ struct ProceduralTriData {
     };
     UInt row = min(lo, height - 1u);
 
-    // Binary search conditional CDF for column
     UInt row_offset = row * (width + 1u);
     Float row_total = conditional_cdf.read(row_offset + width);
     Float u_cond = u.y * row_total;
@@ -878,18 +883,12 @@ struct ProceduralTriData {
     };
     UInt col = min(lo, width - 1u);
 
-    // Direction from equirectangular coordinates (envmap-local space)
     Float theta = (cast<float>(row) + 0.5f) * 3.14159265359f / cast<float>(height);
     Float phi   = (cast<float>(col) + 0.5f) * 2.0f * 3.14159265359f / cast<float>(width);
     Float sin_theta = sin(theta);
     Float3 local_dir = make_float3(sin_theta * cos(phi), cos(theta), sin_theta * sin(phi));
 
-    // Apply rotation to get world-space direction
     Float3 dir = env_rotation * local_dir;
-
-    // UV for storing in reservoir (envmap-local, rotation-independent)
-    Float env_u = (cast<float>(col) + 0.5f) / cast<float>(width);
-    Float env_v = (cast<float>(row) + 0.5f) / cast<float>(height);
 
     // PDF: marginal * conditional * (W*H) / (2*pi^2 * sin_theta)
     // Rotation has Jacobian=1, so PDF is the same in world space
@@ -900,15 +899,17 @@ struct ProceduralTriData {
     Float pdf = marginal_pdf * conditional_pdf * cast<float>(width * height)
         / max(2.0f * 9.86960440109f * sin_theta, 1e-10f);
 
-    return std::make_tuple(dir, env_u, env_v, pdf);
+    return std::make_tuple(dir, col, row, pdf);
 }
 
-/// Evaluate envmap solid-angle PDF for a given world-space direction.
 [[nodiscard]] inline Float eval_envmap_pdf(
-    Float3 dir, const BufferVar<float> &marginal_cdf, const BufferVar<float> &conditional_cdf,
+    Float3 dir, luisa::compute::detail::BindlessBuffer<float> marginal_cdf, luisa::compute::detail::BindlessBuffer<float> conditional_cdf,
     UInt width, UInt height, Float integral, Float3x3 env_rotation) noexcept {
     Float3 local_dir = transpose(env_rotation) * dir;
-    Float u = atan2(local_dir.z, local_dir.x) * (1.0f / (2.0f * 3.14159265359f)) + 0.5f;
+    // phi = 2*pi*u (the CDF family's convention; BUG-06): atan2 in (-pi, pi]
+    // maps through fract to u in [0, 1) — the seam wrap in
+    // sample_envmap_bilinear handles both ends.
+    Float u = fract(atan2(local_dir.z, local_dir.x) * (1.0f / (2.0f * 3.14159265359f)));
     Float v = acos(clamp(local_dir.y, -1.0f, 1.0f)) * (1.0f / 3.14159265359f);
     UInt col = min(cast<uint>(u * cast<float>(width)), width - 1u);
     UInt row = min(cast<uint>(v * cast<float>(height)), height - 1u);
@@ -924,27 +925,84 @@ struct ProceduralTriData {
     return pdf;
 }
 
-/// Evaluate envmap radiance from world-space direction via texture lookup.
-/// Applies rotation + exposure.
+/// Bilinear envmap fetch in equirect UV space: u wraps at the seam, v clamps
+/// at the poles. The CDF/pdf math stays piecewise-constant per texel;
+/// blending neighbouring texels only at evaluation is the standard (tiny)
+/// mismatch, and exact texel centers still return their own texel unchanged.
+[[nodiscard]] inline Float3 sample_envmap_bilinear(
+    const ImageVar<float> &envmap, Float u, Float v, UInt width, UInt height) noexcept {
+    Float fx = u * cast<float>(width) - 0.5f;
+    Float fy = v * cast<float>(height) - 0.5f;
+    Float tx = fx - floor(fx);
+    Int iy = cast<int>(floor(fy));
+    Float ty = fy - cast<float>(iy);
+    // Unsigned wrap lands floor(-1) on width-1 and wraps the seam column.
+    UInt x0 = cast<uint>(cast<int>(floor(fx))) % width;
+    UInt x1 = (x0 + 1u) % width;
+    UInt y0 = cast<uint>(min(max(iy, 0), cast<int>(height) - 1));
+    UInt y1 = min(y0 + 1u, height - 1u);
+    Float3 c0 = lerp(envmap.read(make_uint2(x0, y0)).xyz(),
+                     envmap.read(make_uint2(x1, y0)).xyz(), tx);
+    Float3 c1 = lerp(envmap.read(make_uint2(x0, y1)).xyz(),
+                     envmap.read(make_uint2(x1, y1)).xyz(), tx);
+    return lerp(c0, c1, ty);
+}
+
 [[nodiscard]] inline Float3 eval_envmap_radiance(
     Float3 dir, const ImageVar<float> &envmap, UInt width, UInt height,
     Float3x3 env_rotation, Float env_exposure) noexcept {
     Float3 local_dir = transpose(env_rotation) * dir;
-    Float u = atan2(local_dir.z, local_dir.x) * (1.0f / (2.0f * 3.14159265359f)) + 0.5f;
+    // phi = 2*pi*u (the CDF family's convention; BUG-06): atan2 in (-pi, pi]
+    // maps through fract to u in [0, 1) — the seam wrap in
+    // sample_envmap_bilinear handles both ends.
+    Float u = fract(atan2(local_dir.z, local_dir.x) * (1.0f / (2.0f * 3.14159265359f)));
     Float v = acos(clamp(local_dir.y, -1.0f, 1.0f)) * (1.0f / 3.14159265359f);
+    return sample_envmap_bilinear(envmap, u, v, width, height) * env_exposure;
+}
+
+/// Fused radiance+pdf+uv for one world direction —
+/// eval_envmap_radiance + eval_envmap_pdf independently redo the
+/// direction→UV chain (rotation mat-vec + atan2 + acos, ~25-30 ALU incl. 2
+/// special-func ops) for the same dir; the fused form computes it once.
+/// Value-exact pure code motion: identical expressions in identical order,
+/// the u/v pair shared — and returned (P20c): the accept branches used to
+/// recompute it through direction_to_envmap_uv, the same two expressions.
+/// marginal CDF is not needed (the conditional row total carries the
+/// marginal density — same as eval_envmap_pdf).
+[[nodiscard]] inline auto eval_envmap_radiance_and_pdf(
+    Float3 dir, const ImageVar<float> &envmap,
+    luisa::compute::detail::BindlessBuffer<float> conditional_cdf,
+    UInt width, UInt height, Float integral, Float3x3 env_rotation,
+    Float env_exposure) noexcept {
+    Float3 local_dir = transpose(env_rotation) * dir;
+    // phi = 2*pi*u (the CDF family's convention; BUG-06): atan2 in (-pi, pi]
+    // maps through fract to u in [0, 1) — the seam wrap in
+    // sample_envmap_bilinear handles both ends.
+    Float u = fract(atan2(local_dir.z, local_dir.x) * (1.0f / (2.0f * 3.14159265359f)));
+    Float v = acos(clamp(local_dir.y, -1.0f, 1.0f)) * (1.0f / 3.14159265359f);
+    Float3 radiance = sample_envmap_bilinear(envmap, u, v, width, height) * env_exposure;
+    // eval_envmap_pdf's tail, verbatim on the shared u/v:
     UInt col = min(cast<uint>(u * cast<float>(width)), width - 1u);
     UInt row = min(cast<uint>(v * cast<float>(height)), height - 1u);
-    return envmap.read(make_uint2(col, row)).xyz() * env_exposure;
+    UInt row_offset = row * (width + 1u);
+    Float row_total = conditional_cdf.read(row_offset + width);
+    Float texel_weight = conditional_cdf.read(row_offset + col + 1u)
+        - conditional_cdf.read(row_offset + col);
+    Float marginal_pdf = row_total / max(integral, 1e-10f);
+    Float conditional_pdf = texel_weight / max(row_total, 1e-10f);
+    Float sin_theta = sqrt(max(1.0f - local_dir.y * local_dir.y, 1e-10f));
+    Float pdf = marginal_pdf * conditional_pdf * cast<float>(width * height)
+        / max(2.0f * 9.86960440109f * sin_theta, 1e-10f);
+    return std::make_tuple(radiance, pdf, u, v);
 }
 
 /// Evaluate envmap radiance from stored UV (for shade/reuse passes).
 /// Applies exposure only (UVs are envmap-local, no rotation needed).
+/// Bilinear-filtered (see sample_envmap_bilinear).
 [[nodiscard]] inline Float3 eval_envmap_from_uv(
     Float env_u, Float env_v, const ImageVar<float> &envmap,
     UInt width, UInt height, Float env_exposure) noexcept {
-    UInt col = min(cast<uint>(env_u * cast<float>(width)), width - 1u);
-    UInt row = min(cast<uint>(env_v * cast<float>(height)), height - 1u);
-    return envmap.read(make_uint2(col, row)).xyz() * env_exposure;
+    return sample_envmap_bilinear(envmap, env_u, env_v, width, height) * env_exposure;
 }
 
 /// Reconstruct world-space direction from stored UV (for reuse passes).
@@ -963,12 +1021,11 @@ struct ProceduralTriData {
 // Texture Sampling Helpers
 //==============================================================================
 
-/// Reconstruct interpolated UV coordinates from bindless vertex access.
 [[nodiscard]] inline Float2 reconstruct_uv(
     const BindlessVar& vertex_bindless,
     UInt vertex_slot, UInt tri_slot, UInt prim_id, Float2 bary) noexcept {
     using Triangle = luisa::compute::Triangle;
-    using Vertex   = newtype::util::ActiveVertex;   // GPU layout (A2)
+    using Vertex   = newtype::util::ActiveVertex;
 
     auto tri = vertex_bindless.buffer<Triangle>(tri_slot).read(prim_id);
     auto v0  = vertex_bindless.buffer<Vertex>(vertex_slot).read(tri.i0);
@@ -1005,7 +1062,7 @@ struct UnjitHit {
     Float2 jit_bary,
     Float3 cam_origin, Float3 unjit_dir) noexcept {
     using Triangle = luisa::compute::Triangle;
-    using Vertex   = newtype::util::ActiveVertex;   // GPU layout (A2)
+    using Vertex   = newtype::util::ActiveVertex;
 
     auto tri = vertex_bindless.buffer<Triangle>(tri_slot).read(prim_id);
     auto v0  = vertex_bindless.buffer<Vertex>(vertex_slot).read(tri.i0);
@@ -1020,14 +1077,12 @@ struct UnjitHit {
     Float3 e02 = p2 - p0;
     Float3 N   = cross(e01, e02);
 
-    // Ray-plane intersection: t such that O + t*D lies in the triangle plane.
     Float  denom      = dot(unjit_dir, N);
     Bool   denom_safe = abs(denom) > 1e-6f;
     Float  safe_denom = ite(denom_safe, denom, 1.0f);
     Float  t          = dot(p0 - cam_origin, N) / safe_denom;
     Float3 P          = cam_origin + t * unjit_dir;
 
-    // Convert P to barycentric via the standard 2x2 solve.
     Float3 v0P = P - p0;
     Float  d11 = dot(e01, e01);
     Float  d12 = dot(e01, e02);
@@ -1055,21 +1110,77 @@ struct UnjitHit {
     return result;
 }
 
-/// Convenience wrapper returning only the stable barycentric coordinates.
-/// Existing callers (shade, prefilter) that don't need position / ray_t.
-[[nodiscard]] inline Float2 reconstruct_unjittered_bary(
-    const BindlessVar& vertex_bindless,
-    UInt vertex_slot, UInt tri_slot, UInt prim_id,
+/// World-space variant for TRANSFORMED instances: lifts the fetched
+/// object-space triangle into world space with the instance transform before
+/// the ray-plane test, so the unjittered camera ray intersects the triangle
+/// the BLAS actually traced. Barycentrics are affine-invariant — the world
+/// solve yields exactly the coordinates a trace against the transformed
+/// BLAS would (the identity-transform overload above is the special case).
+[[nodiscard]] inline UnjitHit reconstruct_unjittered_hit_world(
+    const MeshTriVerts& tv,
+    const Float4x4& instance_transform,
     Float2 jit_bary,
     Float3 cam_origin, Float3 unjit_dir) noexcept {
-    return reconstruct_unjittered_hit(
-        vertex_bindless, vertex_slot, tri_slot, prim_id,
+
+    Float3 p0 = (instance_transform * make_float4(tv.v0->position(), 1.0f)).xyz();
+    Float3 p1 = (instance_transform * make_float4(tv.v1->position(), 1.0f)).xyz();
+    Float3 p2 = (instance_transform * make_float4(tv.v2->position(), 1.0f)).xyz();
+
+    Float3 e01 = p1 - p0;
+    Float3 e02 = p2 - p0;
+    Float3 N   = cross(e01, e02);
+
+    Float  denom      = dot(unjit_dir, N);
+    Bool   denom_safe = abs(denom) > 1e-6f;
+    Float  safe_denom = ite(denom_safe, denom, 1.0f);
+    Float  t          = dot(p0 - cam_origin, N) / safe_denom;
+    Float3 P          = cam_origin + t * unjit_dir;
+
+    Float3 v0P = P - p0;
+    Float  d11 = dot(e01, e01);
+    Float  d12 = dot(e01, e02);
+    Float  d22 = dot(e02, e02);
+    Float  d31 = dot(v0P, e01);
+    Float  d32 = dot(v0P, e02);
+    Float  dd  = d11 * d22 - d12 * d12;
+    Bool   dd_safe = abs(dd) > 1e-10f;
+    Float  safe_dd = ite(dd_safe, dd, 1.0f);
+    Float  b1 = (d22 * d31 - d12 * d32) / safe_dd;
+    Float  b2 = (d11 * d32 - d12 * d31) / safe_dd;
+    Float  b0 = 1.0f - b1 - b2;
+
+    // Reject if the unjittered ray lands outside the triangle (silhouette).
+    Bool bary_in_tri = (b0 >= -0.02f) & (b0 <= 1.02f)
+                     & (b1 >= -0.02f) & (b1 <= 1.02f)
+                     & (b2 >= -0.02f) & (b2 <= 1.02f);
+    Bool use_unjit = denom_safe & dd_safe & bary_in_tri;
+
+    UnjitHit result;
+    result.bary     = ite(use_unjit, make_float2(b1, b2), jit_bary);
+    result.position = P;
+    result.ray_t    = t;
+    result.valid    = use_unjit;
+    return result;
+}
+
+[[nodiscard]] inline Float2 reconstruct_unjittered_bary_world(
+    const MeshTriVerts& tv,
+    const Float4x4& instance_transform,
+    Float2 jit_bary,
+    Float3 cam_origin, Float3 unjit_dir) noexcept {
+    return reconstruct_unjittered_hit_world(
+        tv, instance_transform,
         jit_bary, cam_origin, unjit_dir).bary;
 }
 
 /// MeshTriVerts overload — reuses a pre-fetched triangle instead of issuing
 /// another 4 bindless reads. Pair with resolve_surface_from_instance_verts
 /// so the unjittered-bary recompute and the surface resolve share one fetch.
+/// IDENTITY-TRANSFORM INSTANCES ONLY: tv's positions are OBJECT-space while
+/// cam_origin/unjit_dir are WORLD-space — for any transformed instance the
+/// derived bary is the ray's intersection with the object triangle, not the
+/// world triangle (piecewise gated by bary_in_tri — the seam-band artifact).
+/// Transformed instances must call reconstruct_unjittered_hit_world below.
 [[nodiscard]] inline UnjitHit reconstruct_unjittered_hit(
     const MeshTriVerts& tv,
     Float2 jit_bary,
@@ -1083,14 +1194,12 @@ struct UnjitHit {
     Float3 e02 = p2 - p0;
     Float3 N   = cross(e01, e02);
 
-    // Ray-plane intersection: t such that O + t*D lies in the triangle plane.
     Float  denom      = dot(unjit_dir, N);
     Bool   denom_safe = abs(denom) > 1e-6f;
     Float  safe_denom = ite(denom_safe, denom, 1.0f);
     Float  t          = dot(p0 - cam_origin, N) / safe_denom;
     Float3 P          = cam_origin + t * unjit_dir;
 
-    // Convert P to barycentric via the standard 2x2 solve.
     Float3 v0P = P - p0;
     Float  d11 = dot(e01, e01);
     Float  d12 = dot(e01, e02);
@@ -1118,7 +1227,6 @@ struct UnjitHit {
     return result;
 }
 
-/// Convenience wrapper (MeshTriVerts overload).
 [[nodiscard]] inline Float2 reconstruct_unjittered_bary(
     const MeshTriVerts& tv,
     Float2 jit_bary,
@@ -1126,9 +1234,6 @@ struct UnjitHit {
     return reconstruct_unjittered_hit(tv, jit_bary, cam_origin, unjit_dir).bary;
 }
 
-/// Deterministic alpha cutout test: returns true if the surface is cut out
-/// (ray should pass through). Samples the albedo texture's alpha channel
-/// and compares against the material's alphacut threshold.
 [[nodiscard]] inline Bool is_alpha_cutout(
     const Var<MaterialData>& mat,
     const BindlessVar& vertex_bindless,
@@ -1141,7 +1246,14 @@ struct UnjitHit {
         Float2 uv = reconstruct_uv(vertex_bindless, inst_data.z, inst_data.w, prim, bary);
         Float pixel_alpha;
         using luisa::compute::cast;
+#if NT_ENABLE_RAYCONES
+        // Slot extraction unpacks the packed metadata (RayCones.h); the
+        // alpha test itself stays at fixed mip 0 — cone-LOD'd alpha thins
+        // foliage and breaks the deterministic shadow walk (RTXPT parity).
+        UInt albedo_slot = unpack_tex_slot(mat.albedoTexIdx).slot;
+#else
         UInt albedo_slot = ite(mat.albedoTexIdx >= 0, cast<uint>(mat.albedoTexIdx), 0u);
+#endif
         $if(mat.albedoTexIdx >= 0) {
             pixel_alpha = mat.albedo.w * tex_bindless->tex2d(albedo_slot).sample(uv).w;
         } $else {
@@ -1155,32 +1267,40 @@ struct UnjitHit {
 /// Perturb geometric normal using a tangent-space normal map.
 /// Falls back to the geometric normal if the normal texture index is -1
 /// or if the tangent frame is degenerate.
+/// `cone_lod` is the texture-independent ray-cone lambda for this surface
+/// (kConeLodDisabled — the default — keeps the fetch at mip 0).
 [[nodiscard]] inline Float3 perturb_normal(
     Float3 geo_ns, Float3 tangent, Float tangent_w,
     Expr<int> normalTexIdx,
     Float2 uv,
-    const BindlessVar& tex_bindless) noexcept {
+    const BindlessVar& tex_bindless,
+    Float cone_lod = kConeLodDisabled) noexcept {
 
     Float3 result = geo_ns;
     $if(normalTexIdx >= 0) {
-        // Check tangent validity
         Float tangent_len = length(tangent);
         $if(tangent_len > 1e-6f) {
             Float3 t = tangent * (1.0f / tangent_len);
             Float3 b = cross(geo_ns, t) * tangent_w;
             Float3 n = geo_ns;
 
-            // Sample normal map and decode from [0,1] to [-1,1]
-            // Use safe index — GPU SIMD may speculatively evaluate even inside $if
+            // Use safe index — GPU SIMD may speculatively evaluate even
+            // inside $if
+#if NT_ENABLE_RAYCONES
+            TexSlotInfo normal_ti = unpack_tex_slot(normalTexIdx);
+            UInt safe_idx = normal_ti.slot;
+            Float4 n_sample = tex_bindless->tex2d(safe_idx).sample(
+                uv, cone_sample_lod(cone_lod, normal_ti));
+#else
             UInt safe_idx = ite(normalTexIdx >= 0, cast<uint>(normalTexIdx), 0u);
             Float4 n_sample = tex_bindless->tex2d(safe_idx).sample(uv);
+#endif
             Float3 tsn = make_float3(n_sample.xy() * 2.0f - 1.0f, n_sample.z);
 
             // Reconstruct Z for BC5/2-channel normal maps
             Float z_sq = max(1.0f - tsn.x * tsn.x - tsn.y * tsn.y, 0.0f);
             tsn = make_float3(tsn.x, tsn.y, sqrt(z_sq));
 
-            // Transform tangent-space normal to world space via TBN
             result = normalize(t * tsn.x + b * tsn.y + n * tsn.z);
         };
     };
@@ -1205,25 +1325,83 @@ struct UnjitHit {
     UInt screen_w = 0u,
     UInt screen_h = 0u,
     UInt instance_flags = 0u,
-    UInt instance_index = 0u) noexcept {
+    UInt instance_index = 0u,
+    Float cone_width = 0.0f,
+    Bool multi = false
+#if NT_ENABLE_RAYCONES
+    // Optional out: the texture-independent cone lambda. The layered
+    // resolve passes one to reuse the base's lambda for its modifier
+    // fetches (identical inputs) instead of recomputing the triangle
+    // constant.
+    , Float* cone_lambda_out = nullptr
+#endif
+    ) noexcept {
 
     SurfaceData s;
 
-    // --- Interpolate UV from barycentric coordinates ---
     Float2 uv = reconstruct_uv(tv, bary);
+
+    // --- Reconstruct geometry (hoisted above the texture fetches so the
+    // ray-cone lambda can use the world-space geometric normal) ---
+    Bool is_double_sided = (instance_flags & kDoubleSidedFlag) != 0u;
+    s.geo_ns = ite(is_double_sided,
+        reconstruct_face_normal(tv),
+        reconstruct_normal(tv, bary));
+
+#if NT_ENABLE_RAYCONES
+    // --- Cofactor frame + ray-cone LOD base: texture-independent lambda ---
+    // P27h: computed only where a consumer exists — the fetches below run
+    // on textured surfaces, the layered tail (through cone_lambda_out) only
+    // under multi. The disabled default is exactly what a zero-width cone
+    // produced after clamping (cone_safe_log2's floor), so gated-off fetches
+    // land on the same mip 0 (lambda + base_lod clamps to 0 for any legal
+    // base_lod).
+    NormalFrame nframe = make_normal_frame(instance_transform);
+    Float cone_lambda = def(kConeLodDisabled);
+    $if((cone_width > 0.0f) & (material->has_textures() | multi)) {
+        cone_lambda = cone_compute_lod(
+            cone_width,
+            cone_triangle_lod_constant(
+                tv.v0->position(), tv.v1->position(), tv.v2->position(),
+                tv.v0->uv(), tv.v1->uv(), tv.v2->uv(),
+                instance_transform),
+            wo, transform_normal(nframe, s.geo_ns));
+    };
+    if (cone_lambda_out != nullptr) {
+        *cone_lambda_out = cone_lambda;
+    }
+#else
+    NormalFrame nframe = make_normal_frame(instance_transform);
+#endif
 
     // --- Sample textures (fall back to flat constants when texIdx == -1) ---
     // Use ite() to compute safe uint indices — never pass cast<uint>(-1) = 0xFFFFFFFF
     // to tex2d(). GPU SIMD can speculatively evaluate bindless accesses even inside
     // $if() branches, so the index must always be valid to avoid a fault.
+#if NT_ENABLE_RAYCONES
+    // Slots unpack from the packed {slot, mipLevels, baseLOD} metadata
+    // (RayCones.h); each fetch applies its own 0.5*base_lod + clamp.
+    TexSlotInfo albedo_ti   = unpack_tex_slot(material.albedoTexIdx);
+    TexSlotInfo emissive_ti = unpack_tex_slot(material.emissiveTexIdx);
+    TexSlotInfo rma_ti      = unpack_tex_slot(material.rmaTexIdx);
+    UInt albedo_slot        = albedo_ti.slot;
+    UInt emissive_slot      = emissive_ti.slot;
+    UInt rma_slot           = rma_ti.slot;
+#else
     UInt albedo_slot  = ite(material.albedoTexIdx  >= 0, cast<uint>(material.albedoTexIdx),  0u);
     UInt emissive_slot= ite(material.emissiveTexIdx >= 0, cast<uint>(material.emissiveTexIdx), 0u);
     UInt rma_slot     = ite(material.rmaTexIdx      >= 0, cast<uint>(material.rmaTexIdx),      0u);
+#endif
     {
         Float3 albedo_result;
         Float albedo_alpha_result;
         $if(material.albedoTexIdx >= 0) {
+#if NT_ENABLE_RAYCONES
+            Float4 tex_sample = tex_bindless->tex2d(albedo_slot).sample(
+                uv, cone_sample_lod(cone_lambda, albedo_ti));
+#else
             Float4 tex_sample = tex_bindless->tex2d(albedo_slot).sample(uv);
+#endif
             albedo_result = material.albedo.xyz() * tex_sample.xyz();
             albedo_alpha_result = material.albedo.w * tex_sample.w;
         } $else {
@@ -1236,21 +1414,31 @@ struct UnjitHit {
     {
         Float3 emission_result;
         $if(material.emissiveTexIdx >= 0) {
+#if NT_ENABLE_RAYCONES
+            emission_result = material.emission * tex_bindless->tex2d(emissive_slot).sample(
+                uv, cone_sample_lod(cone_lambda, emissive_ti)).xyz();
+#else
             emission_result = material.emission * tex_bindless->tex2d(emissive_slot).sample(uv).xyz();
+#endif
         } $else {
             emission_result = material.emission;
         };
         s.emission = emission_result;
     }
     {
-        // Gate the fetch on rmaTexIdx (matches albedo/emissive above) — the
-        // previous unconditional sample cost a wasted bilinear fetch on
-        // every untextured surface resolve.
+        // Gate the fetch on rmaTexIdx (matches albedo/emissive above) — an
+        // unconditional sample would cost a wasted bilinear fetch on every
+        // untextured surface resolve.
         Float roughness_result;
         Float metallic_result;
         Float ao_result;
         $if(material.rmaTexIdx >= 0) {
+#if NT_ENABLE_RAYCONES
+            Float4 rma_sample = tex_bindless->tex2d(rma_slot).sample(
+                uv, cone_sample_lod(cone_lambda, rma_ti));
+#else
             Float4 rma_sample = tex_bindless->tex2d(rma_slot).sample(uv);
+#endif
             roughness_result = rma_sample.x;
             metallic_result  = rma_sample.y;
             ao_result        = rma_sample.z;
@@ -1269,12 +1457,22 @@ struct UnjitHit {
         //   thickness = mix(thickness_min, thickness_max, G)
         // Active only when a texture is bound AND thickness_max >= 0 (the -1
         // sentinel keeps untextured materials on the flat thickness).
+#if NT_ENABLE_RAYCONES
+        TexSlotInfo irid_ti = unpack_tex_slot(material.iridescenceTexIdx);
+        UInt irid_slot = irid_ti.slot;
+#else
         UInt irid_slot = ite(material.iridescenceTexIdx >= 0,
                              cast<uint>(material.iridescenceTexIdx), 0u);
+#endif
         Float iridescence_result;
         Float thickness_result;
         $if(material.iridescenceTexIdx >= 0) {
+#if NT_ENABLE_RAYCONES
+            Float4 irid_sample = tex_bindless->tex2d(irid_slot).sample(
+                uv, cone_sample_lod(cone_lambda, irid_ti));
+#else
             Float4 irid_sample = tex_bindless->tex2d(irid_slot).sample(uv);
+#endif
             iridescence_result = material.iridescence * irid_sample.x;
             thickness_result = ite(material.iridescence_thickness_max >= 0.0f,
                 lerp(material.iridescence_thickness,
@@ -1288,7 +1486,6 @@ struct UnjitHit {
         s.iridescence_thickness = thickness_result;
     }
 
-    // --- Copy non-textured parameters ---
     s.ior                   = material.ior;
     s.alphacut              = material.alphacut;
     s.sheen                 = material.sheen;
@@ -1313,30 +1510,32 @@ struct UnjitHit {
     s.material_type         = material.type;
     s.bsdf_type             = get_effective_bsdf_type(material);
 
-    // --- Reconstruct position (object → world via instance transform) ---
     Float3 obj_pos = reconstruct_object_position(tv, bary);
     s.position = (instance_transform * make_float4(obj_pos, 1.0f)).xyz();
 
-    // --- Reconstruct geometry ---
-    Bool is_double_sided = (instance_flags & kDoubleSidedFlag) != 0u;
-    s.geo_ns = ite(is_double_sided,
-        reconstruct_face_normal(tv),
-        reconstruct_normal(tv, bary));
+    // --- Reconstruct geometry (geo_ns hoisted above for the cone lambda) ---
     Float4 t_frame = reconstruct_tangent(tv, bary);
     s.tangent   = make_float3(normalize(t_frame.xyz()));
     s.tangent_w = t_frame.w;
 
-    // --- Normal map perturbation ---
+#if NT_ENABLE_RAYCONES
+    s.ns = perturb_normal(s.geo_ns, s.tangent, s.tangent_w,
+                          material.normalTexIdx, uv, tex_bindless, cone_lambda);
+#else
     s.ns = perturb_normal(s.geo_ns, s.tangent, s.tangent_w,
                           material.normalTexIdx, uv, tex_bindless);
+#endif
 
-    // --- Flip normal to face viewer ---
-    s.ns = ite(dot(wo, s.ns) < 0.0f, -s.ns, s.ns);
+    // (The pre-dispatch flip that used to sit here was removed with BUG-08:
+    // it compared OBJECT-space ns against world-space wo — a meaningless
+    // mixed-frame test. The only flip is the world-space one in
+    // transform_surface_normals below. Custom callables now see ns
+    // un-flipped. resolve_procedural_surface keeps its flip: there both
+    // ns and wo are world-space, so its test is meaningful.)
 
-    // --- UV (for downstream custom callables) ---
     s.uv = uv;
 
-    // --- Instance identity (track B2): visible to custom callables below. ---
+    // --- Instance identity: visible to custom callables below. ---
     s.instance_index = instance_index;
 
     // --- Material Callable Dispatch (Polymorphic) ---
@@ -1353,7 +1552,14 @@ struct UnjitHit {
     // Position is already world (above). Normals/tangent still object-space
     // from the bindless reads + normal map; fold the transform in here so
     // callers no longer need a post-call transform_surface_normals().
-    transform_surface_normals(s, instance_transform, wo);
+    transform_surface_normals(s, instance_transform, nframe, wo);
+
+    // --- Slot-0 specular energy gate ---
+    // After the callable dispatch + world transform on purpose: custom
+    // resolvers may rewrite ior/specular_tint/attenuation, and the gate must
+    // track the FINAL surface params. Energy-based, not type-based — a
+    // Diffuse material with an artist-set specular tint still gets the lobe.
+    s.spec_gate = slot0_spec_gate(s.ior, s.specular_tint, s.attenuation, s.conductor_k);
 
 #if NT_ENABLE_MS_GGX
     // --- Kulla-Conty MS-GGX invariants (conductors, roughness-gated) ---
@@ -1361,7 +1567,6 @@ struct UnjitHit {
     // NEE/reuse loops pay one E fit per surface resolution instead of per
     // evaluate call. f_ms is assembled in MaterialBSDF's spec blocks (only the
     // E_i fit remains per-call). Same alpha math as the spec blocks.
-    // See docs/ms_ggx_compensation.md.
     $if(s.metallic > 0.5f) {
         Float aspect_ms = sqrt(max(1.f - s.anisotropic * 0.9f, 0.1f));
         Float2 alpha_ms = roughness_to_alpha(make_float2(
@@ -1387,7 +1592,7 @@ struct UnjitHit {
 }
 
 //==============================================================================
-// Slim resolve for shadow walks (perf review 2026-09 item 6).
+// Slim resolve for shadow walks.
 //
 // trace_shadow's transparent path (shared walk + dispersive sub-walks)
 // consumes exactly four material scalars — ior, dispersion, attenuation,
@@ -1399,11 +1604,10 @@ struct UnjitHit {
 // copies of the MaterialData fields and the slim path skips everything
 // else. Custom resolvers (>= 14) may drive ior/attenuation procedurally,
 // so they fall back to the full resolve (sharing the same fused triangle
-// fetch). Bit-identical to the former resolve_surface + unfused
-// reconstruct_normal pair by construction (same math, same source values).
+// fetch).
 //==============================================================================
 struct ShadowSurfaceData {
-    Float3 geo_ns;                 // world-space interpolated geometric normal
+    Float3 geo_ns;
     Float   ior;
     Float   dispersion;
     Float3 attenuation;
@@ -1420,9 +1624,6 @@ struct ShadowSurfaceData {
     Float3 wo,
     Float4x4 instance_transform,
     UInt instance_index = 0u) noexcept {
-    // One fused fetch (1 triangle + 3 vertices) serves both the normal and
-    // the custom-resolver fallback; the former call sites paid this twice
-    // (once inside resolve_surface, once via the unfused reconstruct_normal).
     MeshTriVerts tv = read_mesh_triangle(vertex_bindless, vertex_slot, tri_slot, prim_id);
     ShadowSurfaceData s;
     s.geo_ns = transform_normal(instance_transform, reconstruct_normal(tv, bary));
@@ -1467,7 +1668,9 @@ struct ShadowSurfaceData {
 /// @param screen_uv        Screen-space UV [0,1] for screen-space effects (default 0)
 /// @param screen_w         Screen width (default 0)
 /// @param screen_h         Screen height (default 0)
-/// @param instance_index   TLAS instance row (track B2; default 0 = unknown)
+/// @param instance_index   TLAS instance row (default 0 = unknown)
+/// @param cone_width       Ray-cone width at this surface (0 = no cone
+///                         state; fetches clamp to mip 0)
 [[nodiscard]] inline SurfaceData resolve_surface(
     const SurfaceResolverPoly& polymorphic,
     const BindlessVar& vertex_bindless,
@@ -1481,190 +1684,13 @@ struct ShadowSurfaceData {
     UInt screen_w = 0u,
     UInt screen_h = 0u,
     UInt instance_flags = 0u,
-    UInt instance_index = 0u) noexcept {
+    UInt instance_index = 0u,
+    Float cone_width = 0.0f) noexcept {
 
     MeshTriVerts tv = read_mesh_triangle(vertex_bindless, vertex_slot, tri_slot, prim_id);
     return resolve_surface_verts(polymorphic, tex_bindless, tv, bary, material, wo,
-        instance_transform, time, screen_uv, screen_w, screen_h, instance_flags, instance_index);
-}
-
-//==============================================================================
-// Multi-Layer Surface Resolution
-//==============================================================================
-
-/// Resolve surface with weighted multi-layer blending.
-///
-/// Layer 0 is always active with implicit weight 1.0.
-/// Layers 1-3 are skipped if their index is 0xFF.
-/// Layer weight comes from frac(material.meta).
-/// Emission is additive (not weight-normalized).
-/// Normal map and material_type come from layer 0.
-[[nodiscard]] inline SurfaceData resolve_surface_multilayer(
-    const SurfaceResolverPoly& polymorphic,
-    const BindlessVar& vertex_bindless,
-    const BindlessVar& tex_bindless,
-    UInt vertex_slot, UInt tri_slot, UInt prim_id, Float2 bary,
-    UInt material_layers,
-    const BufferVar<MaterialData>& material_buffer,
-    Float3 wo,
-    Float4x4 instance_transform,
-    Float time = 0.0f,
-    Float2 screen_uv = make_float2(0.0f),
-    UInt screen_w = 0u,
-    UInt screen_h = 0u,
-    UInt instance_flags = 0u,
-    UInt instance_index = 0u) noexcept {
-
-    // --- Accumulators for weighted blend ---
-    Float3 accum_albedo   = def(make_float3(0.0f));
-    Float3 accum_emission = def(make_float3(0.0f));
-    Float  accum_roughness       = def(0.0f);
-    Float  accum_metallic        = def(0.0f);
-    Float  accum_ior             = def(0.0f);
-    Float  accum_albedo_alpha    = def(0.0f);
-    Float  accum_ao              = def(0.0f);
-    Float  accum_sheen           = def(0.0f);
-    Float  accum_sheen_tint      = def(0.0f);
-    Float  accum_clearcoat       = def(0.0f);
-    Float  accum_clearcoat_gloss = def(0.0f);
-    Float  accum_iridescence           = def(0.0f);
-    Float  accum_iridescence_ior       = def(0.0f);
-    Float  accum_iridescence_thickness = def(0.0f);
-    Float  accum_anisotropic           = def(0.0f);
-    Float  accum_anisotropic_rot       = def(0.0f);
-    Float3 accum_attenuation     = def(make_float3(0.0f));
-    Float  accum_attenuation_distance  = def(0.0f);
-    // Complex-IOR imaginary part (linear blend — physically wrong for stacked
-    // conductors but no shipped scene stacks conductor as layer ≥1; see plan §4).
-    Float3 accum_conductor_k     = def(make_float3(0.0f));
-    Float  accum_specular_tint  = def(0.0f);
-    Float  accum_specular_trans = def(0.0f);
-    Float  accum_dispersion     = def(0.0f);
-    Float  accum_flatness       = def(0.0f);
-    Float  accum_diffuse_trans  = def(0.0f);
-    Float  accum_fabric         = def(0.0f);
-    Float  accum_glass_blend    = def(0.0f);
-    Float  total_weight         = def(0.0f);
-
-    // Layer 0's classification (determines downstream BSDF dispatch)
-    UInt   layer0_type     = def(0u);
-    UInt   layer0_bsdf_type = def(0u);
-
-    // Single fused fetch shared by all layer resolutions + the geometry tail.
-    MeshTriVerts tv = read_mesh_triangle(vertex_bindless, vertex_slot, tri_slot, prim_id);
-
-    for (uint layer = 0; layer < 4; ++layer) {
-        UInt mat_idx = (material_layers >> (layer * 8u)) & 0xFFu;
-        $if(mat_idx != 0xFFu) {
-            Var<MaterialData> layer_mat = material_buffer.read(mat_idx);
-            Float weight = ite(layer == 0u, 1.0f, fract(layer_mat.meta));
-
-            SurfaceData layer_s = resolve_surface_verts(
-                polymorphic, tex_bindless, tv, bary,
-                layer_mat, wo, instance_transform, time, screen_uv, screen_w, screen_h,
-                0u, instance_index);
-
-            accum_albedo               += layer_s.albedo * weight;
-            accum_emission             += layer_s.emission * weight;
-            accum_roughness            += layer_s.roughness * weight;
-            accum_metallic             += layer_s.metallic * weight;
-            accum_ior                  += layer_s.ior * weight;
-            accum_albedo_alpha         += layer_s.albedo_alpha * weight;
-            accum_ao                   += layer_s.ao * weight;
-            accum_sheen                += layer_s.sheen * weight;
-            accum_sheen_tint           += layer_s.sheen_tint * weight;
-            accum_clearcoat            += layer_s.clearcoat * weight;
-            accum_clearcoat_gloss      += layer_s.clearcoat_gloss * weight;
-            accum_iridescence          += layer_s.iridescence * weight;
-            accum_iridescence_ior      += layer_s.iridescence_ior * weight;
-            accum_iridescence_thickness+= layer_s.iridescence_thickness * weight;
-            accum_anisotropic          += layer_s.anisotropic * weight;
-            accum_anisotropic_rot      += layer_s.anisotropic_rot * weight;
-            accum_attenuation          += layer_s.attenuation * weight;
-            accum_attenuation_distance += layer_s.attenuation_distance * weight;
-            accum_conductor_k          += layer_s.conductor_k * weight;
-            accum_specular_tint        += layer_s.specular_tint * weight;
-            accum_specular_trans       += layer_s.specular_trans * weight;
-            accum_dispersion           += layer_s.dispersion * weight;
-            accum_flatness             += layer_s.flatness * weight;
-            accum_diffuse_trans        += layer_s.diffuse_trans * weight;
-            accum_fabric               += layer_s.fabric * weight;
-            accum_glass_blend          += layer_s.glass_blend * weight;
-            total_weight               += weight;
-
-            // Capture layer 0's type
-            $if(layer == 0u) {
-                layer0_type      = layer_s.material_type;
-                layer0_bsdf_type = layer_s.bsdf_type;
-            };
-        };
-    }
-
-    // --- Normalize (except emission which is additive) ---
-    Float inv_w = 1.0f / max(total_weight, 1e-6f);
-
-    SurfaceData s;
-    s.albedo                = accum_albedo * inv_w;
-    s.emission              = accum_emission;  // additive, not normalized
-    s.roughness             = accum_roughness * inv_w;
-    s.metallic              = accum_metallic * inv_w;
-    s.ior                   = accum_ior * inv_w;
-    s.albedo_alpha          = accum_albedo_alpha * inv_w;
-    s.ao                    = accum_ao * inv_w;
-    s.sheen                 = accum_sheen * inv_w;
-    s.sheen_tint            = accum_sheen_tint * inv_w;
-    s.clearcoat             = accum_clearcoat * inv_w;
-    s.clearcoat_gloss       = accum_clearcoat_gloss * inv_w;
-    s.iridescence           = accum_iridescence * inv_w;
-    s.iridescence_ior       = accum_iridescence_ior * inv_w;
-    s.iridescence_thickness = accum_iridescence_thickness * inv_w;
-    s.anisotropic           = accum_anisotropic * inv_w;
-    s.anisotropic_rot       = accum_anisotropic_rot * inv_w;
-    s.attenuation           = accum_attenuation * inv_w;
-    s.attenuation_distance  = accum_attenuation_distance * inv_w;
-    s.conductor_k           = accum_conductor_k * inv_w;
-    s.specular_tint         = accum_specular_tint * inv_w;
-    s.specular_trans        = accum_specular_trans * inv_w;
-    s.dispersion            = accum_dispersion * inv_w;
-    s.flatness              = accum_flatness * inv_w;
-    s.diffuse_trans         = accum_diffuse_trans * inv_w;
-    s.fabric                = accum_fabric * inv_w;
-    s.glass_blend           = accum_glass_blend * inv_w;
-
-    // --- Geometry from layer 0 (shared across all layers) ---
-    // resolve_surface() already reconstructed geometry per-layer,
-    // but for multi-layer we use layer 0's geometry consistently.
-    // Since all layers share the same vertex/triangle data and bary coords,
-    // the geometry is identical — just use the last computed values.
-    // We reconstruct once explicitly to be clear:
-    Float3 ml_obj_pos = reconstruct_object_position(tv, bary);
-    s.position = (instance_transform * make_float4(ml_obj_pos, 1.0f)).xyz();
-    Bool ml_double_sided = (instance_flags & kDoubleSidedFlag) != 0u;
-    s.geo_ns   = ite(ml_double_sided,
-        reconstruct_face_normal(tv),
-        reconstruct_normal(tv, bary));
-    Float4 t_frame = reconstruct_tangent(tv, bary);
-    s.tangent   = make_float3(normalize(t_frame.xyz()));
-    s.tangent_w = t_frame.w;
-
-    // Normal map and alphacut from layer 0's material
-    Var<MaterialData> mat0 = material_buffer.read(material_layers & 0xFFu);
-    s.alphacut = mat0.alphacut;
-    Float2 uv = reconstruct_uv(tv, bary);
-    s.ns = perturb_normal(s.geo_ns, s.tangent, s.tangent_w,
-                          mat0.normalTexIdx, uv, tex_bindless);
-
-    // Flip normal to face viewer
-    s.ns = ite(dot(wo, s.ns) < 0.0f, -s.ns, s.ns);
-
-    // Classification from layer 0
-    s.material_type = layer0_type;
-    s.bsdf_type     = layer0_bsdf_type;
-
-    // --- Transform object-space normals/tangent to world space ---
-    transform_surface_normals(s, instance_transform, wo);
-
-    return s;
+        instance_transform, time, screen_uv, screen_w, screen_h, instance_flags, instance_index,
+        cone_width);
 }
 
 //==============================================================================
@@ -1672,8 +1698,6 @@ struct ShadowSurfaceData {
 //==============================================================================
 
 #if NT_ENABLE_PROCEDURAL
-/// Reconstruct geometric normal for procedural geometry without bindless vertex access.
-/// Uses VAT normals with frame interpolation for type 0, sphere/cube analytics otherwise.
 [[nodiscard]] inline Float3 reconstruct_procedural_normal(
     const BindlessVar& proc_bindless,
     UInt inst_id, UInt prim_id, Float3 hit_pos, Float2 bary) noexcept {
@@ -1701,7 +1725,7 @@ struct ShadowSurfaceData {
 
     return ns;
 }
-#endif // NT_ENABLE_PROCEDURAL
+#endif
 
 //==============================================================================
 // Procedural Surface Resolution — build SurfaceData without bindless vertices
@@ -1758,19 +1782,15 @@ struct ShadowSurfaceData {
     Float2 uv        = def(make_float2(0.f, 0.f));
 
     $if((proc_inst.type & 0xFu) == 1u) {
-        // Sphere: analytic normal from AABB center; no UV
         Var<compute::AABB> aabb = proc_bindless.buffer<compute::AABB>(kSlot_ProcAABBs).read(inst_id);
         Float3 center = (aabb->min() + aabb->max()) * 0.5f;
         ns = sphere_normal(hit_pos, center, proc_inst.rotation);
     }
     $elif((proc_inst.type & 0xFu) == 2u) {
-        // Cube: analytic per-face normal; no UV
         ns = cube_normal(local_tri, proc_inst.rotation);
     }
     $else {
         // VAT (type 0) / deform (type 3): single fused read for pos + normal + UV.
-        // Replaces what used to be 3 separate helper calls (smooth normal,
-        // face normal, UV) that each re-read the same triangle and vertex data.
         ProceduralTriData t = read_procedural_triangle(proc_bindless, proc_inst, local_tri);
         Float w0 = 1.0f - bary.x - bary.y;
         ns = normalize(t.n0 * w0 + t.n1 * bary.x + t.n2 * bary.y);
@@ -1814,8 +1834,8 @@ struct ShadowSurfaceData {
     Var<scene::ProcInstanceData> proc_inst = proc_bindless.buffer<scene::ProcInstanceData>(kSlot_ProcInstances).read(inst_id);
     Var<MaterialData> pmat = material_buffer.read(Expr{proc_inst.material_layers & 0xFFu});
 
-    // Track B2: instance identity for callables. Procedural surfaces carry
-    // the PROCEDURAL instance index (an AABB-row id, not a TLAS row) —
+    // Instance identity for callables. Procedural surfaces carry the
+    // PROCEDURAL instance index (an AABB-row id, not a TLAS row) —
     // hash-style variation works uniformly; instance_params() rows are
     // mesh-only.
     s.instance_index = inst_id;
@@ -1824,6 +1844,10 @@ struct ShadowSurfaceData {
         resolver->resolve(s, pmat, screen_uv, wo, time,
             proc_bindless, screen_w, screen_h);
     });
+
+    // Slot-0 energy gate after the dispatch (same rule as
+    // resolve_surface_verts — callables may rewrite the gate inputs).
+    s.spec_gate = slot0_spec_gate(s.ior, s.specular_tint, s.attenuation, s.conductor_k);
 
     return s;
 }
@@ -1852,9 +1876,9 @@ struct ShadowSurfaceData {
     Float time = 0.0f,
     Float2 screen_uv = make_float2(0.0f),
     UInt screen_w = 0u,
-    UInt screen_h = 0u) noexcept {
+    UInt screen_h = 0u,
+    Float cone_width = 0.0f) noexcept {
 
-    // Build base surface — single fused read for proc triangle data, populates s.uv.
     SurfaceData s = build_procedural_surface_base(
         proc_bindless, inst_id, prim_id, hit_pos, wo, material_buffer, bary);
 
@@ -1865,16 +1889,35 @@ struct ShadowSurfaceData {
 
     Float2 uv = s.uv;
 
-    // --- Texture sampling (same pattern as resolve_surface) ---
+#if NT_ENABLE_RAYCONES
+    // No triangle → delta_t = 0; the world geometric normal from the base
+    // build carries the slope term. cone_width = 0 keeps mip-0 behavior.
+    Float cone_lambda = cone_compute_lod(cone_width, 0.0f, wo, s.geo_ns);
+#endif
+
+#if NT_ENABLE_RAYCONES
+    TexSlotInfo albedo_ti   = unpack_tex_slot(pmat.albedoTexIdx);
+    TexSlotInfo emissive_ti = unpack_tex_slot(pmat.emissiveTexIdx);
+    TexSlotInfo rma_ti      = unpack_tex_slot(pmat.rmaTexIdx);
+    UInt albedo_slot        = albedo_ti.slot;
+    UInt emissive_slot      = emissive_ti.slot;
+    UInt rma_slot           = rma_ti.slot;
+#else
     UInt albedo_slot   = ite(pmat.albedoTexIdx  >= 0, cast<uint>(pmat.albedoTexIdx),  0u);
     UInt emissive_slot = ite(pmat.emissiveTexIdx >= 0, cast<uint>(pmat.emissiveTexIdx), 0u);
     UInt rma_slot      = ite(pmat.rmaTexIdx      >= 0, cast<uint>(pmat.rmaTexIdx),      0u);
+#endif
 
     {
         Float3 albedo_result;
         Float albedo_alpha_result;
         $if(pmat.albedoTexIdx >= 0) {
+#if NT_ENABLE_RAYCONES
+            Float4 tex_sample = tex_bindless->tex2d(albedo_slot).sample(
+                uv, cone_sample_lod(cone_lambda, albedo_ti));
+#else
             Float4 tex_sample = tex_bindless->tex2d(albedo_slot).sample(uv);
+#endif
             albedo_result = pmat.albedo.xyz() * tex_sample.xyz();
             albedo_alpha_result = pmat.albedo.w * tex_sample.w;
         } $else {
@@ -1887,7 +1930,12 @@ struct ShadowSurfaceData {
     {
         Float3 emission_result;
         $if(pmat.emissiveTexIdx >= 0) {
+#if NT_ENABLE_RAYCONES
+            emission_result = pmat.emission * tex_bindless->tex2d(emissive_slot).sample(
+                uv, cone_sample_lod(cone_lambda, emissive_ti)).xyz();
+#else
             emission_result = pmat.emission * tex_bindless->tex2d(emissive_slot).sample(uv).xyz();
+#endif
         } $else {
             emission_result = pmat.emission;
         };
@@ -1895,7 +1943,12 @@ struct ShadowSurfaceData {
     }
     {
         $if(pmat.rmaTexIdx >= 0) {
+#if NT_ENABLE_RAYCONES
+            Float4 rma_sample = tex_bindless->tex2d(rma_slot).sample(
+                uv, cone_sample_lod(cone_lambda, rma_ti));
+#else
             Float4 rma_sample = tex_bindless->tex2d(rma_slot).sample(uv);
+#endif
             s.roughness = rma_sample.x;
             s.metallic  = rma_sample.y;
             s.ao        = rma_sample.z;
@@ -1903,10 +1956,20 @@ struct ShadowSurfaceData {
     }
     {
         // Iridescence thickness map (same convention as resolve_surface_verts)
+#if NT_ENABLE_RAYCONES
+        TexSlotInfo irid_ti = unpack_tex_slot(pmat.iridescenceTexIdx);
+        UInt irid_slot = irid_ti.slot;
+        Float4 irid_sample;
+        $if(pmat.iridescenceTexIdx >= 0) {
+            irid_sample = tex_bindless->tex2d(irid_slot).sample(
+                uv, cone_sample_lod(cone_lambda, irid_ti));
+#else
         UInt irid_slot = ite(pmat.iridescenceTexIdx >= 0,
                              cast<uint>(pmat.iridescenceTexIdx), 0u);
+        Float4 irid_sample;
         $if(pmat.iridescenceTexIdx >= 0) {
-            Float4 irid_sample = tex_bindless->tex2d(irid_slot).sample(uv);
+            irid_sample = tex_bindless->tex2d(irid_slot).sample(uv);
+#endif
             s.iridescence = pmat.iridescence * irid_sample.x;
             s.iridescence_thickness = ite(pmat.iridescence_thickness_max >= 0.0f,
                 lerp(pmat.iridescence_thickness,
@@ -1915,24 +1978,31 @@ struct ShadowSurfaceData {
         };
     }
 
-    // Normal map perturbation
+#if NT_ENABLE_RAYCONES
+    s.ns = perturb_normal(s.geo_ns, s.tangent, s.tangent_w,
+                          pmat.normalTexIdx, uv, tex_bindless, cone_lambda);
+#else
     s.ns = perturb_normal(s.geo_ns, s.tangent, s.tangent_w,
                           pmat.normalTexIdx, uv, tex_bindless);
+#endif
     s.ns = ite(dot(wo, s.ns) < 0.0f, -s.ns, s.ns);
 
-    // Track B2: instance identity for callables (procedural index — see the
+    // Instance identity for callables (procedural index — see the
     // non-textured resolve_procedural_surface above).
     s.instance_index = inst_id;
 
-    // Polymorphic dispatch — UV already in s.uv
     polymorphic.dispatch(pmat.type, [&](const SurfaceResolver* resolver) {
         resolver->resolve(s, pmat, screen_uv, wo, time,
             tex_bindless, screen_w, screen_h);
     });
 
+    // Slot-0 energy gate after the dispatch (same rule as
+    // resolve_surface_verts — callables may rewrite the gate inputs).
+    s.spec_gate = slot0_spec_gate(s.ior, s.specular_tint, s.attenuation, s.conductor_k);
+
     return s;
 }
-#endif // NT_ENABLE_PROCEDURAL
+#endif
 
 //==============================================================================
 // Vertical Layering Composition 
@@ -1940,7 +2010,7 @@ struct ShadowSurfaceData {
 
 /// Resolve surface with vertical layer composition (coat / base / fuzz roles).
 ///
-/// Type-driven role classification (replaces parameter blend):
+/// Type-driven role classification:
 ///   coat  : Clearcoat (7) at any layer; Dielectric (3) at layer ≥ 1.
 ///           Single coat slot — highest-weight candidate wins.
 ///   fuzz  : Sheen (8). Single fuzz slot — highest-weight wins.
@@ -1968,49 +2038,38 @@ struct ShadowSurfaceData {
 /// (Sheen, Clearcoat) are also attenuated. Fuzz is on top — not attenuated.
 ///
 /// F_coat = fresnel_dielectric(cos_theta_o, 1.0, coat.ior). At grazing angles
-/// F_coat → 1, giving the coat precedence over the base — the Phase 2 win
-/// "metal + clearcoat now actually does something".
-[[nodiscard]] inline SurfaceData resolve_surface_layered(
-    const SurfaceResolverPoly& polymorphic,
-    const BindlessVar& vertex_bindless,
+/// F_coat → 1, giving the coat precedence over the base.
+/// Layered-resolve TAIL (P13 split): coat/fuzz/modifier state, the
+/// layers 1-3 scan and the vertical composition, applied on top of an
+/// already-resolved base surface. The head (layer-0 material read,
+/// triangle read, base resolve) hoisted into the two dispatch helpers -
+/// single-layer meshes (the overwhelming case; BUG-01 made them all take
+/// this path's dispatcher before) now resolve without touching any of
+/// this state, and the kernels that resolve surfaces inline ONE copy of
+/// the vertex resolve instead of two.
+[[nodiscard]] inline SurfaceData resolve_surface_extra_layers(
+    SurfaceData base_s,
     const BindlessVar& tex_bindless,
-    UInt vertex_slot, UInt tri_slot, UInt prim_id, Float2 bary,
     UInt material_layers,
     const BufferVar<MaterialData>& material_buffer,
-    Float3 wo,
-    Float4x4 instance_transform,
-    Float time = 0.0f,
-    Float2 screen_uv = make_float2(0.0f),
-    UInt screen_w = 0u,
-    UInt screen_h = 0u,
-    UInt instance_flags = 0u,
-    UInt instance_index = 0u) noexcept {
+    Float3 wo
+#if NT_ENABLE_RAYCONES
+    // The base resolve's cone lambda, received through the out-param so
+    // the modifier/coat fetches reuse it instead of recomputing the
+    // triangle constant (identical inputs).
+    , Float layer_lambda
+#endif
+    ) noexcept {
 
-    // ------------------------------------------------------------------
-    // 1. Resolve layer 0 → base_s. Geometry and base material come from here.
-    // ------------------------------------------------------------------
-    UInt layer0_idx = material_layers & 0xFFu;
-    Var<MaterialData> layer0_mat = material_buffer.read(layer0_idx);
-    MeshTriVerts tv = read_mesh_triangle(vertex_bindless, vertex_slot, tri_slot, prim_id);
-    SurfaceData base_s = resolve_surface_verts(
-        polymorphic, tex_bindless, tv, bary,
-        layer0_mat, wo, instance_transform, time, screen_uv, screen_w, screen_h,
-        instance_flags, instance_index);
-
-    // ------------------------------------------------------------------
-    // 2. Loop layers 1-3: classify coat / fuzz candidates, pick highest weight.
-    // ------------------------------------------------------------------
     UInt  coat_idx     = def(0xFFu);
     Float coat_weight  = def(0.f);
     UInt  coat_mtype   = def(0u);
     UInt  fuzz_idx     = def(0xFFu);
     Float fuzz_weight  = def(0.f);
-    // Track fuzz params (read inside the loop, applied after)
     Float fuzz_albedo_x = def(1.f), fuzz_albedo_y = def(1.f), fuzz_albedo_z = def(1.f);
     Float fuzz_sheen_v  = def(0.f);
     Float fuzz_sheen_t  = def(0.f);
     Float fuzz_sheen_rough = def(0.5f);
-    // Track coat params
     Float coat_cc_v     = def(0.f);
     Float coat_cc_g     = def(0.5f);
     Float coat_ior_v    = def(1.5f);
@@ -2039,20 +2098,24 @@ struct ShadowSurfaceData {
         UInt mat_idx = (material_layers >> (layer * 8u)) & 0xFFu;
         $if(mat_idx != 0xFFu) {
             Var<MaterialData> layer_mat = material_buffer.read(mat_idx);
-            // Phase 2 fix: meta defaults to 0 for most materials — treat unset
-            // meta as full weight (1.0) so users don't have to set it explicitly.
+            // meta defaults to 0 for most materials — treat unset meta as
+            // full weight (1.0) so users don't have to set it explicitly.
             Float raw_meta_w = fract(layer_mat.meta);
             Float weight = ite(raw_meta_w > 0.f, raw_meta_w, 1.0f);
             UInt mtype = layer_mat.type;
 
-            // Coat: Clearcoat (7) at any layer ≥1, or Dielectric (3) at layer ≥1
             Bool is_coat_clearcoat = (mtype == 7u);
             Bool is_coat_dielectric = (mtype == 3u);
             Bool is_fuzz = (mtype == 8u);
             Bool is_mod_aniso = (mtype == 9u);
             Bool is_mod_irid  = (mtype == 10u);
 
-            $if(is_coat_clearcoat | is_coat_dielectric) {
+            // Max-weight guard (P13): the contract says the highest-weight
+            // coat/fuzz wins, matching the modifier picks below - the old
+            // last-wins form let a lighter later coat displace a heavier
+            // earlier one. Weights are always > 0 (fract(meta) or 1.0), so
+            // the 0.f inits work; ties keep the first layer.
+            $if((is_coat_clearcoat | is_coat_dielectric) & (weight > coat_weight)) {
                 coat_idx    = layer;
                 coat_weight = weight;
                 coat_mtype  = mtype;
@@ -2065,7 +2128,7 @@ struct ShadowSurfaceData {
                 coat_att_z  = layer_mat.attenuation.z;
                 coat_normal_tex = layer_mat.normalTexIdx;
             };
-            $if(is_fuzz) {
+            $if(is_fuzz & (weight > fuzz_weight)) {
                 fuzz_idx      = layer;
                 fuzz_weight   = weight;
                 fuzz_albedo_x = layer_mat.albedo.x;
@@ -2115,8 +2178,15 @@ struct ShadowSurfaceData {
         $if(mod_irid_tex >= 0) {
             // Safe index even for speculative evaluation (perturb_normal
             // convention); same R/G thickness-map layout as the base path.
+#if NT_ENABLE_RAYCONES
+            TexSlotInfo mod_irid_ti = unpack_tex_slot(mod_irid_tex);
+            UInt irid_slot = mod_irid_ti.slot;
+            Float4 irid_sample = tex_bindless->tex2d(irid_slot).sample(
+                base_s.uv, cone_sample_lod(layer_lambda, mod_irid_ti));
+#else
             UInt irid_slot = ite(mod_irid_tex >= 0, cast<uint>(mod_irid_tex), 0u);
             Float4 irid_sample = tex_bindless->tex2d(irid_slot).sample(base_s.uv);
+#endif
             mod_strength  *= irid_sample.x;
             mod_thickness  = ite(mod_irid_thick_max >= 0.f,
                 lerp(mod_irid_thick, mod_irid_thick_max, irid_sample.y),
@@ -2135,11 +2205,9 @@ struct ShadowSurfaceData {
     // composed_lobe_list_count left at 0 so make_bsdf() runs the standard
     // single-layer path — bit-identical to non-layered instances (when no
     // modifiers fired), and skips all of: base_bsdf.make_bsdf(), F_coat,
-    // composed-list build, and coat/fuzz field forwarding.
-    //
-    // This is the main perf recover from the lobe-list layering fix
-    // (commit 4633f7a): instances that pay the layered dispatch but have
-    // no actual coat/fuzz no longer pay the 9-slot evaluate cost.
+    // composed-list build, and coat/fuzz field forwarding. Instances that
+    // pay the layered dispatch but have no actual coat/fuzz thus skip the
+    // 9-slot evaluate cost.
     // ------------------------------------------------------------------
     Bool has_coat = coat_idx != 0xFFu;
     Bool has_fuzz = fuzz_idx != 0xFFu;
@@ -2153,31 +2221,32 @@ struct ShadowSurfaceData {
     // texture → ns, bit-identical to the legacy shared-normal behavior.
     Float3 coat_ns_v = base_s.ns;
     $if(has_coat) {
+#if NT_ENABLE_RAYCONES
+        Float3 coat_n = perturb_normal(base_s.geo_ns, base_s.tangent, base_s.tangent_w,
+                                       coat_normal_tex, base_s.uv, tex_bindless,
+                                       layer_lambda);
+#else
         Float3 coat_n = perturb_normal(base_s.geo_ns, base_s.tangent, base_s.tangent_w,
                                        coat_normal_tex, base_s.uv, tex_bindless);
+#endif
         coat_n = ite(dot(wo, coat_n) < 0.0f, -coat_n, coat_n);
         coat_ns_v = ite(coat_normal_tex >= 0, coat_n, base_s.ns);
     };
 
     SurfaceData s = base_s;  // composed_lobe_list_count defaults to 0
     $if(has_any_layer) {
-        // Build base's lobe_list (single-layer Phase 1 path) so we can copy it.
+        // Build base's lobe_list (single-layer path) so we can copy it.
         // Deferred to here so no-layer pixels skip make_bsdf()/build_lobe_list().
         MaterialBSDF base_bsdf = base_s.make_bsdf();
 
-        // ------------------------------------------------------------------
-        // 4. Compute F12 (air→coat) and F23 (coat→base) Fresnel terms.
-        //    base_scale = (1-F12)·(1-F23) when NT_ENABLE_TWO_INTERFACE_FRESNEL,
-        //    otherwise (1-F12) only (legacy single-interface path, bit-identical).
-        //    Both interfaces live on the COAT surface — evaluate at the coat
-        //    normal (= ns when the coat has no normal map of its own).
-        // ------------------------------------------------------------------
+        // F12 (air→coat) and F23 (coat→base) Fresnel terms; both interfaces
+        // live on the COAT surface — evaluate at the coat normal (= ns when
+        // the coat has no normal map of its own).
         Float cos_theta_o = max(dot(wo, coat_ns_v), 0.f);
         Float F12 = def(0.f);
         Float F23 = def(0.f);
         $if(has_coat) {
             F12 = fresnel_dielectric(cos_theta_o, 1.0f, coat_ior_v);
-            #if NT_ENABLE_TWO_INTERFACE_FRESNEL
             // F23 = Fresnel at coat → base interface, for DIELECTRIC bases only,
             // evaluated at the refracted in-coat angle (Snell), NOT the air-side
             // cosine. The coat→base interface is only ever hit from inside the
@@ -2185,7 +2254,7 @@ struct ShadowSurfaceData {
             // angle made sin_t = η_coat/η_base · sin(air) and TIR'd (F23=1,
             // base zeroed) for view angles > arcsin(η_base/η_coat) ≈ 41.8°
             // whenever η_base < η_coat (diffuse ior 1.0 under coat 1.5 went
-            // black). See docs/coat_fresnel_f23.md §2.
+            // black).
             //
             // Conductor bases skip (1-F23) entirely: the coat→conductor interface
             // IS the metal's own reflection, already evaluated inside the base's
@@ -2193,8 +2262,7 @@ struct ShadowSurfaceData {
             // Subtracting (1-F23) counts that interface twice — light "transmitted"
             // into an opaque metal is absorbed, never returned by R3 — and crushes
             // the metal ~13x (gold: (1-0.93) ≈ 0.07). Correct single-pass composite
-            // for a metal base: R = F12 + (1-F12)·F_metal. See
-            // docs/coat_fresnel_f23.md §2.1 amendment.
+            // for a metal base: R = F12 + (1-F12)·F_metal.
             Bool base_is_conductor = dot(base_s.conductor_k, base_s.conductor_k) > 0.f;
             $if(!base_is_conductor) {
                 // Refract the view ray into the coat first: sin_t inside
@@ -2204,7 +2272,6 @@ struct ShadowSurfaceData {
                 Float cos_coat = sqrt(max(0.f, 1.f - sqr(sin_coat)));
                 F23 = fresnel_dielectric(cos_coat, coat_ior_v, base_s.ior);
             };
-            #endif
         };
         // Fuzz-layer energy budget: the composed sheen slot 8 takes
         // 0.25*fuzz_weight*fuzz_sheen_v out of the base it covers (defaults 0
@@ -2213,15 +2280,8 @@ struct ShadowSurfaceData {
         // re-derive the equivalent factor from lobe_list.weights[8] for the
         // decoupled specular eval weight.
         Float fuzz_budget = 1.f - 0.25f * fuzz_weight * fuzz_sheen_v;
-#if NT_ENABLE_TWO_INTERFACE_FRESNEL
         Float base_scale = (1.f - F12) * (1.f - F23) * fuzz_budget;
-#else
-        Float base_scale = (1.f - F12) * fuzz_budget;
-#endif
 
-        // ------------------------------------------------------------------
-        // 5. Build composed LobeList.
-        // ------------------------------------------------------------------
         LobeListData composed;
         for (uint i = 0u; i < LobeList::kMaxLobes; ++i) {
             composed.type_flags[i] = pack_lobe(static_cast<uint>(LobeType::Diffuse), 0u);
@@ -2235,23 +2295,19 @@ struct ShadowSurfaceData {
         // Grazing-angle behavior still emerges naturally from ClearcoatBSDF's internal Fresnel.
         //
         // Dielectric coats (coat_bsdf_type == 3) don't populate the `clearcoat` field
-        // (it's a Clearcoat-only param), so coat_cc_v is 0 and the legacy weight formula
-        // produces a no-op slot 0. Under NT_ENABLE_TWO_INTERFACE_FRESNEL, use coat_weight
-        // directly for Dielectric coats so the slot-0 MicrofacetBSDF dispatch (see
+        // (it's a Clearcoat-only param), so coat_cc_v is 0 and a coat_weight *
+        // coat_cc_v formula would produce a no-op slot 0. Use coat_weight directly
+        // for Dielectric coats so the slot-0 MicrofacetBSDF dispatch (see
         // BSDF.cpp::evaluate) actually fires with the coat's ior + roughness.
         $if(has_coat) {
             composed.type_flags[0] = pack_lobe(static_cast<uint>(LobeType::Clearcoat),
                                                kLobeIsAdditive | kLobeIsReflection);
-            #if NT_ENABLE_TWO_INTERFACE_FRESNEL
             Float slot0_w = ite(coat_mtype == 3u, coat_weight, coat_weight * coat_cc_v);
             composed.weights[0] = slot0_w;
-            #else
-            composed.weights[0] = coat_weight * coat_cc_v;
-            #endif
         };
 
-        // Slots 1-7: copy base's lobes (slot 0 → 1, 1 → 2, ..., 6 → 7), scale by base_scale.
-        // base_scale = (1 - F_coat) attenuates base at grazing angles when coat is present.
+        // base_scale = (1 - F_coat) attenuates the base at grazing angles
+        // when a coat is present.
         composed.type_flags[1] = base_bsdf.lobe_list.type_flags[0];
         composed.weights[1]    = base_bsdf.lobe_list.weights[0] * base_scale;
         composed.type_flags[2] = base_bsdf.lobe_list.type_flags[1];
@@ -2278,10 +2334,6 @@ struct ShadowSurfaceData {
 
         composed.count = 9u;
 
-        // ------------------------------------------------------------------
-        // 6. Compose final SurfaceData. Geometry/material params from base_s.
-        //    Coat/fuzz fields populated when present. composed_lobe_list rides along.
-        // ------------------------------------------------------------------
         s.composed_lobe_list       = composed;
         s.composed_lobe_list_count = 9u;
 
@@ -2321,9 +2373,9 @@ struct ShadowSurfaceData {
 
 /// Resolve surface from instance data, reading material from buffer.
 /// Multi-layer branch: when any of layers 1-3 are active (material_layers >> 8 != 0),
-/// uses weighted blending via resolve_surface_multilayer() (toggle-off) or
-/// vertical layer composition via resolve_surface_layered() (toggle-on).
-/// Single-layer (default): zero overhead — same path as before.
+/// resolves through the layered path (base resolve + the P13
+/// resolve_surface_extra_layers tail).
+/// Single-layer (default): zero overhead.
 [[nodiscard]] inline SurfaceData resolve_surface_from_instance(
     const SurfaceResolverPoly& polymorphic,
     const BindlessVar& vertex_bindless,
@@ -2337,30 +2389,43 @@ struct ShadowSurfaceData {
     Float2 screen_uv = make_float2(0.0f),
     UInt screen_w = 0u,
     UInt screen_h = 0u,
-    UInt instance_index = 0u) noexcept {
+    UInt instance_index = 0u,
+    Float cone_width = 0.0f) noexcept {
 
     UInt material_layers = inst_data.y;
     UInt inst_flags = inst_data.x;
-    Bool multi = (material_layers >> 8u) != 0u;
+    // BUG-01/PERF-01: unused layers are the 0xFF sentinel (MeshShape/VATMesh
+    // pack; CPU has_layer tests != 0xFF), so a single-layer stack reads
+    // 0x00FFFFFF in bits 8..23 and the old != 0u test misrouted EVERY
+    // single-layer mesh into the layered path (the 3-layer loop body never
+    // executed - the cost was the extra resolve copy + state, not work).
+    Bool multi = (material_layers >> 8u) != 0x00FFFFFFu;
 
-    SurfaceData surface;
+    // Layered head hoisted (P13): layer-0 material read + triangle read +
+    // base resolve run for EVERY mesh, layered or not; the layering tail
+    // (coat/fuzz/modifier composition) applies only under $if(multi).
+    Var<MaterialData> material = material_buffer.read(Expr{material_layers & 0xFFu});
+    MeshTriVerts tv = read_mesh_triangle(vertex_bindless, inst_data.z, inst_data.w, prim_id);
+#if NT_ENABLE_RAYCONES
+    // Out-param receipt: the base computes the cone lambda even when layer 0
+    // is untextured (layers may fetch), and the layered tail reuses it.
+    Float layer_lambda = def(kConeLodDisabled);
+#endif
+    SurfaceData surface = resolve_surface_verts(
+        polymorphic, tex_bindless, tv, bary,
+        material, wo, instance_transform, time, screen_uv, screen_w, screen_h,
+        inst_flags, instance_index, cone_width, multi
+#if NT_ENABLE_RAYCONES
+        , &layer_lambda
+#endif
+        );
     $if(multi) {
-        // route multi-layer scenes through vertical layer composition.
-        // Fall back to resolve_surface_multilayer only when toggle is off.
-        surface = resolve_surface_layered(
-            polymorphic,
-            vertex_bindless, tex_bindless,
-            inst_data.z, inst_data.w, prim_id, bary,
-            material_layers, material_buffer,
-            wo, instance_transform, time, screen_uv, screen_w, screen_h,
-            inst_flags, instance_index);
-    } $else {
-        Var<MaterialData> material = material_buffer.read(Expr{material_layers & 0xFFu});
-        surface = resolve_surface(polymorphic,
-            vertex_bindless, tex_bindless,
-            inst_data.z, inst_data.w, prim_id, bary,
-            material, wo, instance_transform, time, screen_uv, screen_w, screen_h,
-            inst_flags, instance_index);
+        surface = resolve_surface_extra_layers(
+            surface, tex_bindless, material_layers, material_buffer, wo
+#if NT_ENABLE_RAYCONES
+            , layer_lambda
+#endif
+            );
     };
     return surface;
 }
@@ -2368,8 +2433,6 @@ struct ShadowSurfaceData {
 /// resolve_surface_from_instance variant taking a pre-fetched triangle
 /// (read_mesh_triangle). Use at call sites that also need vertex data before
 /// the resolve (e.g. reconstruct_unjittered_bary) so both share one fetch.
-/// The multi-layer branch re-fetches internally — multi-layer instances are
-/// the rare case and keep the slot-based path.
 [[nodiscard]] inline SurfaceData resolve_surface_from_instance_verts(
     const SurfaceResolverPoly& polymorphic,
     const BindlessVar& vertex_bindless,
@@ -2384,29 +2447,39 @@ struct ShadowSurfaceData {
     Float2 screen_uv = make_float2(0.0f),
     UInt screen_w = 0u,
     UInt screen_h = 0u,
-    UInt instance_index = 0u) noexcept {
+    UInt instance_index = 0u,
+    Float cone_width = 0.0f) noexcept {
 
     UInt material_layers = inst_data.y;
     UInt inst_flags = inst_data.x;
-    Bool multi = (material_layers >> 8u) != 0u;
+    // BUG-01/PERF-01: see resolve_surface_from_instance - the sentinel
+    // 0x00FFFFFF was misrouted to the layered path.
+    Bool multi = (material_layers >> 8u) != 0x00FFFFFFu;
 
-    SurfaceData surface;
+    // Layered head hoisted (P13): the caller's triangle feeds the base
+    // resolve directly (no slot re-read); the layering tail applies only
+    // under $if(multi).
+    Var<MaterialData> material = material_buffer.read(Expr{material_layers & 0xFFu});
+#if NT_ENABLE_RAYCONES
+    Float layer_lambda = def(kConeLodDisabled);
+#endif
+    SurfaceData surface = resolve_surface_verts(
+        polymorphic, tex_bindless, tv, bary,
+        material, wo, instance_transform, time, screen_uv, screen_w, screen_h,
+        inst_flags, instance_index, cone_width, multi
+#if NT_ENABLE_RAYCONES
+        , &layer_lambda
+#endif
+        );
     $if(multi) {
-        surface = resolve_surface_layered(
-            polymorphic,
-            vertex_bindless, tex_bindless,
-            inst_data.z, inst_data.w, prim_id, bary,
-            material_layers, material_buffer,
-            wo, instance_transform, time, screen_uv, screen_w, screen_h,
-            inst_flags, instance_index);
-    } $else {
-        Var<MaterialData> material = material_buffer.read(Expr{material_layers & 0xFFu});
-        surface = resolve_surface_verts(
-            polymorphic, tex_bindless, tv, bary,
-            material, wo, instance_transform, time, screen_uv, screen_w, screen_h,
-            inst_flags, instance_index);
+        surface = resolve_surface_extra_layers(
+            surface, tex_bindless, material_layers, material_buffer, wo
+#if NT_ENABLE_RAYCONES
+            , layer_lambda
+#endif
+            );
     };
     return surface;
 }
 
-} // namespace newtype::render
+}

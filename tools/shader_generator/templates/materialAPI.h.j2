@@ -24,7 +24,6 @@
 /// Host provides this — the DLL calls it for each custom callable.
 using {{ export_macro }}_RegisterFn = std::uint32_t(*)(const char* name, std::any resolve);
 
-/// Function pointer: clear all custom callables.
 using {{ export_macro }}_ClearFn = void(*)();
 
 // --- ABI v2: runtime tuning params (docs/custom_material_callables.md,
@@ -78,4 +77,4 @@ extern "C" {
  */
 {{ export_macro }}_API void unregisterMaterialCallables({{ export_macro }}_ClearFn clearFn);
 
-} // extern "C"
+}

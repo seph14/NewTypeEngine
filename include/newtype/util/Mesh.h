@@ -38,9 +38,6 @@ namespace newtype::util {
 		*/
 		[[nodiscard]] luisa::compute::Mesh& pack(ci::geom::Source& geom);
 
-		/**
-		* @brief Check if mesh has been packed
-		*/
 		[[nodiscard]] bool packed() const noexcept { return mPacked; }
 
 		/**

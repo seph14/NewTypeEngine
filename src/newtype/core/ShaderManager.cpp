@@ -14,7 +14,6 @@
 
 namespace newtype::core {
 
-// Static member initialization
 luisa::compute::Device* ShaderManager::sDevice = nullptr;
 
 //==============================================================================
@@ -53,7 +52,6 @@ bool ShaderManager::hasShader(std::string_view name) const {
     {
         std::lock_guard lock(_shadersMutex);
 
-        // Check static shaders
         auto sIt = _shaders.find(std::string(name));
         if (sIt != _shaders.end() && sIt->second.valid)
             return true;
@@ -63,7 +61,6 @@ bool ShaderManager::hasShader(std::string_view name) const {
     {
         std::lock_guard dllLock(_dllMutex);
 
-        // Check DLL shaders
         auto dIt = _dllLoaders.find(std::string(name));
         if (dIt != _dllLoaders.end() && dIt->second->isValid())
             return true;
@@ -87,7 +84,6 @@ std::vector<std::string> ShaderManager::shaderNames() const {
     {
         std::lock_guard dllLock(_dllMutex);
 
-        // Add DLL shader names
         names.reserve(names.size() + _dllLoaders.size());
         for (const auto& [name, _] : _dllLoaders)
             names.push_back(name);
@@ -147,24 +143,64 @@ void ShaderManager::watchThreadFunc() {
     }
 }
 
-void ShaderManager::processPendingReloads(luisa::compute::Stream& stream) {
-    if (!sDevice) return;
+bool ShaderManager::hasPendingReloads() const noexcept {
+    if (!sDevice) return false;
     std::lock_guard dllLock(_dllMutex);
-    if (_dllLoaders.empty()) return;
-    bool reloaded = false;
-    for (auto& shaderPtr : _dllLoaders) {
-        if (shaderPtr.second->performReload(*sDevice, stream)) {
-            reloaded = true;
-            CI_LOG_I("ShaderManager: " <<
-                shaderPtr.second->getShaderName() << " reloaded via DLL");
-        }
-    }
-    // Reloaded shader objects were destroyed and rebuilt — invalidate every
-    // outstanding ShaderHandle so its next dispatch re-resolves.
-    if (reloaded) ++_generation;
+    for (const auto& shaderPtr : _dllLoaders)
+        if (shaderPtr.second->hasPendingReload())
+            return true;
+    return false;
 }
 
-#endif // _DEBUG
+bool ShaderManager::processPendingReloads(luisa::compute::Stream& stream) {
+    if (!sDevice) return false;
+    std::lock_guard dllLock(_dllMutex);
+    if (_dllLoaders.empty()) return false;
+
+    // Collect pending loaders, then run the round in three steps (M14c):
+    // prepare all (the stream drains once — later prepares sync an idle
+    // stream), ONE MSBuild for every target, then load per loader with
+    // independent last-good restore (M14). The render thread stays blocked
+    // for the round by design; batching is what keeps that block ~one build
+    // long instead of N.
+    std::vector<runtime::DLLHotReload*> pending;
+    pending.reserve(_dllLoaders.size());
+    for (auto& shaderPtr : _dllLoaders)
+        if (shaderPtr.second->hasPendingReload())
+            pending.push_back(shaderPtr.second.get());
+    if (pending.empty()) return false;
+
+    std::vector<runtime::DLLHotReload*> prepared;
+    prepared.reserve(pending.size());
+    for (auto* loader : pending)
+        if (loader->prepareReload(stream))
+            prepared.push_back(loader);
+    if (prepared.empty()) return false;
+
+    std::vector<runtime::DLLHotReload*> toBuild;
+    toBuild.reserve(prepared.size());
+    for (auto* loader : prepared)
+        if (loader->autoRebuild())
+            toBuild.push_back(loader);
+    if (!toBuild.empty())
+        runtime::DLLHotReload::buildTargets(toBuild);
+
+    bool reloaded = false;
+    for (auto* loader : prepared) {
+        if (loader->finishReload(*sDevice)) {
+            reloaded = true;
+            CI_LOG_I("ShaderManager: " <<
+                loader->getShaderName() << " reloaded via DLL");
+        }
+    }
+    // Every prepared loader destroyed and recreated its shader object —
+    // successful swaps AND last-good restores — so invalidate every
+    // outstanding ShaderHandle even when nothing reloaded.
+    ++_generation;
+    return reloaded;
+}
+
+#endif
 
 //==============================================================================
 // Utility Functions
@@ -180,4 +216,4 @@ void ShaderManager::logError(std::string_view msg) {
     std::cerr << "[ShaderManager ERROR] " << msg << std::endl;
 }
 
-} // namespace newtype::core
+}

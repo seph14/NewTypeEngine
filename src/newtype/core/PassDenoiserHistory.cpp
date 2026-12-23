@@ -15,14 +15,8 @@ using namespace newtype::render;
 
 void RelaxDenoiser::compileHistory(Device& device) {
 	//==========================================================================
-	// ReLAX Step 5: HistoryFix
-	// Ported from RELAX_HistoryFix.cs.hlsl (NRD v4.17)
-	//
-	// 5x5 sparse cross-bilateral filter for disoccluded pixels.
-	// Only processes pixels with historyLength <= gHistoryFixFrameNum.
-	// Stride adapts to disocclusion age: shorter history -> wider search.
-	//
-	// Simplifications: no specular, no material ID, no SH, perspective only.
+	// ReLAX Step 5: HistoryFix — ported from RELAX_HistoryFix.cs.hlsl (NRD v4.17).
+	// 5x5 sparse cross-bilateral history fill for disoccluded pixels.
 	//==========================================================================
 	_relaxHistoryFix = device.compile<2>([&](
 		BufferVar<RelaxConstants> consts,
@@ -32,7 +26,6 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		ImageFloat gIn_Normal_Roughness,
 		ImageFloat gIn_ViewZ,
 		ImageFloat gIn_Tiles,
-		// Specular (7-8): pass-through
 		ImageFloat io_Spec,
 		ImageFloat io_SpecFast
 		) noexcept {
@@ -41,9 +34,9 @@ void RelaxDenoiser::compileHistory(Device& device) {
 
 		UInt2 pixelPos = dispatch_id().xy();
 		auto c = consts.read(0u);
-		// Compile-time projection tag (§9 perf fix): C++ constant — every
-		// projection condition below folds in DXC, so the perspective build
-		// keeps the pre-projection instruction sequence.
+		// Compile-time projection tag: C++ constant — every projection condition
+		// below folds in DXC, so the perspective build keeps the pre-projection
+		// instruction sequence.
 		const uint bakedProjection = _bakedProjection;
 
 		UInt  rectW = cast<uint>(c.gRectSizeX);
@@ -54,14 +47,11 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		Int rectWint = cast<int>(rectW) - 1;
 		Int rectHint = cast<int>(rectH) - 1;
 
-		// Tile-based early out
 		UInt2 tilePos = pixelPos >> 4u;
-		//Float isSky = gIn_Tiles.read(tilePos).x;
 		$if(Expr{ gIn_Tiles.read(tilePos).x != 0.0f } | pixelPos.x >= rectW | pixelPos.y >= rectH) {
 			$return();
 		};
 
-		// Read center data
 		Float centerViewZ = luisa::compute::abs(gIn_ViewZ.read(pixelPos).x);
 		$if(centerViewZ > denoisingRange) {
 			$return();
@@ -70,7 +60,6 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		// History length (un-normalize from R8 storage)
 		Float historyLength = 255.0f * io_HistoryLength.read(pixelPos).x;
 
-		// Early out if not disoccluded (historyLength > fixFrameNum) or HistoryFix disabled (fixFrameNum < 1)
 		Float fixFrameNum = c.gHistoryFixFrameNum;
 		$if(historyLength > fixFrameNum | fixFrameNum < 1.0f) {
 			$return();
@@ -83,14 +72,12 @@ void RelaxDenoiser::compileHistory(Device& device) {
 
 		// Center world position (perspective: gOrthoMode = 0). True-point form
 		// viewZ * (fwd + right*cx + up*cy) — the inverse of Camera::generate_ray;
-		// texel uv is Y-UP so the up term carries +cy (the former -up mirrored
-		// positions about the camera's horizontal axis), and no ray-length
+		// texel uv is Y-UP so the up term carries +cy, and no ray-length
 		// normalization: viewZ is z-depth (same convention as TA/PrePass).
 		Float2 clipXY = (make_float2(pixelPos) + 0.5f) * rectSizeInv * 2.0f - 1.0f;
 		Float3 frustumFwd = c.gFrustumForward.xyz();
 		Float3 frustumRight = c.gFrustumRight.xyz();
 		Float3 frustumUp = c.gFrustumUp.xyz();
-		// Point-origin projections: viewZ * pixel-direction(uv) (§5.4).
 		Float3 reconDir = def((frustumFwd + frustumRight * clipXY.x + frustumUp * clipXY.y));
 		if (bakedProjection != 0u) {
 			// Pano state: element 1 of the constants buffer (aliased members)
@@ -117,13 +104,11 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		specAngleParam = luisa::compute::min(specAngleParam + c.gSpecLobeAngleSlack, 1.5707963f);
 		Float2 specNormalWeightParams = make_float2(specAngleParam, 1.0f);
 
-		// Read center diffuse + fast diffuse + specular
 		Float4 centerDiff = io_Diff.read(pixelPos);
 		Float3 centerDiffFast = io_DiffFast.read(pixelPos).xyz();
 		Float4 centerSpec = io_Spec.read(pixelPos);
 		Float3 centerSpecFast = io_SpecFast.read(pixelPos).xyz();
 
-		// Accumulators (start with center, weight=1)
 		Float4 diffSum = centerDiff;
 		Float3 diffFastSum = centerDiffFast;
 		Float4 specSum = centerSpec;
@@ -135,7 +120,6 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		Float baseStride = c.gHistoryFixBasePixelStride;
 		Float r = luisa::compute::round(baseStride / (1.0f + historyLength));
 
-		// 5x5 sparse cross-bilateral loop
 		$for(j, -2, 3) {
 			$for(i, -2, 3) {
 				$if(i == 0 & j == 0) {
@@ -156,7 +140,6 @@ void RelaxDenoiser::compileHistory(Device& device) {
 				}
 				UInt2 samplePos = make_uint2(samplePosInt);
 
-				// Read sample data
 				Float sampleViewZ = luisa::compute::abs(gIn_ViewZ.read(samplePos).x);
 				$if(sampleViewZ > denoisingRange) {
 					$continue;
@@ -179,13 +162,11 @@ void RelaxDenoiser::compileHistory(Device& device) {
 				}
 				Float3 sampleWorldPos = sampleViewZ * reconDir;
 
-				// Geometry weight: binary plane distance test
 				Float planeDist = luisa::compute::abs(
 					luisa::compute::dot(sampleWorldPos - centerWorldPos, centerNormal)
 				);
 				Float geometryW = ite(planeDist < depthThreshold, 1.0f, 0.0f);
 
-				// Diffuse normal weight (existing pow(N·N, power) formula)
 				Float normalPower = luisa::compute::max(c.gHistoryFixEdgeStoppingNormalPower, 0.01f);
 				Float diffNormalW = luisa::compute::pow(
 					luisa::compute::max(luisa::compute::dot(centerNormal, sampleNormal), 0.01f),
@@ -213,10 +194,20 @@ void RelaxDenoiser::compileHistory(Device& device) {
 				Bool specMatOK = luisa::compute::max(centerMaterialID, c.gSpecMinMaterial)
 				              == luisa::compute::max(sampleMaterialID, c.gSpecMinMaterial);
 
-				Float wDiff = geometryW * diffNormalW * ite(diffMatOK, 1.0f, 0.0f);
-				Float wSpec = geometryW * specNormalW * ite(specMatOK, 1.0f, 0.0f);
+				// Young neighbours are skipped entirely: this pass WRITES the
+				// history images at young centers (old centers returned above),
+				// so a young neighbour's texel may be concurrently rewritten by
+				// its own thread - reading it here is a same-dispatch read-write
+				// race (nondeterministic fill). With the skip, io_HistoryLength
+				// and the history images are read-only in this kernel and young
+				// centers fill from converged history only. Stored length is
+				// normalized (length/255) - denormalize before the compare.
+				Float sampleHistoryLength = 255.0f * io_HistoryLength.read(samplePos).x;
+				Float youngW = ite(sampleHistoryLength > fixFrameNum, 1.0f, 0.0f);
 
-				// Accumulate with separate weights
+				Float wDiff = geometryW * diffNormalW * ite(diffMatOK, 1.0f, 0.0f) * youngW;
+				Float wSpec = geometryW * specNormalW * ite(specMatOK, 1.0f, 0.0f) * youngW;
+
 				$if(wDiff > 1e-4f) {
 					Float4 sampleDiff = io_Diff.read(samplePos);
 					Float3 sampleDiffFast = io_DiffFast.read(samplePos).xyz();
@@ -234,7 +225,6 @@ void RelaxDenoiser::compileHistory(Device& device) {
 			};
 		};
 
-		// Normalize and write back (separate diffuse/specular normalization)
 		Float invDiffW = 1.0f / luisa::compute::max(wSum, 1e-6f);
 		io_Diff.write(pixelPos, diffSum * invDiffW);
 		io_DiffFast.write(pixelPos, make_float4(diffFastSum * invDiffW, 0.0f));
@@ -245,22 +235,17 @@ void RelaxDenoiser::compileHistory(Device& device) {
 	});
 
 	//==========================================================================
-	// ReLAX Step 6: HistoryClamping
-	// Ported from RELAX_HistoryClamping.cs.hlsl (NRD v4.17)
-	//
-	// YCoCg color-box clamping of slow history against responsive statistics.
-	// Anti-lag acceleration + history reset for lagging pixels.
-	// Uses Shared<float> arrays (not Shared<float4>).
+	// ReLAX Step 6: HistoryClamping — ported from RELAX_HistoryClamping.cs.hlsl
+	// (NRD v4.17). YCoCg color-box clamp of slow history + anti-lag + reset.
 	//==========================================================================
 	_relaxHistoryClamping = device.compile<2>([&](
 		BufferVar<RelaxConstants> consts,
 		ImageFloat io_Diff,
 		ImageFloat io_DiffFast,
-		ImageFloat io_HistoryLength,
+		ImageFloat gIn_HistoryLength,
 		ImageFloat gIn_DiffNoisy,
 		ImageFloat gIn_ViewZ,
 		ImageFloat gIn_Tiles,
-		// Specular (7-9): pass-through
 		ImageFloat io_Spec,
 		ImageFloat io_SpecFast,
 		ImageFloat gIn_SpecNoisy
@@ -280,16 +265,14 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		Int rectHint = cast<int>(rectH);
 
 		//----------------------------------------------------------------------
-		// Shared-memory preload (NRD RELAX_HistoryClamping.cs.hlsl:22-53 pattern).
-		// 8x8 block + 2px halo (5x5 footprint) = 12x12 tile = 144 cells.
-		// 64 threads cooperatively load in 3 stages (last stage has 16 idle).
-		// Replaces 25 direct reads × 5 textures per pixel with smem reads.
+		// Shared-memory preload (NRD RELAX_HistoryClamping.cs.hlsl:22-53 pattern);
+		// smem reads replace 25 direct texture reads per pixel.
 		//----------------------------------------------------------------------
 		constexpr uint B = 8u;
 		constexpr uint BORDER = 2u;
-		constexpr uint T = B + 2u * BORDER;      // 12
-		constexpr uint TILE_TOTAL = T * T;       // 144
-		constexpr uint BLOCK_TOTAL = B * B;      // 64
+		constexpr uint T = B + 2u * BORDER;
+		constexpr uint TILE_TOTAL = T * T;
+		constexpr uint BLOCK_TOTAL = B * B;
 
 		UInt2 gid = block_id().xy();
 		UInt flat_tid = (pixelPos.x % B) + (pixelPos.y % B) * B;
@@ -298,27 +281,37 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		// (NRD PRELOAD_INTO_SMEM_WITH_TILE_CHECK pattern; an 8x8 block lies
 		// inside a single 16x16 tile). Bare return — sky texels keep TA's
 		// FLT_MAX/zeros state, which is exactly what next frame's
-		// reprojection gates need to reject them. Only the sky half of the
-		// former combined gate moved up; the per-pixel bounds half must stay
-		// below the preload/sync (edge blocks are not block-uniform and must
-		// not skip the barrier).
-		$if(Expr{ gIn_Tiles.read(pixelPos >> 4u).x != 0.0f }) {
+		// reprojection gates need to reject them. The per-pixel bounds gate
+		// must stay below the preload/sync: edge blocks are not block-uniform
+		// and must not skip the barrier. The gid-derived tile lookup is
+		// provably block-uniform at the DXIL level (pixelPos >> 4u is
+		// value-identical per block but not provably so); a
+		// potentially-divergent branch before sync_block's
+		// GroupMemoryBarrierWithGroupSync is UB — see the TA kernel's gate.
+		UInt2 blockTilePos = make_uint2((gid.x * B) >> 4u, (gid.y * B) >> 4u);
+		$if(Expr{ gIn_Tiles.read(blockTilePos).x != 0.0f }) {
 			$return();
 		};
 
 		// Tiles: ViewZ (1 float) + the four float3 textures packed into three
-		// float4 tiles per cell (R3 wave/smem pass) — same 1872-float total
-		// footprint as the former 4×float3 scalar tiles, but 3 vector
-		// stores/loads per cell instead of 12 scalar ops, and the
-		// consecutive-float4 pattern is bank-conflict-free by construction
-		// (the scalar ×3 layout paid 2-way conflicts on the wrap groups of
-		// the 12-stride tap reads). Per cell:
+		// float4 tiles per cell — 3 vector stores/loads per cell, and the
+		// consecutive-float4 pattern is bank-conflict-free by construction.
+		// Per cell:
 		//   A = (dfF.x, dfF.y, dfF.z, dfN.x)  B = (dfN.y, dfN.z, sfF.x, sfF.y)
 		//   C = (sfF.z, sfN.x, sfN.y, sfN.z)
-		Shared<float> viewZTile(TILE_TOTAL);
-		Shared<float4> packA(TILE_TOTAL);
-		Shared<float4> packB(TILE_TOTAL);
-		Shared<float4> packC(TILE_TOTAL);
+		// P24b: fp16 tiles — every preloaded input comes from fp16 storage
+		// (HALF4 prepass / fast-history / noisy images, HALF1 ViewZ), so the
+		// round trip through half is exact, at half the footprint (3,744 B
+		// per block) — the NT_RELAX_ATROUS_FP16_SMEM precedent with the same
+		// adapters and the same bank-conflict packing note.
+		Shared<half> viewZTile(TILE_TOTAL);
+		Shared<half4> packA(TILE_TOTAL);
+		Shared<half4> packB(TILE_TOTAL);
+		Shared<half4> packC(TILE_TOTAL);
+		auto tileLoad1 = [](const auto& tile, UInt i) { return cast<Float>(tile.read(i)); };
+		auto tileLoad4 = [](const auto& tile, UInt i) { return cast<Float4>(tile.read(i)); };
+		auto tileStore1 = [](auto& tile, UInt i, Float v) { tile.write(i, cast<half>(v)); };
+		auto tileStore4 = [](auto& tile, UInt i, Float4 v) { tile.write(i, cast<half4>(v)); };
 
 		$for(stage, 3u) {
 			UInt si = flat_tid + stage * BLOCK_TOTAL;
@@ -332,41 +325,40 @@ void RelaxDenoiser::compileHistory(Device& device) {
 					cast<UInt>(luisa::compute::max(gyy, 0)));
 				sp = min(sp, make_uint2(rectW - 1u, rectH - 1u));
 
-				viewZTile.write(si, gIn_ViewZ.read(sp).x);
+				tileStore1(viewZTile, si, gIn_ViewZ.read(sp).x);
 
 				Float3 df = io_DiffFast.read(sp).xyz();
 				Float3 dn = gIn_DiffNoisy.read(sp).xyz();
 				Float3 sf = io_SpecFast.read(sp).xyz();
 				Float3 sn = gIn_SpecNoisy.read(sp).xyz();
-				packA.write(si, make_float4(df, dn.x));
-				packB.write(si, make_float4(dn.y, dn.z, sf.x, sf.y));
-				packC.write(si, make_float4(sf.z, sn.x, sn.y, sn.z));
+				tileStore4(packA, si, make_float4(df, dn.x));
+				tileStore4(packB, si, make_float4(dn.y, dn.z, sf.x, sf.y));
+				tileStore4(packC, si, make_float4(sf.z, sn.x, sn.y, sn.z));
 			};
 		};
 		sync_block();
 
-		// Out-of-rect threads (bounds half of the former combined gate — kept
-		// after the preload for barrier uniformity).
+		// Out-of-rect threads — kept after the preload for barrier uniformity.
 		$if(pixelPos.x >= rectW | pixelPos.y >= rectH) { $return(); };
 
-		// Center smem coord (for center viewZ read + 5x5 loop indexing)
 		Int cx = cast<Int>(pixelPos.x) - cast<Int>(gid.x * B) + cast<Int>(BORDER);
 		Int cy = cast<Int>(pixelPos.y) - cast<Int>(gid.y * B) + cast<Int>(BORDER);
 		UInt centerSIdx = cast<UInt>(cx) + cast<UInt>(cy) * T;
 
-		// Read center ViewZ from smem; reject sky/out-of-range
-		Float centerViewZ = luisa::compute::abs(viewZTile.read(centerSIdx));
+		Float centerViewZ = luisa::compute::abs(tileLoad1(viewZTile, centerSIdx));
 		$if(centerViewZ > denoisingRange | centerViewZ == 0.0f) { $return(); };
 
-		Float4 _hlRead = io_HistoryLength.read(pixelPos);
+		Float4 _hlRead = gIn_HistoryLength.read(pixelPos);
 		Float historyLength = 255.0f * _hlRead.x;
 		Float specConf = _hlRead.y;
 
-		// Center fast history in YCoCg (read directly, no shared memory)
-		Float4 centerFast = io_DiffFast.read(pixelPos);
-		// Center specular data
+		// Center fast history in YCoCg: read from the tile's packA instead of
+		// re-fetching io_DiffFast; the preload wrote exactly this texel (in-rect
+		// guaranteed above), bit-exact by construction. centerFast.w is unused.
+		Float4 _paC = tileLoad4(packA, centerSIdx);
+		Float3 centerFast = _paC.xyz();
 		Float4 centerSpec = io_Spec.read(pixelPos);
-		// Float4 read so the .w (fast-history hitDist from TA:931) survives
+		// Float4 read so the .w (fast-history hitDist from TA) survives
 		// the YCoCg clamping below and can be passed through unchanged.
 		Float4 _centerSpecFastFull = io_SpecFast.read(pixelPos);
 		Float3 centerSpecFast = _centerSpecFastFull.xyz();
@@ -377,20 +369,20 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		Float cyCo = cfR * 0.5f + cfB * -0.5f;
 		Float cyCg = cfR * -0.25f + cfG * 0.5f + cfB * -0.25f;
 
-		// Center noisy for firefly rejection
-		Float3 centerNoisy = gIn_DiffNoisy.read(pixelPos).xyz();
-		//Float3 lw = luisa::make_float3(0.2126f, 0.7152f, 0.0722f);
+		// Center noisy for firefly rejection: recovered from the tile
+		// (packA.w + packB.xy = DiffNoisy.xyz) instead of a direct fetch.
+		Float4 _pbC = tileLoad4(packB, centerSIdx);
+		Float3 centerNoisy = make_float3(_paC.w, _pbC.x, _pbC.y);
 		Float fnR = centerNoisy.x; Float fnG = centerNoisy.y; Float fnB = centerNoisy.z;
-		Float fnLum = luminance(centerNoisy);// make_float3(fnR, fnG, fnB));
+		Float fnLum = luminance(centerNoisy);
 
 		//----------------------------------------------------------------------
-		// 5x5 statistics (smem reads — direct texture reads replaced)
+		// 5x5 statistics
 		//----------------------------------------------------------------------
 		Float3 rfm = def(make_float3(0.0f));
 		Float3 rsm = def(make_float3(0.0f));
 		Float3 nfm = def(make_float3(0.0f));
 		Float nsmLum = def(0.0f);
-		// Specular YCoCg statistics (separate from diffuse)
 		Float3 srfm = def(make_float3(0.0f));
 		Float3 srsm = def(make_float3(0.0f));
 		Float3 snfm = def(make_float3(0.0f));
@@ -402,8 +394,8 @@ void RelaxDenoiser::compileHistory(Device& device) {
 
 		$for(dy, -2, 3) {
 			$for(dx, -2, 3) {
-				// InBounds check against rect (preserves original semantics —
-				// smem edge-clamps but we still need to know which cells were real).
+				// InBounds check against rect — smem edge-clamps but we
+				// still need to know which cells were real.
 				Int nx = cast<Int>(pixelPos.x) + dx;
 				Int ny = cast<Int>(pixelPos.y) + dy;
 				Bool inBounds = nx >= 0 & nx < rectWint & ny >= 0 & ny < rectHint;
@@ -412,13 +404,12 @@ void RelaxDenoiser::compileHistory(Device& device) {
 				UInt sy = cast<UInt>(cy + dy);
 				UInt sIdx = sx + sy * T;
 
-				Float vz = luisa::compute::abs(viewZTile.read(sIdx));
+				Float vz = luisa::compute::abs(tileLoad1(viewZTile, sIdx));
 
 				$if(inBounds & vz < denoisingRange & vz > 0.0f) {
-					// One vector load per packed tile (see the preload comment)
-					Float4 pa = packA.read(sIdx);
-					Float4 pb = packB.read(sIdx);
-					Float4 pc = packC.read(sIdx);
+					Float4 pa = tileLoad4(packA, sIdx);
+					Float4 pb = tileLoad4(packB, sIdx);
+					Float4 pc = tileLoad4(packC, sIdx);
 					Float3 resp = pa.xyz();
 					Float3 ycocg = make_float3(dot(resp, luisa::make_float3(0.25f, 0.5f, 0.25f)),
 						dot(resp, luisa::make_float3(0.5f, 0.0f, -0.5f)),
@@ -431,7 +422,6 @@ void RelaxDenoiser::compileHistory(Device& device) {
 					nfm = nfm + noisy;
 					nsmLum = nsmLum + nlum * nlum;
 
-					// Specular YCoCg statistics
 					Float3 sResp = make_float3(pb.z, pb.w, pc.x);
 					Float3 sycocg = make_float3(dot(sResp, luisa::make_float3(0.25f, 0.5f, 0.25f)),
 						dot(sResp, luisa::make_float3(0.5f, 0.0f, -0.5f)),
@@ -459,7 +449,6 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		Float3 nm = nfm * invW;
 		Float nsL = nsmLum * invW;
 
-		// Specular mean/sigma
 		Float3 srm = srfm * invW;
 		Float3 srs = srsm * invW;
 		Float3 snm = snfm * invW;
@@ -477,7 +466,6 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		Float3 cmin = rm - ss * sigma;
 		Float3 cmax = rm + ss * sigma;
 
-		// Expand box with center pixel
 		Float3 centerYCgCo = make_float3(cyY, cyCo, cyCg);
 		cmin = luisa::compute::min(cmin, centerYCgCo);
 		cmax = luisa::compute::max(cmax, centerYCgCo);
@@ -503,12 +491,10 @@ void RelaxDenoiser::compileHistory(Device& device) {
 			cy1 = clamped.x; cy2 = clamped.y; cy3 = clamped.z;
 		};
 
-		// YCoCg -> RGB
 		Float cr = cy1 + cy2 - cy3;
 		Float cg = cy1 + cy3;
 		Float cb = cy1 - cy2 - cy3;
 
-		// Center responsive in RGB
 		Float rcR = cyY + cyCo - cyCg;
 		Float rcG = cyY + cyCg;
 		Float rcB = cyY - cyCo - cyCg;
@@ -543,13 +529,13 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		Float adR = luisa::compute::abs(rcR - dr);
 		Float adG = luisa::compute::abs(rcG - dg);
 		Float adB = luisa::compute::abs(rcB - db);
-		Float hdl = 10.0f * c.gHistoryAccelerationAmount * luminance(make_float3(adR, adG, adB));// (adR* lw.x + adG * lw.y + adB * lw.z);
+		Float hdl = 10.0f * c.gHistoryAccelerationAmount * luminance(make_float3(adR, adG, adB));
 		hdl = hdl * cf;
 		hdl = hdl * ite(historyLength <= c.gHistoryFixFrameNum, 0.0f, 1.0f);
 		hdl = ite(c.gDisableAntilag != 0u, 0.0f, hdl);
 
 		Float3 cdVec = nm - make_float3(rcR, rcG, rcB);
-		Float cdl = luminance(luisa::compute::abs(cdVec));// *lw.x + luisa::compute::abs(cdG) * lw.y + luisa::compute::abs(cdB) * lw.z;
+		Float cdl = luminance(luisa::compute::abs(cdVec));
 
 		Float3 caDiff = ite(cdl != 0.0f, cdVec * (hdl / cdl), make_float3(0.0f));
 
@@ -565,13 +551,13 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		//----------------------------------------------------------------------
 		// Anti-lag reset
 		//----------------------------------------------------------------------
-		Float dL = luminance(make_float3(dr, dg, db));// dr * lw.x + dg * lw.y + db * lw.z;
+		Float dL = luminance(make_float3(dr, dg, db));
 		Float niL = luminance(nm);
 		Float tSig = c.gHistoryResetTemporalSigmaScale * luisa::compute::sqrt(luisa::compute::max(0.0f, nsL - niL * niL));
 		Float sSig = c.gHistoryResetSpatialSigmaScale * sigma.x;
 		// NRD diffuse reset has NO 0.5 factor (RELAX_HistoryClamping.cs.hlsl:326;
 		// only the specular variant carries 0.5, :223) and is applied
-		// unconditionally — no historyLength gating (§8.6).
+		// unconditionally — no historyLength gating.
 		Float ra = c.gHistoryResetAmount *
 			luisa::compute::max(0.0f, luisa::compute::abs(dL - niL) - sSig - tSig) /
 			(1.0e-6f + luisa::compute::max(dL, niL) + sSig + tSig);
@@ -584,20 +570,19 @@ void RelaxDenoiser::compileHistory(Device& device) {
 
 		//----------------------------------------------------------------------
 		// 2nd moment correction (NRD RELAX_HistoryClamping.cs.hlsl:332-334:
-		// max(0, moment + correction) — no artificial floor, §8.5)
+		// max(0, moment + correction) — no artificial floor)
 		//----------------------------------------------------------------------
-		Float outL = luminance(make_float3(oR, oG, oB));// oR* lw.x + oG * lw.y + oB * lw.z;
+		Float outL = luminance(make_float3(oR, oG, oB));
 		Float mc = outL * outL - dL * dL;
 		Float c2nd = luisa::compute::max(0.0f, oA + mc);
 
-		// Clamp outputs to non-negative
 		oR = luisa::compute::max(oR, 0.0f); oG = luisa::compute::max(oG, 0.0f); oB = luisa::compute::max(oB, 0.0f);
 		oFR = luisa::compute::max(oFR, 0.0f); oFG = luisa::compute::max(oFG, 0.0f); oFB = luisa::compute::max(oFB, 0.0f);
 
-		// NRD passthrough (RELAX_HistoryClamping.cs.hlsl:353) — history length written
-		// through unchanged. antilagFactor kept for debug viz only (mode 7).
-		Float antilagFactor = luisa::compute::saturate(ra * c.gAntilagYoungHistoryScale);
-		Float hlOut = historyLength;
+		// P24c: the NRD passthrough writeback of the history length is gone —
+		// this kernel reads gIn_HistoryLength and wrote the values it just
+		// read back unchanged (hlOut = historyLength, specConf never
+		// reassigned); the temporal-accumulation pass maintains the slot.
 
 		//----------------------------------------------------------------------
 		// Debug visualization (gDebugViz != 0)
@@ -609,7 +594,7 @@ void RelaxDenoiser::compileHistory(Device& device) {
 
 			$if(debugViz == 1u) {
 				Float t = luisa::compute::saturate(historyLength / 30.0f);
-				vizR = specConf;// 1.0f - t;
+				vizR = specConf;
 				vizG = ite(t < 0.5f, t * 2.0f, 2.0f - t * 2.0f);
 				vizB = t;
 			}
@@ -627,9 +612,6 @@ void RelaxDenoiser::compileHistory(Device& device) {
 			$elif(debugViz == 4u) {
 				Float antiLagLum =
 					luminance(luisa::compute::abs(caDiff));
-				/*luisa::compute::abs(caR)* lw.x
-				+ luisa::compute::abs(caG) * lw.y
-				+ luisa::compute::abs(caB) * lw.z;*/
 				vizR = luisa::compute::min(antiLagLum * 10.0f, 1.0f);
 				vizG = luisa::compute::min(antiLagLum * 10.0f, 1.0f);
 				vizB = vizR;
@@ -651,17 +633,15 @@ void RelaxDenoiser::compileHistory(Device& device) {
 				// Anti-lag reset amount ra: bright = high reset, dark = no reset
 				vizR = luisa::compute::saturate(ra * 5.0f);
 				vizG = ra;
-				vizB = luisa::compute::saturate(antilagFactor * 2.0f);
+				vizB = luisa::compute::saturate(luisa::compute::saturate(ra * 2.0f) * 2.0f);
 			};
 
 			io_Diff.write(pixelPos, make_float4(vizR, vizG, vizB, c2nd));
 			io_DiffFast.write(pixelPos, make_float4(vizR, vizG, vizB, 0.0f));
-			io_HistoryLength.write(pixelPos, make_float4(hlOut / 255.0f, specConf, 0.0f, 0.0f));
 		} $else{
 #endif
 			io_Diff.write(pixelPos, make_float4(oR, oG, oB, c2nd));
 			io_DiffFast.write(pixelPos, make_float4(oFR, oFG, oFB, 0.0f));
-			io_HistoryLength.write(pixelPos, make_float4(hlOut / 255.0f, specConf, 0.0f, 0.0f));
 #if NT_DEBUG_VIZ
 		};
 #endif
@@ -695,13 +675,11 @@ void RelaxDenoiser::compileHistory(Device& device) {
 			scy1 = sClamped.x; scy2 = sClamped.y; scy3 = sClamped.z;
 		};
 
-		// YCoCg -> RGB
 		Float soR = scy1 + scy2 - scy3;
 		Float soG = scy1 + scy3;
 		Float soB = scy1 - scy2 - scy3;
 		soR = luisa::compute::max(soR, 0.0f); soG = luisa::compute::max(soG, 0.0f); soB = luisa::compute::max(soB, 0.0f);
 
-		// Specular fast: clamp using specular box (reuse sfExp = YCoCg of centerSpecFast)
 		Float sfY = sfExp.x; Float sfCo = sfExp.y; Float sfCg = sfExp.z;
 		$if(specShouldClamp& c.gDisableClamp == 0u) {
 			Float3 sfClamped = luisa::compute::clamp(sfExp, scmin, scmax);
@@ -733,7 +711,6 @@ void RelaxDenoiser::compileHistory(Device& device) {
 
 		Float3 scdVec = snm - make_float3(sfr, sfg, sfb);
 		Float scdl = luminance(luisa::compute::abs(scdVec));
-		//luisa::compute::abs(scdR) * lw.x + luisa::compute::abs(scdG) * lw.y + luisa::compute::abs(scdB) * lw.z;
 
 		Float3 scaDiff = ite(scdl != 0.0f, scdVec * (shdl / scdl), make_float3(0.0f));
 
@@ -744,7 +721,6 @@ void RelaxDenoiser::compileHistory(Device& device) {
 		scaDiff = ite(scaRatio <= 0.0f, make_float3(0.0f), scaDiff);
 
 		Float3 soCorr = luisa::compute::max(make_float3(soR, soG, soB) + scaDiff, make_float3(0.0f));
-		//soR = soCorr.x; soG = soCorr.y; soB = soCorr.z;
 
 		// Specular history reset (NRD: 0.5x � specular has extra rejection heuristics)
 		Float sL = luminance(make_float3(sR, sG, sB));
@@ -754,38 +730,34 @@ void RelaxDenoiser::compileHistory(Device& device) {
 				snsmLum * invW - snL * snL));
 		Float sNoisySpatialSig = c.gHistoryResetSpatialSigmaScale * ssigma.x;
 		// NRD specular reset carries the 0.5 factor (RELAX_HistoryClamping.cs.hlsl:223)
-		// and is applied unconditionally — no historyLength gating (§8.6).
+		// and is applied unconditionally — no historyLength gating.
 		Float specRA = 0.5f * c.gHistoryResetAmount *
 			luisa::compute::max(0.0f, luisa::compute::abs(sL - snL) - sNoisySpatialSig - sNoisyTemporalSig) /
 			(1.0e-6f + luisa::compute::max(sL, snL) + sNoisySpatialSig + sNoisyTemporalSig);
 		specRA = luisa::compute::saturate(specRA);
 		specRA = ite(c.gDisableAntilag != 0u, 0.0f, specRA);
-		// Reset specular toward noisy input
-		Float3 sNoisyCenter = gIn_SpecNoisy.read(pixelPos).xyz();
+		// Reset specular toward noisy input: recovered from the tile
+		// (packC.yzw = SpecNoisy.xyz) instead of a direct fetch.
+		Float4 _pcC = tileLoad4(packC, centerSIdx);
+		Float3 sNoisyCenter = make_float3(_pcC.y, _pcC.z, _pcC.w);
 		soCorr = lerp(soCorr, sNoisyCenter, specRA);
-		//soR = lerp(soR, sNoisyCenter.x, specRA);
-		//soG = lerp(soG, sNoisyCenter.y, specRA);
-		//soB = lerp(soB, sNoisyCenter.z, specRA);
 		sfr = lerp(sfr, sNoisyCenter.x, specRA);
 		sfg = lerp(sfg, sNoisyCenter.y, specRA);
 		sfb = lerp(sfb, sNoisyCenter.z, specRA);
 
 		// Specular 2nd moment correction after anti-lag
-		// NRD RELAX_HistoryClamping.cs.hlsl:235-236 - just max(0, m + correction).
-		// Previous code added an extra max(sOutL²·0.01, 0.01) floor that NRD does
-		// NOT have; it prevented variance collapse on metals where NRD would
-		// settle, leaving a permanent slight noise bias.
+		// (NRD RELAX_HistoryClamping.cs.hlsl:235-236 — just max(0, m + correction)).
 		Float sOutL = luminance(soCorr);// make_float3(soR, soG, soB));
 		Float sInL = luminance(make_float3(sR, sG, sB));
 		Float smc = sOutL * sOutL - sInL * sInL;
 		Float sc2nd = luisa::compute::max(0.0f, centerSpec.w + smc);
 
-		io_Spec.write(pixelPos, make_float4(soCorr, sc2nd));// make_float4(soR, soG, soB, sc2nd));
+		io_Spec.write(pixelPos, make_float4(soCorr, sc2nd));
 		// NRD: accelerate fast specular too
 		Float3 sfCorr = luisa::compute::max(make_float3(sfr, sfg, sfb) + scaDiff, make_float3(0.0f));
 		// Preserve .a (fast hitDist) from input — NRD RELAX_HistoryClamping.cs.hlsl:240
-		// carries outSpecularResponsive.a through unchanged. Zeroing it (as before)
-		// starves next frame's Stage 2 virtual motion of a valid hitDistForTrackingPrev.
+		// carries outSpecularResponsive.a through unchanged. Zeroing it starves
+		// next frame's Stage 2 virtual motion of a valid hitDistForTrackingPrev.
 		io_SpecFast.write(pixelPos, make_float4(sfCorr, centerSpecFastHitDist));
 	});
 }

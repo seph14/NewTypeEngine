@@ -3,6 +3,7 @@
 #include <luisa/luisa-compute.h>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 #include <string>
@@ -57,11 +58,10 @@ namespace newtype::util {
                 CI_LOG_I("[lcprof] " << cat_name(it->second.category)
                     << " " << dt_ms << " ms  " << key);
                 // Cold-compile timings also append to build/lcprof_log.txt:
-                // cinder's console sink is lost in windowed Release runs and
-                // the DBWIN single-buffer listener drops the async-thread
-                // burst during JIT (cold run 2026-09-26 captured only the 16
-                // bootstrap D3D12 lines, zero lcprof). One line per
-                // cache-miss compile; silent on warm runs.
+                                // cinder's console sink is lost in windowed Release runs and
+                                // the DBWIN single-buffer listener drops the async-thread
+                                // burst during JIT. One line per cache-miss compile; silent
+                                // on warm runs.
                 if (FILE *f = fopen("build/lcprof_log.txt", "a"); f != nullptr) {
                     fprintf(f, "%s %.3f %s\n",
                             cat_name(it->second.category), dt_ms,
@@ -89,11 +89,61 @@ namespace newtype::util {
         void before_load_shader_cache(luisa::string_view name, luisa::string_view) noexcept override { begin(name, 3); }
         void after_load_shader_cache(luisa::string_view, luisa::string_view, bool) noexcept override {}
 
-        // --- Resource lifecycle (not interesting for compile profiling) ---
-        void allocate(uint64_t, uint64_t, size_t, luisa::string_view, luisa::vector<luisa::compute::TraceItem>&&) noexcept
-            override {
+        // --- Resource lifecycle ---
+        // Every GpuAllocator heap allocation/free flows through here (Debug
+        // builds, NT_PROFILING). NT_LEAK_REPORT keeps a live registry and
+        // dumps it on demand — used to attribute the D3D12MA
+        // "allocations were not freed" assert at device teardown.
+        struct LiveAlloc {
+            size_t      size;
+            std::string name;
+            std::string trace; // top allocation-site frames
+        };
+        std::unordered_map<uint64_t, LiveAlloc> _live;
+        bool _trackAllocs = std::getenv("NT_LEAK_REPORT") != nullptr;
+
+        void allocate(uint64_t handle, uint64_t, size_t size, luisa::string_view name,
+                      luisa::vector<luisa::compute::TraceItem> &&trace) noexcept override {
+            if (!_trackAllocs) return;
+            std::lock_guard lk(_mtx);
+            std::string top;
+            for (auto i = 0u; i < trace.size() && i < 8u; i++) {
+                top += trace[i].symbol.empty() ? trace[i].module : trace[i].symbol;
+                top += " <- ";
+            }
+            _live[handle] = LiveAlloc{ size, std::string{ name }, std::move(top) };
         }
-        void free(uint64_t) noexcept override {}
+        void free(uint64_t handle) noexcept override {
+            if (!_trackAllocs) return;
+            std::lock_guard lk(_mtx);
+            _live.erase(handle);
+        }
+
+    public:
+        /// Log every allocation still registered at `when` (e.g. right
+        /// before device teardown). Empty when NT_LEAK_REPORT is unset.
+        /// Appends to build/leak_report.txt (the CI console sink is lost in
+        /// windowed runs; same rationale as lcprof_log.txt above).
+        void dump_live_allocations(const char *when) noexcept {
+            if (!_trackAllocs) return;
+            std::lock_guard lk(_mtx);
+            char line[2048];
+            if (FILE *f = fopen("build/leak_report.txt", "a"); f != nullptr) {
+                snprintf(line, sizeof(line), "=== %d live GPU heap allocations at %s ===\n",
+                         static_cast<int>(_live.size()), when);
+                fputs(line, f);
+                for (const auto &[handle, a] : _live) {
+                    snprintf(line, sizeof(line),
+                             "0x%016llx  %9zu bytes  \"%s\"  %s\n",
+                             static_cast<unsigned long long>(handle),
+                             a.size, a.name.c_str(), a.trace.c_str());
+                    fputs(line, f);
+                }
+                fclose(f);
+            }
+            CI_LOG_W("[leak-report] " << _live.size()
+                << " live GPU heap allocations at " << when);
+        }
     };
 
-}  // namespace newtype::util
+}

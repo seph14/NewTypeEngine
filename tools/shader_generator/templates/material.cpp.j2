@@ -1,8 +1,6 @@
 /**
  * @brief {{ shader_name }} — Custom Material Callables
  *
- * EDIT THIS CODE FOR HOT-RELOAD!
- *
  * Each callable receives surface data after standard texture sampling
  * and can modify it before shading. The callable runs inside device.compile()
  * and builds DSL AST nodes — it is NOT runtime GPU code.
@@ -56,7 +54,6 @@ static constexpr std::uint32_t kNoParamBase = ~0u;
 //==============================================================================
 static const {{ export_macro }}_ParamDesc k{{ callables[0].name | capitalize }}Params[] = {
     // name, min, max, default — one scalar per row, up to 32 per callable.
-    // TODO: rename/extend for your effect.
     {"intensity", 0.0f, 2.0f, 1.0f},
     {"scale",     0.1f, 10.0f, 1.0f},
 };
@@ -76,10 +73,6 @@ static SurfaceResolveFn make_{{ callables[0].name }}_resolver(std::uint32_t base
             scale     = p0.y;
         }
 
-        // TODO: Implement {{ callables[0].name }} logic here using
-        // intensity/scale — e.g. modulate s.albedo by intensity.
-        // Read UV via s.uv.
-
         return s;
     };
 }
@@ -92,8 +85,6 @@ static SurfaceResolveFn {{ callable.name }}_resolver =
     [](SurfaceData s, Var<MaterialData> mat,
        Float2 screen_uv, Float3 wo, Float time,
        const BindlessVar& tex, UInt w, UInt h) -> SurfaceData {
-
-    // TODO: Implement {{ callable.name }} logic here
 
     return s;
 };
@@ -149,4 +140,4 @@ extern "C" {
     printf("[{{ shader_name }}] Unregistered custom callables\n");
 }
 
-} // extern "C"
+}

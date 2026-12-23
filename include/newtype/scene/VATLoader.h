@@ -83,4 +83,4 @@ public:
     static bool validate_version(const std::filesystem::path& path) noexcept;
 };
 
-} // namespace newtype::scene
+}

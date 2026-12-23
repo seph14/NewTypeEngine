@@ -35,7 +35,6 @@ bool CallableDLLLoader::load(const std::string& dllPath, const std::string& sour
     _dllPath    = std::filesystem::weakly_canonical(cwd / dllPath).string();
     _sourcePath = std::filesystem::weakly_canonical(cwd / sourcePath).string();
 
-    // Derive project path from source path (same directory, same stem, .vcxproj)
     auto srcDir  = std::filesystem::path(_sourcePath).parent_path();
     auto stem    = std::filesystem::path(_sourcePath).stem().string();
     auto vcxproj = srcDir / (stem + ".vcxproj");
@@ -66,20 +65,26 @@ bool CallableDLLLoader::loadDLL() {
         return false;
     }
 
-    // Layout-ABI guard (track B2, docs/resolver_params_abi_plan.md): the DLL
+    // Layout-ABI guard: the DLL
     // shares SurfaceData / MaterialData layouts with the exe by header
     // inclusion, but the reload trigger watches only the DLL SOURCE
     // timestamp — a header-only layout change would leave a stale-layout DLL
     // silently loaded (UB). Every DLL built against the current headers
     // exports ntCallableAbiVersion(); a mismatch (or a pre-guard DLL with no
-    // export) forces one rebuild before use.
+    // export) forces one rebuild before use. The compared value is the
+    // kCallableAbiCheck composite (engine-layout version + LuisaCompute DSL
+    // fingerprint — see CallableAbiVersion.h), so a LuisaCompute update that
+    // shifts the cross-boundary DSL ABI (e.g. the 2026-12-10 bfloat16
+    // insertion into luisa::basic_types, which re-indexed every
+    // LiteralExpr::Value variant alternative) force-rebuilds the DLL too.
     if (auto abiFn = reinterpret_cast<std::uint32_t(*)()>(
             GetProcAddress(_module, "ntCallableAbiVersion")); abiFn) {
         std::uint32_t dllAbi = abiFn();
-        if (dllAbi != render::kCallableAbiVersion) {
-            CI_LOG_W("CallableDLLLoader: DLL ABI version " << dllAbi
-                << " != engine " << render::kCallableAbiVersion
-                << " (SurfaceData/MaterialData layout drift) - force-rebuilding");
+        if (dllAbi != render::kCallableAbiCheck) {
+            CI_LOG_W("CallableDLLLoader: DLL ABI check " << dllAbi
+                << " != engine " << render::kCallableAbiCheck
+                << " (SurfaceData/MaterialData or LuisaCompute DSL layout "
+                   "drift) - force-rebuilding");
             FreeLibrary(_module);
             _module = nullptr;
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -95,7 +100,7 @@ bool CallableDLLLoader::loadDLL() {
             }
             abiFn = reinterpret_cast<std::uint32_t(*)()>(
                 GetProcAddress(_module, "ntCallableAbiVersion"));
-            if (!abiFn || abiFn() != render::kCallableAbiVersion) {
+            if (!abiFn || abiFn() != render::kCallableAbiCheck) {
                 logError("DLL ABI version still mismatched after rebuild - the DLL "
                          "source is built against different engine headers than "
                          "this exe; refusing to load (stale-layout callables "
@@ -123,9 +128,6 @@ bool CallableDLLLoader::loadDLL() {
         }
     }
 
-    // ABI v2 preferred: same callable registration plus runtime tuning
-    // params (docs/resolver_params_abi_plan.md). Falls back to v1 when the
-    // export is absent (older DLLs) or when the host provided no paramFn.
     _dllRegisterFn2 = reinterpret_cast<DLLRegisterFn2>(
         GetProcAddress(_module, "registerMaterialCallables2"));
     _dllRegisterFn = reinterpret_cast<DLLRegisterFn>(
@@ -153,7 +155,6 @@ bool CallableDLLLoader::loadDLL() {
         return false;
     }
 
-    // v1 fallback
     _dllRegisterFn(_hostRegisterFn, _hostClearFn);
     CI_LOG_I("CallableDLLLoader: Registered custom material callables (v1 ABI - no params)");
     return true;
@@ -177,12 +178,10 @@ void CallableDLLLoader::unloadDLL() {
 }
 
 bool CallableDLLLoader::checkAndReload() {
-    // Initialize source file timestamp on first call
     if (!_initialized) {
         if (std::filesystem::exists(_sourcePath)) {
             _lastSourceTime = getLastWriteTime(_sourcePath);
             _initialized = true;
-            // Auto-build if DLL doesn't exist yet
             if (!_module && !std::filesystem::exists(_dllPath)) {
                 CI_LOG_D("CallableDLLLoader: DLL not found, building...");
                 if (buildDLL()) {
@@ -197,7 +196,6 @@ bool CallableDLLLoader::checkAndReload() {
         return false;
     }
 
-    // Check for source change
     auto currentTime = getLastWriteTime(_sourcePath);
     if (currentTime <= _lastSourceTime) return false;
 
@@ -229,7 +227,6 @@ bool CallableDLLLoader::checkAndReload() {
         }
     }
 
-    // Rebuild
     if (!buildDLL()) {
         logError("Failed to rebuild callable DLL — restoring previous version");
         if (hadBackup && std::filesystem::exists(backupPath)) {
@@ -245,13 +242,11 @@ bool CallableDLLLoader::checkAndReload() {
     // Wait for file system to settle
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
-    // Clean up backup on success
     if (hadBackup && std::filesystem::exists(backupPath)) {
         std::error_code ec;
         std::filesystem::remove(backupPath, ec);
     }
 
-    // Load new DLL
     if (!loadDLL()) {
         logError("Failed to load rebuilt callable DLL");
         return false;
@@ -437,4 +432,4 @@ void CallableDLLLoader::logError(std::string_view msg) {
     CI_LOG_E("CallableDLLLoader: " << msg);
 }
 
-} // namespace newtype::runtime
+}

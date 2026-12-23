@@ -72,9 +72,9 @@ public:
             render::make_emissive(luisa::make_float3(400.0f, 28.0f, 8.0f)));
 
         render::MaterialTextures textures;
-        textures.albedo = render::TextureConverter::loadAsset("textures/streetview.png", device, &matPool->stream());// , true, true);
+        textures.albedo = render::TextureConverter::loadAsset("textures/streetview.png", device, &matPool->stream());
         render::TextureCompressionSettings compression;
-        compression.enableCompression = true;  // Master toggle
+        compression.enableCompression = true;
 
         uint whiteMatIdx;
         if (external_albedo_slot() >= 0) {
@@ -159,7 +159,6 @@ public:
         }
 
         {
-            // contents — dielectric sphere inside the room
             auto sphMatIdx = pipeline.addMaterial("sphere",
                 render::make_dielectric(luisa::make_float3(1.f, 1.f, 1.f))
             );
@@ -186,4 +185,4 @@ public:
 
 namespace newtype::test {
 ScenePtr createRoomScene() { return std::make_unique<RoomScene>(); }
-} // namespace newtype::test
+}

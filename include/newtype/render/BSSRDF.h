@@ -13,14 +13,13 @@
 //       p  = (g*n)*n                                                     // g^(+1/3)
 //       c  = 1 + p + n
 //       x  = (3/LOG2e) * log2(c/(4u))
-//       r  = x * s                                                       // multiply (NOT divide — Bug 1)
+//       r  = x * s                                                       // multiply (NOT divide)
 //
 // Polar-to-area Jacobian: sampling (r, theta) with pdf f(r)=2*pi*r*R(r) and theta~U[0,2*pi)
 // gives an *area* pdf of R(r) per unit surface area (the r*dtheta Jacobian cancels the 2*pi*r).
 // This is what lets R(r_p) cancel between the BSSRDF numerator S and the sampling-pdf denominator.
 //
-// These are out-of-line free functions (NOT Callables) — single dispatch site per
-// feedback-luisa-callable-compile-time.md.
+// These are out-of-line free functions (NOT Callables) — single dispatch site.
 
 #include <luisa/dsl/sugar.h>
 
@@ -37,7 +36,7 @@ using namespace luisa::compute;
 // 2D diffusion profile R(r, s). Normalized: integral of 2*pi*r*R(r) dr over [0,inf) = 1.
 [[nodiscard]] Float bssrdf_profile_eval(Expr<float> r, Expr<float> s) noexcept;
 
-// Analytical inverse of F(r) = xi. Returns r = x * s (NOT x/s — Bug 1 fix).
+// Analytical inverse of F(r) = xi. Returns r = x * s (NOT x/s).
 [[nodiscard]] Float bssrdf_sample_radius(Expr<float> xi, Expr<float> s) noexcept;
 
-} // namespace newtype::render
+}

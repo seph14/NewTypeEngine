@@ -16,11 +16,10 @@ using compute::Stream;
 class VATMesh;
 typedef luisa::unique_ptr<VATMesh> VATMeshPtr;
 
-/// Animation playback mode
 enum class VATPlayMode : uint8_t {
-    Clamp    = 0,  // Hold last frame
-    Loop     = 1,  // Wrap around
-    PingPong = 2,  // Reverse at end, then reverse at start
+    Clamp    = 0,
+    Loop     = 1,
+    PingPong = 2,
 };
 
 /// Per-topology data loaded from a single .vat file
@@ -71,7 +70,6 @@ public:
 private:
     Device& _device;
 
-    // Per-topology data
     luisa::vector<VATSequence> _sequences;
 
     // One DeformableMesh per topology, registered with Pipeline
@@ -81,13 +79,32 @@ private:
     bool _visible = true;
     scene::StaticTransform _transform;
 
-    // Animation state
     float _frame         = 0.0f;
     float _fps           = 24.0f;
     float _speed         = 1.0f;
     bool _update_tangent = false;
     bool _playing        = false;
     bool _double_sided   = false;
+    // W4 pipelined deform: latched from pipeline.pipelinedDeformActive() at
+    // build() (deformables are created there); drives the one-frame-ahead
+    // back-build dispatch in update().
+    bool _pipelined_deform = false;
+    // NRD 2.5D prev-pose latch (docs/nrd_motion_handling.md Phase 4.3):
+    // dispatch-time history of the last three interpolations. Publishing:
+    // legacy renders pose(N) at frame N (cur = hist[0], prev = hist[1]);
+    // pipelined renders pose(N-1) (cur = hist[1], prev = hist[2]). Only
+    // updates that actually dispatch advance the ring, so early-returns
+    // freeze the latch with the (repeating) rendered pose — a dt-derived
+    // prev would be wrong on those frames.
+    struct DispatchedPose {
+        bool  valid = false;
+        uint  seq   = 0u;    // topology index
+        float local = 0.0f;  // local frame inside that topology
+    };
+    DispatchedPose _disp_hist[3];
+    uint _frames_since_dispatch = 0u;
+    // Geometry bindless slot of each sequence's positions_gpu
+    luisa::vector<uint> _seq_slots;
     std::string _name;
     VATPlayMode _play_mode = VATPlayMode::Clamp;
 
@@ -114,10 +131,8 @@ public:
     /// Call BEFORE Pipeline::update().
     void update(newtype::core::Pipeline& pipeline, float dt) noexcept;
 
-    /// Reset animation to start
     void reset() noexcept;
 
-    /// Draw ImGui controls
     void drawUi() noexcept;
 
     // --- Accessors ---
@@ -189,6 +204,16 @@ private:
     /// Compute tangents from first frame positions + normals + texcoords + indices
     void _compute_tangents(VATSequence& seq) noexcept;
 
+    /// NRD 2.5D (Phase 4.3): advance the dispatch latch (when `dispatched`)
+    /// and publish the active instance's user-params row 0 =
+    /// {seq_slot, vertex_count, prev_local_frame, frame_count}. Gate rules:
+    /// invalid prev / topology switch → zero row (gate off, camera-only
+    /// motion); >5-frame jump (UI scrub / reset) → prev = current (zero VAT
+    /// motion for one frame); frozen updates → prev = current (the rendered
+    /// pose repeated).
+    void _latch_and_publish_prev_pose(core::Pipeline& pipeline,
+                                      bool dispatched, uint topo, float local) noexcept;
+
     /// Register the interpolation shader with ShaderManager (if not already)
     static void _ensure_shader_registered(Device& device) noexcept;
 
@@ -197,4 +222,4 @@ private:
                         float& out_local_frame) const noexcept;
 };
 
-} // namespace newtype::scene
+}

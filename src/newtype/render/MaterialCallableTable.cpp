@@ -80,7 +80,6 @@ bool MaterialCallableTable::isCustomType(uint type_id) const {
 }
 
 void MaterialCallableTable::clearCustom() {
-    // Remove entries with custom type IDs (13+)
     _entries.erase(
         std::remove_if(_entries.begin(), _entries.end(),
             [](const MaterialCallableEntry& e) {
@@ -88,7 +87,6 @@ void MaterialCallableTable::clearCustom() {
             }),
         _entries.end());
 
-    // Rebuild index
     _typeToIndex.clear();
     for (size_t i = 0; i < _entries.size(); ++i) {
         _typeToIndex[_entries[i].type_id] = i;
@@ -104,4 +102,4 @@ void MaterialCallableTable::clearAll() {
     _nextCustomTypeId = kFirstCustomTypeId;
 }
 
-} // namespace newtype::render
+}

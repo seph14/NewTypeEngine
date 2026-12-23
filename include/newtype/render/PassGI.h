@@ -14,7 +14,7 @@
 #include "newtype/util/Camera.h"
 #include "newtype/core/FrameContext.h"
 #if NT_ENABLE_SHARC
-// Phase 2 query hook: the initial shader binds the SHARC cache read-only.
+// The initial shader binds the SHARC cache read-only.
 // PassSharc.h (not Sharc.h) for the SharcParams staging type + engine key
 // alias; no cycle — PassSharc does not include PassGI.
 #include "newtype/render/PassSharc.h"
@@ -37,9 +37,7 @@ using namespace newtype::render;
 // kGiGlassInitialSamples) stay compile-time and are NOT in this struct.
 // kGiSpatialNeighborCount is the compile-time MAX (sizes the spiral offsets
 // at trace time); the runtime value lives in giSpatialNeighborCount below
-// so DXC can't statically bound the spatial-reuse loops and unroll them
-// (same fix as DI commit 29b6cda — that dropped DI spatial compile from
-// >55s to 800ms; GI was 3s for the same reason).
+// so DXC can't statically bound the spatial-reuse loops and unroll them.
 struct GIParams {
 	uint  giSpatialRadius;
 	uint  giSpatialNeighborCount;
@@ -56,13 +54,11 @@ struct GIParams {
 	float giBiasCorrectionDivergenceThresh;
 	float spatialNormalThresh;
 	float spatialDepthThresh;
-	uint  giTier3BiasCorrectionEnabled;
 	uint  giSuppressAwayFromLight;
 	float giSuppressAwayFromLightThresh;
-	// Temporal freshness gate knee (log2 radiance-ratio units); <= 0 disables.
-	// Temporal freshness knee (log2 units): full merge weight up to 2^knee
-	// prev/current radiance divergence, zero at 2^(knee+2). <= 0 disables the
-	// gate. See docs/gi_temporal_dynamic_receiver_plan.md §3.2.
+	// Temporal freshness gate knee (log2 radiance-ratio units): full merge
+	// weight up to 2^knee prev/current radiance divergence, zero at
+	// 2^(knee+2). <= 0 disables the gate.
 	float giFreshnessKnee;
 	// Stagnancy-decorrelation EMA factor for the smoothing pass
 	// (RTXDI decorrelationEmaFactor): 1 = use current raw age only,
@@ -78,9 +74,9 @@ struct GIParams {
 // recreated GI reservoir/history buffers land in recycled pooled-heap memory
 // with no zero-fill; zeroed entries read M()==0 == invalid so GI temporal /
 // spatial / shade treat them as "no history" instead of tracing degenerate
-// rays from garbage sample positions (resize-TDR root cause 2026-09-16).
+// rays from garbage sample positions.
 using ZeroGIReservoirShaderType = luisa::compute::Shader<1,
-	luisa::compute::Buffer<GIReservoir>,              // buffer to zero
+	luisa::compute::Buffer<GIReservoir>,
 	luisa::uint>;                                     // element count
 
 // GI Initial Sampling: G-Buffer -> BRDF ray -> secondary hit -> GI reservoir
@@ -90,31 +86,40 @@ using GIInitialShaderType = luisa::compute::Shader<2,
 	luisa::compute::Image<float>,                     // 1: gbuf_depth
 	luisa::compute::Image<uint>,                      // 2: gbuf_vis
 	luisa::compute::Image<float>,                     // 3: gbuf_bary_motion (reads .xy() for bary)
-	luisa::compute::Image<uint>,                      // 4: seed
-	luisa::compute::Accel,                            // 5: TLAS (secondary + shadow rays)
-	newtype::util::CameraData,                        // 6: camera
-	SceneGeometryResources,                           // 7: instance/transform/material buffers
-	luisa::compute::BindlessArray,                    // 8: vertex_bindless
-	luisa::compute::BindlessArray,                    // 9: tex_bindless (material textures)
-	LightSamplingResources,                           // 10: triangle lights + alias table + emissive counts
-	EnvLightResources,                                // 11: envmap + CDFs + rotation
-	float,                                            // 12: env_exposure
-	luisa::compute::Buffer<render::PresampledCandidate>, // 13: presample_env_tiles
-	luisa::uint,                                      // 14: presample_env_total_entries (tile_count_x * tile_count_y * 64)
-	luisa::uint,                                      // 15: cbField (checkerboard, 0=off)
-	luisa::compute::Image<float>,                     // 16: glass_throughput (RGB=attenuation, A=Fresnel)
-	// Formerly args 17/18/21 + sharcQueryOn: oneBounce, giScale,
-	// hasTransparentShadowCasters and sharcQueryOn are compile-time
-	// specialized now (baked in compileImpl; flips recompile via
-	// refreshSpecialization — see the specialization block in PassGI.cpp).
-	luisa::uint,                                      // 17: giSuppressAwayFromLight (1=suppress GI on surfaces facing away from primary light)
-	float                                           // 18: giSuppressAwayFromLightThresh (skip when dot(ns, light_dir) < thresh)
+		luisa::compute::Image<uint>,                      // 4: seed
+		luisa::uint,                                      // 5: frame_count (resolver time)
+		luisa::compute::Accel,                            // 6: TLAS (secondary + shadow rays)
+		newtype::util::CameraData,
+		luisa::compute::BindlessArray,  // engine bindless (invariant scene slots)
+		luisa::compute::Buffer<LightSampler::TriangleLight>,  // triangle lights (direct, P26b)
+		luisa::compute::Buffer<luisa::uint4>,  // instance_buffer (direct)
+		luisa::compute::Buffer<luisa::float4x4>,  // instance_transform_buffer (direct)
+		luisa::compute::Buffer<MaterialData>,  // material_buffer (direct)
+		SceneGeometryParams,  // scene scalar leaf (tex_lod_bias, by value)
+		luisa::compute::Image<float>,  // gbuf_ray_cone (RG16F cone state, direct)
+		luisa::compute::BindlessArray,                    // 9: vertex_bindless
+		luisa::compute::BindlessArray,                    // 10: tex_bindless (material textures)
+		LightSamplingParams,  // light scalar leaves (by value)
+		EnvLightParams,  // env scalar leaves (by value)
+#if GI_INITIAL_ENV_CANDIDATES
+		luisa::compute::Image<float>,  // envmap (direct)
+		float,                                            // 13: env_exposure
+		luisa::compute::Buffer<render::PresampledEnvCandidate>, // 14: presample_env_tiles (P20b)
+		luisa::uint,                                      // 15: presample_env_total_entries (tile_count_x * tile_count_y * 64)
+#endif
+		luisa::uint,                                      // 16: cbField (checkerboard, 0=off)
+		luisa::compute::Image<float>,                     // 17: glass_throughput (RGB=attenuation, A=Fresnel)
+		// oneBounce, giScale, hasTransparentShadowCasters and sharcQueryOn are
+		// compile-time specialized (baked in compileImpl; flips recompile via
+		// refreshSpecialization — see the specialization block in PassGI.cpp).
+		luisa::uint,                                      // 18: giSuppressAwayFromLight (1=suppress GI on surfaces facing away from primary light)
+		float                                           // 19: giSuppressAwayFromLightThresh (skip when dot(ns, light_dir) < thresh)
 #if NT_ENABLE_PROCEDURAL
-	,
-	luisa::compute::BindlessArray                     // 19: procedural bindless (instances, positions, indices, AABBs, normals)
+		,
+		luisa::compute::BindlessArray                     // 20: procedural bindless (instances, positions, indices, AABBs, normals)
 #endif
 #if NT_ENABLE_SHARC
-	// Phase 2 query hook: read-only cache + grid params (same staging buffer
+	// Query hook: read-only cache + grid params (same staging buffer
 	// as Update/Resolve, so query keys match) + hit/miss counter buffer
 	// (PassSharc-owned diagnostics).
 	,
@@ -134,7 +139,8 @@ using GIUpsampleShaderType = luisa::compute::Shader<2,
 	luisa::compute::Buffer<GIReservoir>,              // 0: output full-res
 	luisa::compute::Buffer<GIReservoir>,              // 1: input half-res
 	luisa::uint,                                      // 2: half_width
-	luisa::uint                                       // 3: half_height
+	luisa::uint,                                      // 3: half_height
+	luisa::uint                                       // 4: full_width (odd-width clamp)
 >;
 
 
@@ -142,22 +148,28 @@ using GIUpsampleShaderType = luisa::compute::Shader<2,
 using GITemporalReuseShaderType = luisa::compute::Shader<2,
 	luisa::compute::Buffer<GIParams>,                  // 0: gi_params (runtime-tunable)
 	luisa::compute::Buffer<GIReservoir>,              // 1: gi_reservoir_buffer (in/out)
+	luisa::compute::Buffer<GIReservoir>,              // gi_initial_snapshot (P23d: this frame's initial estimate; full-res read-only — half-res binds the working buffer)
 	luisa::compute::Buffer<GIReservoir>,              // 1: gi_reservoir_prev (previous frame, read-only)
 	luisa::compute::Image<float>,                     // 2: gbuf_depth
 	luisa::compute::Image<uint>,                      // 3: gbuf_vis
 	luisa::compute::Image<float>,                     // 4: gbuf_bary_motion (RGBA16F: RG=bary, BA=motion)
 	luisa::uint,                                      // 5: frame_count
-	newtype::util::CameraData,                        // 6: camera
-	SceneGeometryResources,                           // 7: instance/transform/material buffers
+	newtype::util::CameraData,
+	luisa::compute::BindlessArray,  // engine bindless (invariant scene slots)
+	luisa::compute::Buffer<luisa::uint4>,  // instance_buffer (direct)
+	luisa::compute::Buffer<luisa::float4x4>,  // instance_transform_buffer (direct)
+	luisa::compute::Buffer<MaterialData>,  // material_buffer (direct)
+	SceneGeometryParams,  // scene scalar leaf (tex_lod_bias, by value)
+	luisa::compute::Image<float>,  // gbuf_ray_cone (RG16F cone state, direct)
 	luisa::compute::BindlessArray,                    // 8: vertex_bindless
 	luisa::compute::BindlessArray,                    // 9: tex_bindless (material textures)
 	luisa::uint,                                      // 10: cbField (checkerboard, 0=off)
 	luisa::compute::Image<float>,                     // 11: glass_throughput
 	luisa::compute::Image<float>,                     // 12: gbuf_depth_prev (prev frame)
 	luisa::compute::Image<uint>,                      // 13: gbuf_vis_prev (prev frame)
-	luisa::compute::Image<float>,                     // 14: denoise_normal_prev (prev frame)
-	luisa::uint                                      // 15: tier3BiasCorrectionEnabled (1=Tier 3 piSum MIS, 0=legacy 1/M)
-	// Formerly arg 16: giScale is compile-time specialized (baked in
+	luisa::compute::Image<float>                      // 14: denoise_normal_prev (prev frame)
+	// tier3BiasCorrectionEnabled is compile-time specialized (P23c bake).
+	// giScale is compile-time specialized (baked in
 	// compileImpl; flips recompile via refreshSpecialization).
 #if NT_ENABLE_PROCEDURAL
 	,
@@ -176,14 +188,19 @@ using GISpatialReuseShaderType = luisa::compute::Shader<2,
 	luisa::compute::Image<float>,                     // 4: gbuf_bary_motion (reads .xy() for bary)
 	luisa::compute::Accel,                            // 5: TLAS (post-merge current→x2 visibility check)
 	luisa::uint,                                      // 6: frame_count
-	SceneGeometryResources,                           // 7: instance/transform/material buffers
+	luisa::compute::BindlessArray,  // engine bindless (invariant scene slots)
+	luisa::compute::Buffer<luisa::uint4>,  // instance_buffer (direct)
+	luisa::compute::Buffer<luisa::float4x4>,  // instance_transform_buffer (direct)
+	luisa::compute::Buffer<MaterialData>,  // material_buffer (direct)
+	SceneGeometryParams,  // scene scalar leaf (tex_lod_bias, by value)
+	luisa::compute::Image<float>,  // gbuf_ray_cone (RG16F cone state, direct)
 	luisa::compute::BindlessArray,                    // 8: vertex_bindless
 	luisa::compute::BindlessArray,                    // 9: tex_bindless (material textures)
-	newtype::util::CameraData,                        // 10: camera
+	newtype::util::CameraData,
 	luisa::uint,                                      // 11: cbField (checkerboard, 0=off)
 	luisa::compute::Image<float>,                     // 12: glass_throughput
-	luisa::compute::Image<float>,                     // 13: denoise_normal (cached world-space normals)
-	luisa::uint                                       // 14: tier3BiasCorrectionEnabled (1=Tier 3 piSum MIS, 0=legacy 1/M)
+	luisa::compute::Image<float>                      // 13: denoise_normal (cached world-space normals)
+	// tier3BiasCorrectionEnabled is compile-time specialized (P23c bake).
 #if NT_ENABLE_PROCEDURAL
 	, luisa::compute::BindlessArray                   // 15: procedural bindless
 #endif
@@ -225,8 +242,9 @@ using GISmoothStagnancyShaderType = luisa::compute::Shader<2,
 // Zero-fill for the stagnancy/firefly images (recycled-heap garbage reads
 // otherwise; same rationale as ZeroGIReservoirShaderType).
 using ZeroFloatImageShaderType = luisa::compute::Shader<2,
-    luisa::compute::Image<float>,                     // image to zero
-    luisa::uint                                       // pixel count (w*h)
+    luisa::compute::Image<float>,
+    luisa::uint,                                      // width
+    luisa::uint                                       // height
 >;
 
 //==========================================================================
@@ -266,14 +284,12 @@ public:
 	void renderTemporal(luisa::compute::CommandList& cmdlist, const FrameContext& ctx);
 	void renderBoiling(luisa::compute::CommandList& cmdlist, const FrameContext& ctx, float strength);
 	void renderSpatial(luisa::compute::CommandList& cmdlist, const FrameContext& ctx);
-	// Stagnancy smoothing (RTXDI 3.1 decorrelation support; see
-	// docs/rtxdi31_cgns_decorrelation_plan.md). Call AFTER the pre-shade
-	// reservoir flip so it reads the same final GI reservoir buffer shade
-	// reads. Rotates the ping-pong pair; stagnancyTexture() returns the
+	// Stagnancy smoothing (RTXDI 3.1 decorrelation support). Call AFTER the
+	// pre-shade reservoir flip so it reads the same final GI reservoir buffer
+	// shade reads. Rotates the ping-pong pair; stagnancyTexture() returns the
 	// freshly written slot afterwards.
 	void renderStagnancySmooth(luisa::compute::CommandList& cmdlist, const FrameContext& ctx);
 	void copyReservoirs(luisa::compute::CommandList& cmdlist);
-	void snapshotInitial(luisa::compute::CommandList& cmdlist) noexcept;
 	void renderUpsample(luisa::compute::CommandList& cmdlist, uint width, uint height);
 	// Flips the active-mode reservoir pair: the full-res _giResBuf pair in
 	// full-res mode, the half-res pair in half-res mode. Full-res mode flips
@@ -346,7 +362,7 @@ public:
 	// button values): decorrelates temporally-correlated input noise so the
 	// RR network sees fresh samples instead of ReLAX-shaped history.
 	void applyRrCompatPreset() noexcept {
-		_giDecorrelationMode = 2u;             // Stagnancy
+		_giDecorrelationMode = 2u;
 		_giDecorrelationFactor = 0.1f;
 		_giDecorrelationStagnancyExponent = 1.0f;
 		_giDecorrelationEmaFactor = 0.1f;
@@ -402,22 +418,22 @@ private:
 #endif
 
 	// --- PassDI-shared presampled env tiles (non-owning pointer, wired by Pipeline) ---
-	const luisa::compute::Buffer<render::PresampledCandidate>* _presampleEnvTilesPtr = nullptr;
+	const luisa::compute::Buffer<render::PresampledEnvCandidate>* _presampleEnvTilesPtr = nullptr;
 	uint _presampleEnvTotalEntries = 0u;
 public:
 	void set_presample_env_tiles(
-		const luisa::compute::Buffer<render::PresampledCandidate>& tiles) noexcept {
+		const luisa::compute::Buffer<render::PresampledEnvCandidate>& tiles) noexcept {
 		_presampleEnvTilesPtr = &tiles;
 		// Pre-compile wiring (Pipeline ctor) passes PassDI's not-yet-allocated
-		// pool — Buffer::size() asserts on an invalid buffer (Debug abort,
-		// crash 2026-09-19). buildScene re-wires with the real pool after
-		// PassDI::compile; the stored pointer self-heals too (PassDI move-
-		// assigns the member in place, so its address is stable).
+		// pool — Buffer::size() asserts on an invalid buffer in Debug.
+		// buildScene re-wires with the real pool after PassDI::compile; the
+		// stored pointer self-heals too (PassDI move-assigns the member in
+		// place, so its address is stable).
 		_presampleEnvTotalEntries = tiles ? static_cast<uint>(tiles.size()) : 0u;
 	}
 
 #if NT_ENABLE_SHARC
-	// --- SHARC query hook (plan §7 Phase 2) ---
+	// --- SHARC query hook ---
 	// Non-owning cache bindings (wired by Pipeline right after PassSharc's
 	// createResources) + the per-frame effective enable (Pipeline passes
 	// PassSharc's enabled() so a disabled cache never serves stale queries).
@@ -440,8 +456,7 @@ public:
 	}
 	void setSharcQueryEnabled(bool v) noexcept { _sharcQueryEnabled = v; }
 	[[nodiscard]] bool sharcQueryEnabled() const noexcept { return _sharcQueryEnabled; }
-	// (leave visibility public: the FPS-aware accessors below were public
-	// before this block and must stay that way)
+	// Leave visibility public: the FPS-aware accessors below must stay public.
 #endif
 
 	// FPS-aware accumulation: exposes state for PassDI visMaxAge coordination
@@ -493,27 +508,34 @@ private:
 	uint  _giTemporalMaxM         = 8u;
 	uint  _giSpatialMaxM          = 1024u;
 	float _giMaxRadiance          = 10.0f;
-	float _giRoughnessInvalidationThresh = 0.02f;  // Gap 1: reject temporal/spatial merges when |stored_rough - receiver_rough| exceeds thresh (0.5 = gate disabled)
+	float _giRoughnessInvalidationThresh = 0.02f;  // Reject temporal/spatial merges when |stored_rough - receiver_rough| exceeds thresh (0.5 = gate disabled)
 	float _giMatSimRoughness  = 0.25f;  // RTXDI default (relative) for material similarity
 	float _giMatSimF0         = 0.5f;  // RTXDI default (absolute luminance delta)
 	float _giMatSimAlbedo     = 0.5f;  // RTXDI default (absolute luminance delta)
 	static constexpr uint kGiGlassInitialSamples = 2u;
 	static constexpr uint kGiInitialCandidateCount    = 1u;  // NEE candidates at x2 (triangle lights, alias-table sampled)
-	static constexpr uint kGiInitialEnvCandidateCount = 0u;  // env candidates at x2 (disabled by default — open scenes produce unwanted env GI on surfaces expected dark; compile-time only, not JSON-tunable)
+// P14a (PERF-02): env candidates at x2 compile out entirely (0 by default —
+	// open scenes produce unwanted env GI on surfaces expected dark). The
+	// switch (not just the constant) retires the env_params/envmap/
+	// env_exposure/presample-tiles kernel arguments and their root slots.
+#ifndef GI_INITIAL_ENV_CANDIDATES
+#define GI_INITIAL_ENV_CANDIDATES 0
+#endif
+	static constexpr uint kGiInitialEnvCandidateCount = GI_INITIAL_ENV_CANDIDATES;
 	float _giMISRoughness          = 0.3f;   // RTXDI kMISRoughness: floor for roughened-BRDF MIS at shade (0=off)
 	bool  _deltaBranchNEEEnabled   = false;  // Shade-side delta branch: run NEE at mirror hit x2 for r<kMinRoughness metals (default OFF = current behavior)
-	bool  _giSuppressAwayFromLight = false;  // DEBUG: skip GI on surfaces facing away from the first light (leak hypothesis test)
+	bool  _giSuppressAwayFromLight = false;
 	bool  _giTier3BiasCorrectionEnabled = false;  // Tier 3 BASIC piSum MIS normalization in temporal+spatial reuse (default OFF until verified)
 	float _giBiasCorrectionDivergenceThresh = 2.0f;  // Skip Tier 3 when pdfs similar (0=always apply, try 2.0 to skip wall-to-wall diffuse)
-	float _giSuppressAwayFromLightThresh = 0.0f; // DEBUG: dot(ns, light_dir) threshold for the above (lower = stricter, catches grazing)
-	// Temporal freshness gate knee in log2 radiance-ratio units (docs/gi_temporal_dynamic_receiver_plan.md §3.2):
+	float _giSuppressAwayFromLightThresh = 0.0f;
+	// Temporal freshness gate knee in log2 radiance-ratio units:
 	// full merge weight up to 2^knee radiance divergence, zero at 2^(knee+2).
-	// 5.0 default (32x knee / 128x reject), 1.0 = old curve, <= 0 disables the gate.
+	// 5.0 default (32x knee / 128x reject), <= 0 disables the gate.
 	float _giFreshnessKnee = 5.0f;
 	// --- Stagnancy decorrelation (RTXDI 3.1 Decorrelation.hlsli adaptation) ---
 	// Mode: 0=None, 1=Uniform, 2=Stagnancy. Defaults mirror RTXDI's RR-off
 	// preset (None); the RR-style preset (Stagnancy, 0.1/1.0/0.1, firefly on)
-	// is a UI button for the future DLSS-RR hookup + experimentation.
+	// is available as a UI button.
 	uint  _giDecorrelationMode = 0u;
 	float _giDecorrelationFactor = 0.05f;
 	float _giDecorrelationStagnancyExponent = 1.5f;
@@ -540,16 +562,16 @@ private:
 
 	// --- Compile-time specialization snapshot -------------------------------
 	// oneBounce / giScale / hasTransparentShadowCasters / sharcQueryOn are
-	// baked into the kernels at compileImpl time (former UInt args). compile()
+	// baked into the kernels at compileImpl time. compile()
 	// snapshots the values it baked here; Pipeline::render() compares them
 	// against the current desired values at the DLL-reload safe point and
 	// calls recompileCallables() on a flip (same path as a callable DLL
-	// hot-reload). Bit-identical by construction: the baked constant is the
-	// exact value the removed runtime arg would have carried.
+	// hot-reload).
 	bool _transparentShadowCasters = false;
 	uint _bakedOneBounce = 0u;
 	uint _bakedGiScale = 1u;
 	uint _bakedTransparentShadowCasters = 0u;
+	uint _bakedGiTier3 = 0u;
 	uint _bakedSharcQueryOn = 0u;
 
 public:
@@ -566,12 +588,13 @@ public:
 		return _bakedOneBounce != (_giOneBounce ? 1u : 0u) ||
 		       _bakedGiScale != (_giHalfRes ? 2u : 1u) ||
 		       _bakedTransparentShadowCasters != (transparentShadowCasters ? 1u : 0u) ||
+		       _bakedGiTier3 != (_giTier3BiasCorrectionEnabled ? 1u : 0u) ||
 		       _bakedSharcQueryOn != desiredSharcQueryOn();
 	}
 };
 
-} // namespace core
-} // namespace newtype
+}
+}
 
 // Register GIParams as a LuisaCompute DSL struct - must be outside namespace
 LUISA_STRUCT(newtype::core::GIParams,
@@ -590,7 +613,6 @@ LUISA_STRUCT(newtype::core::GIParams,
 	giBiasCorrectionDivergenceThresh,
 	spatialNormalThresh,
 	spatialDepthThresh,
-	giTier3BiasCorrectionEnabled,
 	giSuppressAwayFromLight,
 	giSuppressAwayFromLightThresh,
 	giFreshnessKnee,

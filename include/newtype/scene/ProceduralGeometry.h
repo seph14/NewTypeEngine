@@ -342,6 +342,6 @@ public:
     [[nodiscard]] uint deform_count() const noexcept { return static_cast<uint>(_deformMeshes.size()); }
 };
 
-} // namespace newtype::scene
+}
 
-#endif // NT_ENABLE_PROCEDURAL
+#endif

@@ -11,22 +11,18 @@ namespace newtype::util {
 
 namespace {
 
-// Text parser shared by every entry point. `name` labels error messages.
 LutData parseCubeText(const std::string& text, const std::string& name) {
     LutData result;
     std::string line;
 
     std::istringstream lines(text);
     while (std::getline(lines, line)) {
-        // Strip leading whitespace
         auto pos = line.find_first_not_of(" \t\r\n");
         if (pos == std::string::npos) continue;
         line = line.substr(pos);
 
-        // Skip comments
         if (line[0] == '#') continue;
 
-        // Parse header keywords
         if (line.rfind("LUT_3D_SIZE", 0) == 0) {
             std::istringstream iss(line.substr(11));
             iss >> result.size;
@@ -35,7 +31,6 @@ LutData parseCubeText(const std::string& text, const std::string& name) {
             continue;
         }
         if (line.rfind("TITLE", 0) == 0) {
-            // TITLE "name" — extract quoted string
             auto q1 = line.find('"');
             auto q2 = line.rfind('"');
             if (q1 != std::string::npos && q2 > q1)
@@ -58,7 +53,6 @@ LutData parseCubeText(const std::string& text, const std::string& name) {
         }
     }
 
-    // Validate
     uint32_t expected = result.size * result.size * result.size * 3u;
     if (result.data.size() * 3 / 4 != expected)
         throw std::runtime_error(
@@ -72,7 +66,7 @@ LutData parseCubeText(const std::string& text, const std::string& name) {
     return result;
 }
 
-} // namespace
+}
 
 LutData loadCubeLut(const std::filesystem::path& path) {
     const auto name = path.string();
@@ -112,4 +106,4 @@ LutData loadResource(
     }
 }
 
-} // namespace newtype::util
+}

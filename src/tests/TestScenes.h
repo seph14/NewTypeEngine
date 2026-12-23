@@ -6,7 +6,7 @@
 // the Pipeline before Pipeline::buildScene() runs. The app picks one at
 // startup via the `--scene <name>` command-line argument:
 //
-//   NewTypeEngine.exe --scene material   material sphere grid (default)
+//   NewTypeEngine.exe --scene material   material sphere grid
 //   NewTypeEngine.exe --scene cornell    Cornell box with animated occluder
 //   NewTypeEngine.exe --scene room       full room interior (glass/metal/fabric)
 //   NewTypeEngine.exe --scene xform      transform-tree hierarchy rig
@@ -70,7 +70,7 @@ public:
     }
 
     /// External bindless slot used as the albedo of the scene's "custom"
-    /// material (video player / splash sim). Negative = load the texture file.
+    /// material (video player). Negative = load the texture file.
     void set_external_albedo_slot(int slot) { _externalAlbedoSlot = slot; }
     [[nodiscard]] int external_albedo_slot() const { return _externalAlbedoSlot; }
 
@@ -81,11 +81,12 @@ private:
 
 using ScenePtr = std::unique_ptr<TestScene>;
 
-/// Default scene when no --scene argument is given.
-inline constexpr const char* kDefaultScene = "material";
+/// Default scene when no --scene argument is given ("cornell").
+inline constexpr const char* kDefaultScene = "cornell";
 
-/// Factory for the built-in sample scenes: "cornell" | "material" | "room" | "xform" | "alias" | "hit" | "fbx" | "vat" | "tetcage".
+/// Factory for the built-in sample scenes: "cornell" | "material" | "room"
+/// | "xform" | "alias" | "hit" | "fbx" | "vat" | "tetcage".
 /// Returns nullptr for unknown names.
 ScenePtr createScene(const std::string& name);
 
-} // namespace newtype::test
+}

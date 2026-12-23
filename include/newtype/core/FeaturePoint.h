@@ -12,4 +12,4 @@ enum class FeaturePoint {
     Count
 };
 
-} // namespace newtype::core
+}

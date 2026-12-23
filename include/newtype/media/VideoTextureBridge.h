@@ -50,8 +50,7 @@ public:
 
     // Opens the shared NT handle on the Luisa D3D12 device and wraps the
     // resulting ID3D12Resource as a Luisa Image<float>. The keyed mutex is
-    // borrowed (non-owning) from the decoder — both sides use key 0 in v1
-    // (see [[Phase 4]] commentary in the implementation plan).
+    // borrowed (non-owning) from the decoder — both sides use key 0 in v1.
     bool init(luisa::compute::Device& luDevice,
               struct ID3D12Device* d3d12Device,
               void* sharedNtHandle,
@@ -82,6 +81,6 @@ private:
     bool                    _valid         = false;
 };
 
-} // namespace newtype::media
+}
 
-#endif // NT_ENABLE_MEDIA_PLAYER
+#endif

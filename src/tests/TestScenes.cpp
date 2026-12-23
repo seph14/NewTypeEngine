@@ -30,4 +30,4 @@ ScenePtr createScene(const std::string& name) {
     return nullptr;
 }
 
-} // namespace newtype::test
+}

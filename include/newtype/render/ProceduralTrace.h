@@ -76,7 +76,6 @@ struct ProcHitInfo {
 
 /// Intersect triangle mesh (VAT or deformable) with ray - single-frame active buffer.
 /// After pre-interpolation, both VAT and deform use the same code path.
-/// early_exit: if true, returns on first valid hit (for occlusion tests)
 [[nodiscard]] inline ProcHitInfo intersect_triangles(
     Var<scene::ProcInstanceData> inst,
     Float3 ray_orig,
@@ -136,7 +135,6 @@ struct ProcHitInfo {
     return result;
 }
 
-/// Intersect sphere with ray - returns hit info
 [[nodiscard]] inline ProcHitInfo intersect_sphere(
     Float3 center,
     Float radius,
@@ -165,7 +163,6 @@ struct ProcHitInfo {
     return result;
 }
 
-/// Intersect cube with ray - returns hit info
 [[nodiscard]] inline ProcHitInfo intersect_cube(
     Float3 center,
     Float half_ext,
@@ -173,7 +170,6 @@ struct ProcHitInfo {
     Float3 ray_orig,
     Float3 ray_dir) noexcept {
 
-    // Transform ray into cube's local space
     // For unit quaternions: q^-1 = conjugate(q) = (-x, -y, -z, w)
     Float3x3 inv_rot = quat_to_mat(make_float4(
         -rotation.x, -rotation.y, -rotation.z, rotation.w
@@ -181,7 +177,6 @@ struct ProcHitInfo {
     Float3 local_orig = inv_rot * (ray_orig - center);
     Float3 local_dir = inv_rot * ray_dir;
 
-    // Slab method on [-h, h]^3
     Float3 box_min = make_float3(-half_ext);
     Float3 box_max = make_float3(half_ext);
 
@@ -189,7 +184,6 @@ struct ProcHitInfo {
     Float t_max = def(1e10f);
     UInt face_min = def(0u);
 
-    // X slab
     $if(abs(local_dir.x) > 1e-8f) {
         Float inv_d = 1.0f / local_dir.x;
         Float t1 = (box_min.x - local_orig.x) * inv_d;
@@ -209,7 +203,6 @@ struct ProcHitInfo {
         };
     };
 
-    // Y slab
     $if(abs(local_dir.y) > 1e-8f) {
         Float inv_d = 1.0f / local_dir.y;
         Float t1 = (box_min.y - local_orig.y) * inv_d;
@@ -229,7 +222,6 @@ struct ProcHitInfo {
         };
     };
 
-    // Z slab
     $if(abs(local_dir.z) > 1e-8f) {
         Float inv_d = 1.0f / local_dir.z;
         Float t1 = (box_min.z - local_orig.z) * inv_d;
@@ -250,7 +242,6 @@ struct ProcHitInfo {
     };
 
     ProcHitInfo result;
-    // Branch ordering: check t_min > epsilon first (cheap, filters ray-origin hits)
     result.t = ite(t_min > 1e-4f & t_max >= t_min, t_min, 1e10f);
     result.prim = face_min;
     result.bary = make_float2(0.0f);
@@ -261,7 +252,6 @@ struct ProcHitInfo {
 // trace_closest: full traversal with procedural intersection
 //==============================================================================
 
-/// Result of a closest-hit trace.
 struct TraceResult {
     Float committed_ray_t;
     UInt  inst;
@@ -491,7 +481,6 @@ struct TraceResult {
 /// face_id: 0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z
 [[nodiscard]] inline Float3 cube_normal(UInt face_id, Float4 rotation) noexcept {
     Float3 local_n = make_float3(0.0f);
-    // Map face_id to axis
     $if(face_id == 0u) { local_n = def(luisa::make_float3(-1.0f, 0.0f, 0.0f)); }
     $elif(face_id == 1u) { local_n = def(luisa::make_float3(1.0f, 0.0f, 0.0f)); }
     $elif(face_id == 2u) { local_n = def(luisa::make_float3(0.0f, -1.0f, 0.0f)); }
@@ -501,9 +490,9 @@ struct TraceResult {
     return quat_rotate(rotation, local_n);
 }
 
-} // namespace newtype::render
+}
 
-#else // !NT_ENABLE_PROCEDURAL
+#else
 
 namespace newtype::render {
 
@@ -520,6 +509,6 @@ using namespace luisa::compute;
     return accel->intersect_any(ray, {});
 }
 
-} // namespace newtype::render
+}
 
-#endif // NT_ENABLE_PROCEDURAL
+#endif

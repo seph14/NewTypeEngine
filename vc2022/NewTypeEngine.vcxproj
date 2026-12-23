@@ -89,8 +89,10 @@
       <DataExecutionPrevention>
       </DataExecutionPrevention>
     </Link>
+    <!-- Luisa keep-list: the LC bin also ships vk/glslang/SPIRV/glfw/gui/
+         osl/coro binaries nothing here links or loads — never copy *.dll -->
     <PostBuildEvent>
-      <Command>xcopy /y "$(LuisaComputeBinDebug)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa_embed_device_lib.exe" "$(OutDir)\" &amp; xcopy /y "$(FidelityFXBin)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(DlssBin)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(SteamAudioBin)\*.dll" "$(OutDir)\"</Command>
+      <Command>xcopy /y "$(LuisaComputeBinDebug)\luisa-core.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-ast.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-dsl.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-runtime.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-xir.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-tile.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-tile-bridge-xir.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-validation-layer.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-backend-dx.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\dxcompiler.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\dxil.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\dstorage.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\dstoragecore.dll" "$(OutDir)\" &amp; xcopy /y "$(FidelityFXBin)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(DlssBin)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(SteamAudioBin)\*.dll" "$(OutDir)\"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <!-- Debug ItemDefinitionGroup -->
@@ -111,8 +113,10 @@
       <DataExecutionPrevention>
       </DataExecutionPrevention>
     </Link>
+    <!-- Luisa keep-list: the LC bin also ships vk/glslang/SPIRV/glfw/gui/
+         osl/coro binaries nothing here links or loads — never copy *.dll -->
     <PostBuildEvent>
-      <Command>xcopy /y "$(LuisaComputeBinDebug)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa_embed_device_lib.exe" "$(OutDir)\" &amp; xcopy /y "$(FidelityFXBin)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(DlssBin)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(SteamAudioBin)\*.dll" "$(OutDir)\"</Command>
+      <Command>xcopy /y "$(LuisaComputeBinDebug)\luisa-core.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-ast.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-dsl.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-runtime.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-xir.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-tile.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-tile-bridge-xir.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-validation-layer.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\luisa-backend-dx.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\dxcompiler.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\dxil.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\dstorage.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinDebug)\dstoragecore.dll" "$(OutDir)\" &amp; xcopy /y "$(FidelityFXBin)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(DlssBin)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(SteamAudioBin)\*.dll" "$(OutDir)\"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <!-- Release ItemDefinitionGroup -->
@@ -139,8 +143,10 @@
       <DataExecutionPrevention>
       </DataExecutionPrevention>
     </Link>
+    <!-- Luisa keep-list: the LC bin also ships vk/glslang/SPIRV/glfw/gui/
+         osl/coro binaries nothing here links or loads — never copy *.dll -->
     <PostBuildEvent>
-      <Command>xcopy /y "$(LuisaComputeBinRelease)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\luisa_embed_device_lib.exe" "$(OutDir)\" &amp; xcopy /y "$(FidelityFXBin)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(DlssBin)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(SteamAudioBin)\*.dll" "$(OutDir)\"</Command>
+      <Command>xcopy /y "$(LuisaComputeBinRelease)\luisa-core.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\luisa-ast.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\luisa-dsl.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\luisa-runtime.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\luisa-xir.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\luisa-tile.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\luisa-tile-bridge-xir.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\luisa-validation-layer.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\luisa-backend-dx.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\dxcompiler.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\dxil.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\dstorage.dll" "$(OutDir)\" &amp; xcopy /y "$(LuisaComputeBinRelease)\dstoragecore.dll" "$(OutDir)\" &amp; xcopy /y "$(FidelityFXBin)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(DlssBin)\*.dll" "$(OutDir)\" &amp; xcopy /y "$(SteamAudioBin)\*.dll" "$(OutDir)\"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -151,6 +157,9 @@
   <!-- Always compiled files -->
   <ItemGroup>
     <ClCompile Include="..\runtime_shaders\SimpleTestShader\SimpleTestShader.cpp" />
+    <!-- Generator object for the dll-test-shaders dogfood (H2-lite); the
+         createTest/destroyTest exports stay in the TestShader DLL project. -->
+    <ClCompile Include="..\runtime_shaders\TestShader\TestShader.cpp" />
     <ClCompile Include="..\src\NewTypeEngine.cpp" />
     <ClCompile Include="..\src\tests\HitBug.cpp" />
     <ClCompile Include="..\src\tests\TestScenes.cpp" />
@@ -192,7 +201,9 @@
     <ClCompile Include="..\src\newtype\feature\BloomFeature.cpp" />
     <ClCompile Include="..\src\newtype\feature\ChromaticAberrationFeature.cpp" />
     <ClCompile Include="..\src\newtype\feature\FxaaFeature.cpp" />
+    <ClCompile Include="..\src\newtype\feature\PresentationFeature.cpp" />
     <ClCompile Include="..\src\newtype\feature\Gizmo.cpp" />
+    <ClCompile Include="..\src\newtype\feature\Manipulator.cpp" />
     <ClCompile Include="..\src\newtype\feature\PointCloud.cpp" />
     <ClCompile Include="..\src\newtype\feature\RasterContext.cpp" />
     <ClCompile Include="..\src\newtype\feature\Trail.cpp" />
@@ -243,6 +254,8 @@
     <ClCompile Include="..\src\newtype\timeline\PathHelper.cpp" />
     <ClCompile Include="..\src\newtype\timeline\EventTrigger.cpp" />
     <ClCompile Include="..\src\newtype\timeline\Timeline.cpp" />
+    <ClCompile Include="..\src\newtype\timeline\PropertyBinding.cpp" />
+    <ClCompile Include="..\src\newtype\timeline\TimelineBinder.cpp" />
     <ClCompile Include="..\src\newtype\util\Utilities.cpp" />
   </ItemGroup>
   <!-- Runtime DLL machinery (compiled into every _DEBUG binary; the guards
@@ -259,6 +272,7 @@
     <ClInclude Include="..\include\newtype\core\DxPresent.h" />
     <ClInclude Include="..\include\newtype\core\FeatureContext.h" />
     <ClInclude Include="..\include\newtype\core\FeaturePoint.h" />
+    <ClInclude Include="..\include\newtype\core\GpuGraveyard.h" />
     <ClInclude Include="..\include\newtype\core\IFeature.h" />
     <ClInclude Include="..\include\newtype\core\LuisaGLInterop.h" />
     <ClInclude Include="..\include\newtype\core\Pipeline.h" />
@@ -268,7 +282,9 @@
     <ClInclude Include="..\include\newtype\feature\BloomFeature.h" />
     <ClInclude Include="..\include\newtype\feature\ChromaticAberrationFeature.h" />
     <ClInclude Include="..\include\newtype\feature\FxaaFeature.h" />
+    <ClInclude Include="..\include\newtype\feature\PresentationFeature.h" />
     <ClInclude Include="..\include\newtype\feature\Gizmo.h" />
+    <ClInclude Include="..\include\newtype\feature\Manipulator.h" />
     <ClInclude Include="..\include\newtype\feature\PointCloud.h" />
     <ClInclude Include="..\include\newtype\feature\RasterBase.h" />
     <ClInclude Include="..\include\newtype\feature\RasterContext.h" />
@@ -315,6 +331,7 @@
     <!--<ClInclude Include="..\include\newtype\runtime\DLLHotReload.h" />-->
     <!--<ClInclude Include="..\include\newtype\runtime\CallableDLLLoader.h" />-->
     <ClInclude Include="..\include\newtype\scene\VoxelGrid.h" />
+    <ClInclude Include="..\include\newtype\render\EngineBindlessSlots.h" />
     <ClInclude Include="..\include\newtype\util\Camera.h" />
     <ClInclude Include="..\include\newtype\util\CommandBuffer.h" />
     <ClInclude Include="..\include\newtype\util\CompileProfiler.h" />
@@ -355,7 +372,10 @@
     <ClInclude Include="..\include\newtype\timeline\PathHelper.h" />
     <ClInclude Include="..\include\newtype\timeline\EventTrigger.h" />
     <ClInclude Include="..\include\newtype\timeline\Timeline.h" />
+    <ClInclude Include="..\include\newtype\timeline\PropertyBinding.h" />
+    <ClInclude Include="..\include\newtype\timeline\TimelineBinder.h" />
     <ClInclude Include="..\runtime_shaders\SimpleTestShader\SimpleTestShader.h" />
+    <ClInclude Include="..\runtime_shaders\TestShader\TestShader.h" />
   </ItemGroup>
   <!-- Runtime machinery headers (every _DEBUG config, matching the sources) -->
   <ItemGroup Condition="'$(Configuration)'!='Release'">

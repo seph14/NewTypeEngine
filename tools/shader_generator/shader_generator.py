@@ -137,7 +137,6 @@ def inject_into_sln(sln_path: Path, project_name: str, vcxproj_rel: str, project
             old_guid_braced = "{" + old_guid + "}"
             lines = [l for l in lines if old_guid_braced not in l]
 
-    # --- Insert Project() block before "Global" ---
     global_idx = None
     for i, line in enumerate(lines):
         if line.strip() == "Global":
@@ -150,7 +149,6 @@ def inject_into_sln(sln_path: Path, project_name: str, vcxproj_rel: str, project
     lines.insert(global_idx, "EndProject")
     lines.insert(global_idx, f'Project("{project_type_guid}") = "{project_name}", "{vcxproj_rel}", "{guid_braced}"')
 
-    # --- Insert ProjectConfigurationPlatforms entries ---
     config_entries = [
         f"\t\t{guid_braced}.Debug_Runtime|x64.ActiveCfg = Debug_Runtime|x64",
         f"\t\t{guid_braced}.Debug_Runtime|x64.Build.0 = Debug_Runtime|x64",
@@ -193,7 +191,6 @@ class ShaderGenerator:
         self.registry_file = root_dir / "tools" / "shader_generator" / "shaders.json"
         self.solution_file = root_dir / "vc2022" / f"{project_name}.sln"
 
-        # Jinja2 environment
         self.env = Environment(
             loader=FileSystemLoader(self.template_dir),
             undefined=StrictUndefined,
@@ -201,7 +198,6 @@ class ShaderGenerator:
             lstrip_blocks=True
         )
 
-        # Custom filters
         self.env.filters["lower"] = lambda s: s.lower()
 
     def generate_guid(self) -> str:
@@ -211,15 +207,13 @@ class ShaderGenerator:
     def parse_kernel_params(self, params_str: str) -> List[str]:
         """Parse kernel parameter string into individual parameters."""
         if not params_str:
-            # Default parameters for a simple compute shader
             return [
                 "luisa::compute::Image<float>",   # output
                 "luisa::compute::Image<uint>",    # seed
-                "luisa::compute::Accel",          # accel
+                "luisa::compute::Accel",
                 "uint",                           # frame
             ]
 
-        # Split by comma and clean up
         params = [p.strip() for p in params_str.split(",")]
         return [p for p in params if p]
 
@@ -227,9 +221,7 @@ class ShaderGenerator:
         """Generate forward declarations for custom types in parameters."""
         declarations = []
         for param in params:
-            # Extract namespace::type from parameters
             if "::" in param and not param.startswith("luisa::"):
-                # This is a custom type, add forward declaration
                 type_name = param.split()[-1].rstrip(">")
                 namespace = "::".join(type_name.split("::")[:-1]) if "::" in type_name else ""
                 type_only = type_name.split("::")[-1]
@@ -257,7 +249,6 @@ class ShaderGenerator:
         """Add a new shader to the registry."""
         registry = self.load_registry()
 
-        # Check for duplicates
         for shader in registry["shaders"]:
             if shader["name"] == base_name:
                 print(f"Warning: Shader '{base_name}' already registered. Overwriting.")
@@ -272,7 +263,6 @@ class ShaderGenerator:
             "directory": f"runtime_shaders/{shader_name}",
         }
 
-        # Remove existing entry with same name
         registry["shaders"] = [s for s in registry["shaders"] if s["name"] != base_name]
         registry["shaders"].append(entry)
 
@@ -286,49 +276,36 @@ class ShaderGenerator:
         force: bool = False
     ) -> bool:
         """Generate a new shader project."""
-        # Normalize shader name
         input_name = name.strip().replace(" ", "_")
 
-        # Determine class name (always append "Shader" if not already present)
         if input_name.endswith("Shader"):
             class_name = input_name
         else:
             class_name = input_name + "Shader"
 
-        # Function suffix is the base name WITHOUT "Shader" suffix
-        # e.g., "PathTracerShader" -> "PathTracer"
         if class_name.endswith("Shader"):
-            function_suffix = class_name[:-6]  # Remove "Shader" (6 chars)
+            function_suffix = class_name[:-6]
         else:
             function_suffix = class_name
 
-        # Export macro is the uppercased function suffix
-        # e.g., "PathTracer" -> "PATH_TRACER"
         export_macro = function_suffix.upper()
 
-        # For file naming and directory, use the full class name
         shader_name = class_name
 
-        # Set output directory
         output_dir = self.runtime_shaders_dir / shader_name
 
-        # Check if directory exists
         if output_dir.exists() and not force:
             print(f"Error: Directory '{output_dir}' already exists.")
             print(f"Use --force to overwrite existing files.")
             return False
 
-        # Create output directory
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Parse kernel parameters
         if params is None:
             params = self.parse_kernel_params("")
 
-        # Generate forward declarations
         forward_declarations = self.generate_forward_declarations(params)
 
-        # Template context
         context = {
             "shader_name": shader_name,
             "class_name": class_name,
@@ -350,7 +327,6 @@ class ShaderGenerator:
             ],
         }
 
-        # Render and write templates
         templates = [
             ("shader.vcxproj.j2", f"{shader_name}.vcxproj"),
             ("shader.h.j2", f"{shader_name}.h"),
@@ -369,10 +345,8 @@ class ShaderGenerator:
                 f.write(rendered)
             print(f"Created: {output_path}")
 
-        # Register the shader (use function_suffix as the base name for ShaderManager)
         self.register_shader(function_suffix, class_name, export_macro, shader_name)
 
-        # Inject into solution
         project_guid = context["project_guid"]
         vcxproj_rel = f"..\\runtime_shaders\\{shader_name}\\{shader_name}.vcxproj"
         try:
@@ -381,7 +355,6 @@ class ShaderGenerator:
             print(f"  Warning: Could not update solution file: {e}")
             print(f"  Add manually: {output_dir / f'{shader_name}.vcxproj'}")
 
-        # Print usage instructions
         print(f"\n{'='*60}")
         print(f"Shader '{function_suffix}' created successfully!")
         print(f"{'='*60}")
@@ -474,7 +447,6 @@ def main() -> int:
     """Main entry point."""
     args = parse_arguments()
 
-    # Find root directory and discover solution
     root_dir = Path(__file__).resolve().parents[2]
 
     try:
@@ -495,22 +467,18 @@ def main() -> int:
 
     generator = ShaderGenerator(root_dir, project_name, engine_include_rel)
 
-    # Handle --list
     if args.list:
         generator.list_shaders()
         return 0
 
-    # Require shader_name
     if not args.shader_name:
         parser.print_help()
         return 1
 
-    # Parse kernel parameters
     params = None
     if args.params:
         params = generator.parse_kernel_params(args.params)
 
-    # Generate the shader
     success = generator.generate_shader(
         name=args.shader_name,
         params=params,

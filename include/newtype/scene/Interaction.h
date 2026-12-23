@@ -1,6 +1,3 @@
-//
-// Created by Claude on 2026/03/23.
-//
 
 #pragma once
 
@@ -115,7 +112,6 @@ public:
           _prim_area(prim_area), _back_facing(back_facing),
           _has_uv(true), _has_shading(true) {}
 
-    // Construct from ShadingAttribute
     Interaction(Shape::Handle shape, Expr<uint> inst_id,
                 Expr<uint> prim_id, const ShadingAttribute &attrib,
                 Expr<bool> back_facing) noexcept
@@ -126,7 +122,7 @@ public:
           _prim_area(attrib.g.area), _back_facing(back_facing),
           _has_uv(true), _has_shading(true) {}
 
-public: // Accessors
+public:
     [[nodiscard]] auto p() const noexcept { return _pg; }
     [[nodiscard]] auto p_shading() const noexcept { return _ps; }
     [[nodiscard]] auto ng() const noexcept { return _ng; }
@@ -141,7 +137,7 @@ public: // Accessors
     [[nodiscard]] auto back_facing() const noexcept { return _back_facing; }
     [[nodiscard]] auto &shape() const noexcept { return _shape; }
 
-public: // Ray spawning
+public:
     static constexpr auto default_t_max = std::numeric_limits<float>::max();
 
     [[nodiscard]] Var<Ray> spawn_ray(
@@ -151,9 +147,8 @@ public: // Ray spawning
     [[nodiscard]] Var<Ray> spawn_ray_to(Expr<luisa::float3> p) const noexcept;
 };
 
-} // namespace newtype::scene
+}
 
-// Disable DSL address-of operator for these types
 LUISA_DISABLE_DSL_ADDRESS_OF_OPERATOR(newtype::scene::GeometryAttribute)
 LUISA_DISABLE_DSL_ADDRESS_OF_OPERATOR(newtype::scene::ShadingAttribute)
 LUISA_DISABLE_DSL_ADDRESS_OF_OPERATOR(newtype::scene::Interaction)

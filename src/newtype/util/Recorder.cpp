@@ -54,10 +54,7 @@ const string VisualRecorder::getTimestamp() {
 }
 
 void VisualRecorder::update(ci::gl::FboRef buffer) {
-	// The full-window glReadPixels is expensive; only pay it when the data
-	// has a consumer this frame — the video encoder or a pending one-shot
-	// screenshot capture. (This used to run unconditionally every frame even
-	// when idle.)
+	
 #if NT_ENABLE_SCREENSHOT
 	const bool needCapture = mRecording || mScreenshotPending;
 #else
@@ -75,11 +72,7 @@ void VisualRecorder::update(ci::gl::FboRef buffer) {
 #if NT_ENABLE_VIDEO_RECORDER
 	if (mRecording && mRecorder) {
 		if (mFirstVideoFrame) {
-			// The gated readback no longer keeps both PBOs fresh while idle:
-			// on the first frame of a session the "other" PBO still holds
-			// data from the previous session (or is uninitialized). Pull the
-			// PBO filled above instead — blocking, but a one-shot cost on a
-			// user action (same class as the screenshot capture).
+			
 			mFirstVideoFrame = false;
 			mPbo[mIdx]->getBufferSubData(0, (size_t)mSize.x * mSize.y * 4, mSurface[mIdx]->getData());
 		} else {
@@ -113,8 +106,6 @@ void VisualRecorder::update(ci::gl::FboRef buffer) {
 }
 
 void VisualRecorder::updateDx(const luisa::compute::Image<float>& displayTarget) {
-	// Same gating as update(): the full-window download is only worth it when
-	// a consumer exists this frame (video encoder or pending screenshot).
 #if NT_ENABLE_SCREENSHOT
 	const bool needCapture = mRecording || mScreenshotPending;
 #else
@@ -212,10 +203,7 @@ ci::Surface8uRef VisualRecorder::fetchLastSurface() {
 
 #if NT_ENABLE_SCREENSHOT
 void VisualRecorder::saveScreenshot() {
-    // Deferred: update() performs the capture at the end of the next draw()
-    // (the unconditional per-frame readback it used to rely on is now gated
-    // on recording/screenshot activity). Returns immediately — safe from
-    // keyDown handlers and UI buttons alike.
+    
     mScreenshotPending = true;
     mScreenshotPath.clear();
 }
@@ -262,4 +250,4 @@ bool VisualRecorder::drawUi() {
 	return false;
 }
 
-} // namespace newtype::util
+}

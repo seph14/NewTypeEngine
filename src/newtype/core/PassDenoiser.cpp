@@ -1,6 +1,7 @@
 #include "newtype/render/PassDenoiser.h"
 #include "newtype/core/FrameContext.h"
 #include "newtype/core/Renderer.h"
+#include "newtype/core/GpuGraveyard.h"
 #include "newtype/util/Rng.h"
 #include "newtype/render/Shading.h"
 #include "cinder/Log.h"
@@ -14,6 +15,8 @@
 
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/sugar.h>
+#include <fstream>
+#include <cstdlib>
 
 namespace newtype::core {
 using namespace luisa;
@@ -32,8 +35,10 @@ void RelaxDenoiser::compile(Device& device, const SurfaceResolverPoly& resolver)
 	compileHistory(device);
 	compileAtrous(device);
 	compileAtrousSmem(device);
-	compileUtility(device);	_relaxMotionCopy = device.compile<2>(
-		[](ImageFloat raster_depth, ImageUInt gbuf_vis, ImageFloat gbuf_bary_motion) noexcept {
+	compileUtility(device);	
+	_relaxMotionCopy = device.compile<2>(
+		[](ImageFloat raster_depth, ImageUInt gbuf_vis, ImageFloat gbuf_bary_motion,
+			ImageFloat gbuf_depth, ImageFloat gbuf_prev_viewz) noexcept {
 		set_name("relax_motion_copy");
 		UInt2 coord = dispatch_id().xy();
 
@@ -41,7 +46,8 @@ void RelaxDenoiser::compile(Device& device, const SurfaceResolverPoly& resolver)
 		Bool is_point = ((vis.y >> 30u) & 1u) > 0u;
 		$if(!is_point) { $return(); };
 
-		Float packed = raster_depth.read(coord).y;
+		Float4 rd = raster_depth.read(coord);
+		Float packed = rd.y;
 		Float motion_x = 0.0f;
 		Float motion_y = 0.0f;
 		$if(packed != 0.0f) {
@@ -54,6 +60,13 @@ void RelaxDenoiser::compile(Device& device, const SurfaceResolverPoly& resolver)
 		bary.z = motion_x;
 		bary.w = motion_y;
 		gbuf_bary_motion.write(coord, bary);
+
+				// NRD 2.5D: .z carries the point's true previous-frame distance
+				// (authored by the point shaders). Trail pixels write .z = 0 and have
+				// zero MVs — for them keep the static-hypothesis depthRef, the pixel's
+				// own current viewZ (dot(z*(fwd+r*cx+u*cy), fwd) = z exactly).
+		Float pvz = ite(rd.z > 0.0f, rd.z, gbuf_depth.read(coord).x);
+		gbuf_prev_viewz.write(coord, make_float4(pvz));
 	});
 }
 
@@ -62,12 +75,12 @@ void RelaxDenoiser::recompileCallables(Device& device, const SurfaceResolverPoly
 }
 
 void RelaxDenoiser::recompileProjectionKernels(Device& device) {
-	// The projection-sensitive kernels bake _bakedProjection as a C++
-	// constant at trace time (§9 perf investigation: perspective must keep
-	// the pre-projection instruction sequence). These are the resolver-free
-	// kernels recompileCallables deliberately skips — pure functions of the
-	// baked tag, so a projection flip rebuilds exactly these. Revisited
-	// projections hit the shader disk cache.
+		// The projection-sensitive kernels bake _bakedProjection as a C++
+		// constant at trace time (perspective must keep the pre-projection
+		// instruction sequence). These are the resolver-free kernels
+		// recompileCallables deliberately skips — pure functions of the baked
+		// tag, so a projection flip rebuilds exactly these. Revisited
+		// projections hit the shader disk cache.
 	compilePrepass(device);
 	compileHitAndTemporal(device);
 	compileHistory(device);
@@ -80,6 +93,31 @@ void RelaxDenoiser::recompileProjectionKernels(Device& device) {
 //==========================================================================
 
 void RelaxDenoiser::createImages(Device& device, uint width, uint height) {
+	// Retire the previous generation (no-ops on first allocation): histories
+	// and tiles are read by the previous frame's TA/atrous dispatches.
+	for (int i = 0; i < 2; i++) {
+		GpuGraveyard::instance().retire(std::move(_relaxDiffHistory[i]));
+		GpuGraveyard::instance().retire(std::move(_relaxDiffFastHistory[i]));
+		GpuGraveyard::instance().retire(std::move(_relaxSpecHistory[i]));
+		GpuGraveyard::instance().retire(std::move(_relaxSpecFastHistory[i]));
+		GpuGraveyard::instance().retire(std::move(_relaxNormalRoughnessPrev[i]));
+		GpuGraveyard::instance().retire(std::move(_relaxViewZPrev[i]));
+		GpuGraveyard::instance().retire(std::move(_relaxHistoryLengthPrev[i]));
+		GpuGraveyard::instance().retire(std::move(_relaxSpecHitDistPrev[i]));
+		GpuGraveyard::instance().retire(std::move(_relaxDiff[i]));
+		GpuGraveyard::instance().retire(std::move(_relaxSpec[i]));
+	}
+	GpuGraveyard::instance().retire(std::move(_relaxTiles));
+	GpuGraveyard::instance().retire(std::move(_relaxDiffPrepass));
+	GpuGraveyard::instance().retire(std::move(_relaxSpecPrepass));
+	GpuGraveyard::instance().retire(std::move(_relaxVmbInfo));
+	GpuGraveyard::instance().retire(std::move(_relaxVmbInfo2));
+	GpuGraveyard::instance().retire(std::move(_relaxVmbFetchA));
+	GpuGraveyard::instance().retire(std::move(_relaxVmbFetchB));
+	GpuGraveyard::instance().retire(std::move(_relaxVmbFetchC));
+	GpuGraveyard::instance().retire(std::move(_relaxHeap));
+	GpuGraveyard::instance().retire(std::move(_relaxConstantsBuf));
+
 	for (int i = 0; i < 2; i++) {
 		_relaxDiffHistory[i]       = device.create_image<float>(PixelStorage::HALF4, width, height);
 		_relaxDiffFastHistory[i]   = device.create_image<float>(PixelStorage::HALF4, width, height);
@@ -87,10 +125,10 @@ void RelaxDenoiser::createImages(Device& device, uint width, uint height) {
 		_relaxSpecFastHistory[i]   = device.create_image<float>(PixelStorage::HALF4, width, height);
 		_relaxNormalRoughnessPrev[i] = device.create_image<float>(PixelStorage::HALF4, width, height);
 		_relaxViewZPrev[i]         = device.create_image<float>(PixelStorage::HALF1, width, height);
-		// RG16F: .x = historyLength, .y = specularHistoryConfidence. TA writes both
-		// (PassDenoiserHitAndTemporal out_HistoryLength); atrous/HistoryClamping read
-		// .y as specConf. Was HALF1 — the .y write was silently truncated to 0,
-		// pinning all specConf-driven relaxation at zero.
+				// RG16F: .x = historyLength, .y = specularHistoryConfidence. TA writes
+				// both (PassDenoiserHitAndTemporal out_HistoryLength); atrous and
+				// HistoryClamping read .y as specConf. HALF1 would silently truncate
+				// the .y write to 0.
 		_relaxHistoryLengthPrev[i] = device.create_image<float>(PixelStorage::HALF2, width, height);
 		_relaxSpecHitDistPrev[i]  = device.create_image<float>(PixelStorage::HALF1, width, height);
 
@@ -117,20 +155,18 @@ void RelaxDenoiser::createImages(Device& device, uint width, uint height) {
 		_relaxSpec[i].set_name("relax_spec" + ci::toString(i));
 	}
 
-	_relaxDiffFast      = device.create_image<float>(PixelStorage::HALF4, width, height);
-	_relaxSpecFast      = device.create_image<float>(PixelStorage::HALF4, width, height);
-	_relaxHistoryLength = device.create_image<float>(PixelStorage::HALF1, width, height);
+	_relaxDiffPrepass      = device.create_image<float>(PixelStorage::HALF4, width, height);
+	_relaxSpecPrepass      = device.create_image<float>(PixelStorage::HALF4, width, height);
 
-	// Split-kernel VMB prepass outputs (single-buffered, same-frame consumers).
-	// FLOAT4 (not HALF): prevUV_vmb/curvature feed threshold tests where fp16
-	// quantization would add gate noise on top of the compiler-hazard history;
-	// Info2.z transports the min-3x3 hitDist, which must stay fp32-exact so TA's
-	// output matches its former direct min computation bit-for-bit.
-	// FetchA/B/C are written/read only for pixels whose VMB footprint test
-	// passed (TA reads them inside its found-gate) — failed-VMB pixels carry
-	// no fetch traffic at all. FetchA/B/C are HALF4, which halves the
-	// found-pixel traffic at upstream-equivalent precision (NRD keeps these
-	// quantities in RGBA16F/R16F histories).
+		// Split-kernel VMB prepass outputs (single-buffered, same-frame consumers).
+		// FLOAT4 (not HALF): prevUV_vmb/curvature feed threshold tests where fp16
+		// quantization would add gate noise on top of the compiler-hazard history;
+		// Info2.z transports the min-3x3 hitDist and must stay fp32-exact.
+		// FetchA/B/C are written/read only for pixels whose VMB footprint test
+		// passed (TA reads them inside its found-gate) — failed-VMB pixels carry
+		// no fetch traffic at all. FetchA/B/C are HALF4, which halves the
+		// found-pixel traffic at upstream-equivalent precision (NRD keeps these
+		// quantities in RGBA16F/R16F histories).
 	constexpr PixelStorage vmbFetchStorage = PixelStorage::HALF4;
 	_relaxVmbInfo   = device.create_image<float>(PixelStorage::FLOAT4, width, height);
 	_relaxVmbInfo2  = device.create_image<float>(PixelStorage::FLOAT4, width, height);
@@ -153,8 +189,6 @@ void RelaxDenoiser::createImages(Device& device, uint width, uint height) {
 
 void RelaxDenoiser::zeroInitImages(uint width, uint height) {
 	auto& stream = Renderer::stream();
-	// Batch all clears into a single command list to amortize stream submission
-	// overhead (was 19 separate stream << dispatches).
 	auto cl = CommandList::create();
 	for (int i = 0; i < 2; i++) {
 		cl << _clearImageShader(_relaxDiffHistory[i], _relaxDiffHistory[i]).dispatch(width, height);
@@ -171,6 +205,21 @@ void RelaxDenoiser::zeroInitImages(uint width, uint height) {
 	uint tileW = (width + 15u) / 16u;
 	uint tileH = (height + 15u) / 16u;
 	cl << _clearImageShader(_relaxTiles, _relaxTiles).dispatch(tileW, tileH);
+		// Defense in depth (the pooled heap does no zero-fill — a zeroed slot
+		// turns any future unwritten pixel into a benign zero instead of heap
+		// NaN): DiffPrepass/SpecPrepass are LIVE prepass OUTPUTS now — the
+		// prepass writes every texel (rejected pixels pass through), so the
+		// clear is pure defence, not the data path. HistoryLength zero =
+		// "no history" (the reset semantic), VMB Info2.x = 0 = not-found
+		// (TA's def default), zeroed Fetch textures are never read outside
+		// the found-gate.
+	cl << _clearImageShader(_relaxDiffPrepass, _relaxDiffPrepass).dispatch(width, height);
+	cl << _clearImageShader(_relaxSpecPrepass, _relaxSpecPrepass).dispatch(width, height);
+	cl << _clearImageShader(_relaxVmbInfo, _relaxVmbInfo).dispatch(width, height);
+	cl << _clearImageShader(_relaxVmbInfo2, _relaxVmbInfo2).dispatch(width, height);
+	cl << _clearImageShader(_relaxVmbFetchA, _relaxVmbFetchA).dispatch(width, height);
+	cl << _clearImageShader(_relaxVmbFetchB, _relaxVmbFetchB).dispatch(width, height);
+	cl << _clearImageShader(_relaxVmbFetchC, _relaxVmbFetchC).dispatch(width, height);
 	stream << cl.commit() << synchronize();
 }
 
@@ -189,9 +238,8 @@ void RelaxDenoiser::release() {
 	}
 
 	_relaxTiles.release();
-	_relaxDiffFast.release();
-	_relaxSpecFast.release();
-	_relaxHistoryLength.release();
+	_relaxDiffPrepass.release();
+	_relaxSpecPrepass.release();
 	_relaxVmbInfo.release();
 	_relaxVmbInfo2.release();
 	_relaxVmbFetchA.release();
@@ -235,27 +283,26 @@ void RelaxDenoiser::_populateRelaxConstantsStruct(
 	consts.gPrevFrustumRight   = luisa::make_float4(cam.prev_right * cam.aspect * halfTan, 0.0f);
 	consts.gPrevFrustumUp      = luisa::make_float4(cam.prev_up * halfTan, 0.0f);
 	consts.gWorldToClip     = cam.view_proj;
-	// NRD frame contract: the denoiser reconstructs CAMERA-RELATIVE positions
-	// (viewZ along the current frustum basis) while these matrices are
-	// WORLD-space. The bridge is explicit in the shaders:
-	// - projecting a camera-relative point P (virtual motion, guard, Stage 2):
-	//   use (P + gCamPosCur) with the world matrices —
-	//   prevClip(W) = prev_view_proj · (X_rel + C_cur), exact for rotation AND
-	//   translation (the former composed-matrix attempt rotated the world-axes
-	//   offset X_rel by the camera basis — garbage projections, mode 15 R = 0);
-	// - reconstructing previous-frame tap positions (prev frustum basis, prev
-	//   camera at origin): add (gCamPosCur − gCameraDelta) = C_prev;
-	// - gCameraDelta stays the WORLD-axes translation C_cur − C_prev (NRD's
-	//   semantic), used for the depth reference and the tap position.
+		// NRD frame contract: the denoiser reconstructs CAMERA-RELATIVE positions
+		// (viewZ along the current frustum basis) while these matrices are
+		// WORLD-space. The bridge is explicit in the shaders:
+		// - projecting a camera-relative point P (virtual motion, guard, Stage 2):
+		//   use (P + gCamPosCur) with the world matrices —
+		//   prevClip(W) = prev_view_proj · (X_rel + C_cur), exact for rotation AND
+		//   translation;
+		// - reconstructing previous-frame tap positions (prev frustum basis, prev
+		//   camera at origin): add (gCamPosCur − gCameraDelta) = C_prev;
+		// - gCameraDelta stays the WORLD-axes translation C_cur − C_prev (NRD's
+		//   semantic), used for the depth reference and the tap position.
 	consts.gWorldToClipPrev = cam.prev_view_proj;
 	consts.gCameraDelta = luisa::make_float4(cam.position - cam.prev_position, 0.0f);
 	consts.gCamPosCur = luisa::make_float4(cam.position, 0.0f);
-	// Normals are stored in WORLD axes (denoiseNormal / history), and NRD's
-	// camera-relative world keeps the app-world AXES between frames (only the
-	// origin moves) — gWorldPrevToWorld exists for animated objects and is
-	// identity for static scenes (NRD sample passes identity). The former
-	// B_curᵀ·B_prev camera rotation wrongly rotated world-space prev normals in
-	// the VMB normal gates by the full per-frame camera rotation.
+		// Normals are stored in WORLD axes (denoiseNormal / history), and NRD's
+		// camera-relative world keeps the app-world AXES between frames (only the
+		// origin moves) — gWorldPrevToWorld exists for animated objects and is
+		// identity for static scenes (NRD sample passes identity). A camera-axes
+		// rotation here would wrongly rotate world-space prev normals in the VMB
+		// normal gates by the full per-frame camera rotation.
 	consts.gWorldPrevToWorld = luisa::float4x4(
 		luisa::make_float4(1.f, 0.f, 0.f, 0.f), luisa::make_float4(0.f, 1.f, 0.f, 0.f),
 		luisa::make_float4(0.f, 0.f, 1.f, 0.f), luisa::make_float4(0.f, 0.f, 0.f, 1.f));
@@ -305,7 +352,6 @@ void RelaxDenoiser::_populateRelaxConstantsStruct(
 	consts.gConfidenceDrivenRelaxationMultiplier = _relaxSettings.confidenceDrivenRelaxationMultiplier;
 	consts.gConfidenceDrivenLuminanceEdgeStoppingRelaxation = _relaxSettings.confidenceDrivenLuminanceEdgeStoppingRelaxation;
 	consts.gConfidenceDrivenNormalEdgeStoppingRelaxation = _relaxSettings.confidenceDrivenNormalEdgeStoppingRelaxation;
-	consts.gMinSpecHitDistForVirtualMotion       = 0.1f;
 	// NRD NRD_MAX_ALLOWED_VIRTUAL_MOTION_ACCELERATION (Common.hlsli:55) = 5.0
 	// ("keep relatively high to avoid ruining concave mirrors (was 15)").
 	consts.gMaxAllowedVirtualMotionAcceleration   = 5.0f;
@@ -325,12 +371,12 @@ void RelaxDenoiser::_populateRelaxConstantsStruct(
 	consts.gOrthoMode    = 0.0f;
 	consts.gFramerateScale = 60.0f * dt;
 
-	// --- Non-perspective projection state (§5.4): raw bases + per-type params.
-	// Rides ELEMENT 1 of _relaxConstantsBuf through aliased members (§9 perf
-	// fix — see PassDenoiser.h). The unproject factor for the point-origin projections is
-	// the per-projection angular pixel size (max of the horizontal/vertical
-	// extents) — a constant per frame, unlike the fov-derived perspective
-	// value; it overwrites the existing gUnproject member (no size change). ---
+		// --- Non-perspective projection state: raw bases + per-type params.
+		// Rides ELEMENT 1 of _relaxConstantsBuf through aliased members (see
+		// PassDenoiser.h). The unproject factor for the point-origin projections
+		// is the per-projection angular pixel size (max of the horizontal/vertical
+		// extents) — a constant per frame, unlike the fov-derived perspective
+		// value; it overwrites the existing gUnproject member (no size change). ---
 	const float fisheyeHalfFovRad = glm::radians(cam.fisheye_fov) * 0.5f;
 	_relaxPanoConstsCpu = render::RelaxConstants{};
 	_relaxPanoConstsCpu.gFrustumRight  = luisa::make_float4(cam.right, 0.0f);
@@ -367,7 +413,6 @@ void RelaxDenoiser::_populateRelaxConstantsStruct(
 	consts.gDiffAlphaFastSteady = 1.0f - expf(-dt / diffTauFast);
 	consts.gSpecAlphaSteady     = 1.0f - expf(-dt / specTauSlow);
 	consts.gSpecAlphaFastSteady = 1.0f - expf(-dt / specTauFast);
-	consts.gAntilagYoungHistoryScale = _relaxSettings.antilagYoungHistoryScale;
 	consts.gFrameIndex   = frameCount;
 	consts.gResetHistory = (_relaxFrameIdx == 0 || accumReset) ? 1u : 0u;
 	consts.gDiffCheckerboard    = cbField;
@@ -405,11 +450,10 @@ void RelaxDenoiser::_populateRelaxConstants(
 	// must outlive CommandList submission.
 	_relaxConstantsCpu = render::RelaxConstants{};
 	_populateRelaxConstantsStruct(_relaxConstantsCpu, cam, width, height, frameCount, cbField, accumReset, dt);
-	// Two-element upload: [0] = denoiser constants, [1] = pano state (§9
-	// perf fix — the pano kernels read element 1 through aliased members;
-	// perspective kernels never touch it, and their shader hashes stay
-	// identical to the pre-projection build). The member array outlives
-	// CommandList submission.
+		// Two-element upload: [0] = denoiser constants, [1] = pano state — the
+		// pano kernels read element 1 through aliased members; perspective
+		// kernels never touch it, and their shader hashes stay identical to the
+		// pre-projection build. The member array outlives CommandList submission.
 	_relaxConstantsUpload[0] = _relaxConstantsCpu;
 	_relaxConstantsUpload[1] = _relaxPanoConstsCpu;
 	cmdlist << _relaxConstantsBuf.copy_from(&_relaxConstantsUpload[0]);
@@ -439,12 +483,17 @@ void RelaxDenoiser::renderPrefilter(CommandList& cmdlist, const FrameContext& ct
 	cmdlist << _denoisePreFilterShader(
 			ctx.denoiseAlbedo, ctx.denoiseSpecFactor, ctx.denoiseNormal,
 			ctx.gbufDepth, ctx.gbufVis, ctx.gbufBaryMotion, _relaxTiles,
-			ctx.camera, ctx.geometry.instance_buffer(),
-			ctx.geometry.instance_transform_buffer(),
-			ctx.materialPool.buffer(), ctx.geometry.vertex_bindless(),
+		ctx.camera,
+		ctx.geometry.instance_buffer(), ctx.geometry.instance_transform_buffer(), ctx.materialPool.buffer(),
+			ctx.geometry.vertex_bindless(),
 			ctx.materialPool.textures()
 #if NT_ENABLE_PROCEDURAL
 			, *ctx.procBindless
+#endif
+		
+#if NT_ENABLE_RAYCONES
+			, ctx.gbufRayCone
+			, ctx.texLodBias
 #endif
 		).dispatch(ctx.width, ctx.height);
 }
@@ -457,12 +506,12 @@ bool RelaxDenoiser::render(Stream& stream, const FrameContext& ctx,
                             const Image<float>& renderTarget, bool debugTagNone,
                             const Image<float>* rasterDepth) {
 	if (!_enabled) return false;
-	// Projection gate: the point-origin projections (equirect / cylindrical /
-	// fisheye) run the analytic reconstruction paths added in Phase 2
-	// (eval_point_origin_direction + analytic reprojection + u-wrap). The room
-	// rig (4) still needs per-face frustum constants — denoising it stays
-	// deferred to the per-face dispatch evaluation (report §5.2); offline
-	// progressive accumulation remains its export path.
+		// Projection gate: the point-origin projections (equirect / cylindrical /
+		// fisheye) run the analytic reconstruction paths
+		// (eval_point_origin_direction + analytic reprojection + u-wrap). The
+		// room rig (4) still needs per-face frustum constants — denoising it
+		// stays deferred; offline progressive accumulation remains its export
+		// path.
 	if (ctx.camera.projection == static_cast<uint32_t>(util::CameraProjection::RoomRig)) {
 		static bool sWarnedRig = false;
 		if (!sWarnedRig) {
@@ -476,7 +525,9 @@ bool RelaxDenoiser::render(Stream& stream, const FrameContext& ctx,
 	_frameCount = ctx.frameCount;
 	_width = ctx.width;
 	_height = ctx.height;
-	_accumReset = ctx.accumReset;
+	// Single-bit derivation of the tiered mask (this bool member and the
+	// _populateRelaxConstants parameters stay bool — they feed gResetHistory).
+	_accumReset = hasTier(ctx.accumResetMask, AccumReset::Denoiser);
 
 	auto& profiler = util::Profiler::instance();
 	const auto& envmap = ctx.lightSampler.envmap_image();
@@ -496,9 +547,9 @@ bool RelaxDenoiser::render(Stream& stream, const FrameContext& ctx,
 		return true;
 	}
 	if (_relaxHistClampDebugViz == 21) {
-		// Raw specular hit-distance field (pre-denoiser, pre-PrePass). The RGB
-		// can be clean while .w churns — this is the field TA steers the
-		// virtual-motion ray with (report §12 R2).
+				// Raw specular hit-distance field (pre-denoiser, pre-PrePass). The RGB
+				// can be clean while .w churns — this is the field TA steers the
+				// virtual-motion ray with.
 		stream << _relaxRawHitDistViz(renderTarget, ctx.specularBuffer)
 			.dispatch(_width, _height);
 		return true;
@@ -508,46 +559,57 @@ bool RelaxDenoiser::render(Stream& stream, const FrameContext& ctx,
 	uint prevIdx = _relaxFrameIdx & 1u;
 	uint curIdx  = 1u - prevIdx;
 
-	// Batch: constants upload + classify + prepass (NRD order) + temporal
-	// accumulation + history fix + history clamping. The constants
-	// upload used to be its own stream submission before the setup batch —
-	// folding it in front of its first reader saves one submission per frame
-	// (each stream << costs a CommandAllocator with pre-allocated GPU
-	// buffers). Noisy inputs are read straight from shade's clamped accum/spec
-	// buffers — the clamp-blit conversion passes were folded into the shade
-	// writes. The former 3x3 hit-dist smoothing pass was removed (RC2): NRD's
-	// reconstruction pass is zero-fill and OFF by default; TA consumes the
-	// PrePass stochastic-min .w directly.
+	// P36c (PERF-09): one list from ReLAX setup through atrous+compose when no
+	// debug view is shown — the setup batch's flush existed only to order the
+	// histClampDebugViz == 10 blit. The shared batch below flushes there only
+	// in that mode (PassBatch::flush re-emplaces, so it keeps serving both
+	// scopes) and commits everything at the atrous-region flush.
+#if NT_DEBUG_VIZ
+	bool taDebugViz = _relaxHistClampDebugViz == 10;
+#else
+	constexpr bool taDebugViz = false;
+#endif
+	util::PassBatch hoistBatch{stream};
+		// Passes run in NRD order; NRD's reconstruction pass is zero-fill and
+		// OFF by default — TA consumes the PrePass stochastic-min .w directly.
 	{
 		util::CpuScopedTimer _cpu_ReLAX_setup("ReLAX/setup");
-		auto cl = CommandList::create();
-		_populateRelaxConstants(cl, ctx.camera, _width, _height, _frameCount, ctx.cbField, _accumReset, ctx.deltaTime);
+		util::PassBatch& batch = hoistBatch;
+		_populateRelaxConstants(batch.cl(), ctx.camera, _width, _height, _frameCount, ctx.cbField, _accumReset, ctx.deltaTime);
 		// ClassifyTiles normally runs with the prefilter batch (Pass 1.6,
 		// renderClassifyTiles) so prefilter's sky gate sees this frame's
 		// tiles. Re-dispatch here only when that batch was skipped (debug-viz
 		// early returns) — the prepass below is the first tile consumer.
 		if (!_tilesClassifiedThisFrame) {
-			profiler.set_pass("ReLAX/classify");
-			cl << _relaxClassifyTiles(_relaxTiles, ctx.gbufDepth,
+			batch.pass("ReLAX/classify");
+			batch.cl() << _relaxClassifyTiles(_relaxTiles, ctx.gbufDepth,
 					_relaxSettings.denoisingRange)
 				.dispatch(((_width + 15u) / 16u) * 8u, ((_height + 15u) / 16u) * 4u);
 		}
 		_tilesClassifiedThisFrame = false;
-		profiler.set_pass("ReLAX/prepass");
-		cl << _relaxPrepass(_relaxConstantsBuf, ctx.accumBuffer, ctx.specularBuffer,
+		batch.pass("ReLAX/prepass");
+		// Out-of-place prepass: reads the RAW noisy input, writes the filtered
+		// result to _relaxDiffPrepass/_relaxSpecPrepass. ctx.accumBuffer /
+		// ctx.specularBuffer stay RAW for the pre-prepass consumers (debug
+		// composites, feature resolves); everything downstream that wants the
+		// filtered input binds the prepass outputs.
+		batch.cl() << _relaxPrepass(_relaxConstantsBuf, ctx.accumBuffer, ctx.specularBuffer,
+				_relaxDiffPrepass, _relaxSpecPrepass,
 				ctx.denoiseNormal, ctx.gbufDepth, _relaxTiles).dispatch(_width, _height);
 		if (rasterDepth) {
-			cl << _relaxMotionCopy(*rasterDepth, ctx.gbufVis, ctx.gbufBaryMotion)
+			batch.pass("ReLAX/motionCopy");
+			batch.cl() << _relaxMotionCopy(*rasterDepth, ctx.gbufVis, ctx.gbufBaryMotion,
+					ctx.gbufDepth, ctx.gbufPrevViewZ)
 				.dispatch(_width, _height);
 		}
 
-		// Split-kernel specular VMB prepass (e55): produces the virtual-motion
-		// fetch/state that TA consumes as textures. Same bindings as the TA
-		// spec channels (prev-frame histories + this frame's filtered input);
-		// tiles give it the same sky-tile early-out TA has.
-		profiler.set_pass("ReLAX/VmbPrepass");
-		cl << _relaxSpecVmbPrepass(_relaxConstantsBuf,
-				ctx.gbufDepth, ctx.denoiseNormal, ctx.gbufBaryMotion, ctx.specularBuffer,
+				// Split-kernel specular VMB prepass: produces the virtual-motion
+				// fetch/state that TA consumes as textures. Same bindings as the TA
+				// spec channels (prev-frame histories + this frame's filtered input);
+				// tiles give it the same sky-tile early-out TA has.
+		batch.pass("ReLAX/VmbPrepass");
+		batch.cl() << _relaxSpecVmbPrepass(_relaxConstantsBuf,
+				ctx.gbufDepth, ctx.denoiseNormal, ctx.gbufBaryMotion, ctx.gbufPrevViewZ, _relaxSpecPrepass,
 				_relaxSpecHistory[prevIdx], _relaxSpecFastHistory[prevIdx],
 				_relaxSpecHitDistPrev[prevIdx], _relaxNormalRoughnessPrev[prevIdx],
 				_relaxViewZPrev[prevIdx], _relaxTiles,
@@ -557,17 +619,17 @@ bool RelaxDenoiser::render(Stream& stream, const FrameContext& ctx,
 
 		{
 			util::CpuScopedTimer _cpu_ReLAX_TA_Clamp("ReLAX/TA+Clamp");
-			profiler.set_pass("ReLAX/temporal");
-			cl << _relaxTemporalAccumulation(
-				_relaxConstantsBuf, ctx.gbufDepth, ctx.denoiseNormal, ctx.accumBuffer,
-				ctx.gbufBaryMotion, ctx.gbufVis,
+			batch.pass("ReLAX/temporal");
+			batch.cl() << _relaxTemporalAccumulation(
+				_relaxConstantsBuf, ctx.gbufDepth, ctx.denoiseNormal, _relaxDiffPrepass,
+				ctx.gbufBaryMotion, ctx.gbufPrevViewZ, ctx.gbufVis,
 				_relaxDiffHistory[curIdx], _relaxDiffFastHistory[curIdx],
 				_relaxHistoryLengthPrev[curIdx], _relaxNormalRoughnessPrev[curIdx],
 				_relaxViewZPrev[curIdx], _relaxTiles,
 				_relaxViewZPrev[prevIdx], _relaxNormalRoughnessPrev[prevIdx],
 				_relaxDiffHistory[prevIdx], _relaxDiffFastHistory[prevIdx],
 				_relaxHistoryLengthPrev[prevIdx],
-				ctx.specularBuffer, _relaxSpecHistory[curIdx], _relaxSpecFastHistory[curIdx],
+				_relaxSpecPrepass, _relaxSpecHistory[curIdx], _relaxSpecFastHistory[curIdx],
 				_relaxSpecHistory[prevIdx], _relaxSpecFastHistory[prevIdx],
 				_relaxViewZPrev[prevIdx], _relaxSpecHitDistPrev[prevIdx],
 				_relaxSpecHitDistPrev[curIdx],
@@ -575,8 +637,8 @@ bool RelaxDenoiser::render(Stream& stream, const FrameContext& ctx,
 				_relaxVmbFetchA, _relaxVmbFetchB, _relaxVmbFetchC
 			).dispatch(_width, _height);
 
-			profiler.set_pass("ReLAX/HistoryFix");
-			cl << _relaxHistoryFix(_relaxConstantsBuf,
+			batch.pass("ReLAX/HistoryFix");
+			batch.cl() << _relaxHistoryFix(_relaxConstantsBuf,
 				_relaxDiffHistory[curIdx], _relaxDiffFastHistory[curIdx],
 				_relaxHistoryLengthPrev[curIdx], _relaxNormalRoughnessPrev[curIdx],
 				_relaxViewZPrev[curIdx], _relaxTiles,
@@ -586,24 +648,25 @@ bool RelaxDenoiser::render(Stream& stream, const FrameContext& ctx,
 #if NT_DEBUG_VIZ
 			if (_relaxDebugStage == 0 || _relaxDebugStage >= 3) {
 #endif
-				profiler.set_pass("ReLAX/HistoryClamp");
-				cl << _relaxHistoryClamping(_relaxConstantsBuf,
+				batch.pass("ReLAX/HistoryClamp");
+				batch.cl() << _relaxHistoryClamping(_relaxConstantsBuf,
 					_relaxDiffHistory[curIdx], _relaxDiffFastHistory[curIdx],
-					_relaxHistoryLengthPrev[curIdx], ctx.accumBuffer,
+					_relaxHistoryLengthPrev[curIdx], _relaxDiffPrepass,
 					_relaxViewZPrev[curIdx], _relaxTiles,
 					_relaxSpecHistory[curIdx], _relaxSpecFastHistory[curIdx],
-					ctx.specularBuffer
+					_relaxSpecPrepass
 				).dispatch(_width, _height);
 #if NT_DEBUG_VIZ
 			}
 #endif
 
-			stream << cl.commit();
+			if (taDebugViz) {
+				batch.flush();  // P36c: only the viz-10 blit needs the setup committed
+			}
 		}
 	}
 
 #if NT_DEBUG_VIZ
-	bool taDebugViz = _relaxHistClampDebugViz == 10;
 	if (taDebugViz) {
 		stream << _debugTaBlitShader(renderTarget, _relaxDiffHistory[curIdx],
 				ctx.gbufDepth, envmap, ctx.camera, env_width, env_height,
@@ -620,26 +683,26 @@ bool RelaxDenoiser::render(Stream& stream, const FrameContext& ctx,
 		// same-CL UAV barriers order the write→read between slot 0 writes here
 		// and slot 0 reads in atrous iteration 0. Saves one stream submission.
 		uint atrousStartIdx = 0u;
-		auto cl = CommandList::create();
+		util::PassBatch& batch = hoistBatch;
 		if (_relaxSettings.enableAntiFirefly) {
 			util::CpuScopedTimer _cpu_ReLAX_antifirefly("ReLAX/antifirefly");
-			profiler.set_pass("ReLAX/antifirefly");
-			cl << _relaxAntiFirefly(_relaxConstantsBuf,
+			batch.pass("ReLAX/antifirefly");
+			batch.cl() << _relaxAntiFirefly(_relaxConstantsBuf,
 					_relaxDiff[0], _relaxDiffHistory[curIdx], _relaxTiles,
 					_relaxSpec[0], _relaxSpecHistory[curIdx], _relaxTiles,
 					_relaxNormalRoughnessPrev[curIdx])
 				.dispatch(_width, _height);
 		} else {
 			util::CpuScopedTimer _cpu_ReLAX_histbld("ReLAX/histbld");
-			profiler.set_pass("ReLAX/histbld diff");
-			cl << _relaxDiffHistory[curIdx].copy_to(_relaxDiff[0]);
-			profiler.set_pass("ReLAX/histbld spec");
-			cl << _relaxSpecHistory[curIdx].copy_to(_relaxSpec[0]);
+			batch.pass("ReLAX/histbld diff");
+			batch.cl() << _relaxDiffHistory[curIdx].copy_to(_relaxDiff[0]);
+			batch.pass("ReLAX/histbld spec");
+			batch.cl() << _relaxSpecHistory[curIdx].copy_to(_relaxSpec[0]);
 		}
 
 #if NT_DEBUG_VIZ
 		if (_relaxHistClampDebugViz == 11) {
-			stream << cl.commit();
+			batch.flush();
 			stream << _compositeBlitShader(renderTarget, _relaxDiff[0], ctx.gbufDepth,
 					envmap, ctx.camera, env_width, env_height,
 				env_rotation, env_exposure,
@@ -653,7 +716,7 @@ bool RelaxDenoiser::render(Stream& stream, const FrameContext& ctx,
 #if NT_DEBUG_VIZ
 		if (_relaxHistClampDebugViz == 12) {
 			uint afIdx = atrousStartIdx;
-			stream << cl.commit();
+			batch.flush();
 			stream << _compositeBlitShader(renderTarget, _relaxDiff[afIdx], ctx.gbufDepth,
 					envmap, ctx.camera, env_width, env_height,
 				env_rotation, env_exposure,
@@ -673,7 +736,7 @@ bool RelaxDenoiser::render(Stream& stream, const FrameContext& ctx,
 		uint atrousIter = _relaxSettings.atrousIterationNum;
 		{
 			util::CpuScopedTimer _cpu_ReLAX_atrous("ReLAX/atrous");
-			profiler.set_pass("ReLAX/atrous");
+			batch.pass("ReLAX/atrous");
 			for (uint pass = 0; pass < atrousIter; pass++) {
 				uint stepSize = 1u << pass;
 				uint readIdx  = (pass + atrousStartIdx) & 1u;
@@ -692,7 +755,7 @@ bool RelaxDenoiser::render(Stream& stream, const FrameContext& ctx,
 					ctx.camera.projection == static_cast<uint32_t>(util::CameraProjection::Cylindrical);
 				auto& atrousShader =
 					(stepSize <= 2u && !wrapUProjection) ? _relaxAtrousSmem : _relaxAtrous;
-				cl << atrousShader(_relaxConstantsBuf,
+				batch.cl() << atrousShader(_relaxConstantsBuf,
 						_relaxDiff[writeIdx], _relaxDiff[readIdx],
 						_relaxNormalRoughnessPrev[curIdx], _relaxViewZPrev[curIdx],
 						_relaxHistoryLengthPrev[curIdx], stepSize, isLastPass, _relaxTiles,
@@ -701,37 +764,70 @@ bool RelaxDenoiser::render(Stream& stream, const FrameContext& ctx,
 			}
 		}
 
-		// Composite rides the same CommandList as the atrous iterations —
-		// same-stream FIFO + automatic UAV barriers order it behind the last
-		// atrous write (was a separate stream submission).
+				// Composite rides the same CommandList as the atrous iterations —
+				// same-stream FIFO + automatic UAV barriers order it behind the last
+				// atrous write.
 		uint atrousResultIdx = (atrousIter + atrousStartIdx) & 1u;
 #if NT_DEBUG_VIZ
 		if (_relaxHistClampDebugViz >= 13 && _relaxHistClampDebugViz <= 40) {
-			// Spec-temporal viz modes: blit the RAW TA output (_relaxSpecHistory
-			// is where TA writes the viz encoding). The former wiring blitted
-			// _relaxSpec[atrousResultIdx] — five atrous blur iterations smeared
-			// the debug channels (ramps smoothed, markers dissolved), making
-			// every 13/14/15 capture approximate. The new blit also paints the
-			// build-epoch marker (top-left corner) on the FINAL framebuffer,
-			// where no early-out or blur can bury it.
-			// (Range extended to 19 for modes 16-18: outside it the probe
-			// encodings fell through to the scene composite and every decode
-			// of them was garbage.)
-			cl << _relaxSpecVizBlit(renderTarget, _relaxSpecHistory[curIdx])
+						// Spec-temporal viz modes: blit the RAW TA output (_relaxSpecHistory
+						// is where TA writes the viz encoding). The blit also paints the
+						// build-epoch marker (top-left corner) on the FINAL framebuffer,
+						// where no early-out or blur can bury it. The range covers modes
+						// 16-18; outside it the probe encodings fall through to the scene
+						// composite and every decode of them is garbage.
+			batch.cl() << _relaxSpecVizBlit(renderTarget, _relaxSpecHistory[curIdx])
 				.dispatch(_width, _height);
 		} else
 #endif
 		if (debugTagNone) {
 			util::CpuScopedTimer _cpu_ReLAX_compose("ReLAX/compose");
-			profiler.set_pass("ReLAX/compose");
-			cl << _compositeBlitShader(renderTarget, _relaxDiff[atrousResultIdx],
+			batch.pass("ReLAX/compose");
+			batch.cl() << _compositeBlitShader(renderTarget, _relaxDiff[atrousResultIdx],
 					ctx.gbufDepth, envmap, ctx.camera, env_width, env_height,
 				env_rotation, env_exposure,
 				ctx.denoiseAlbedo, ctx.denoiseSpecFactor, _relaxSpec[atrousResultIdx],
 				ctx.solidBgEnabled ? 1u : 0u, ctx.solidBgColor)
 				.dispatch(_width, _height);
 		}
-		stream << cl.commit();
+		batch.flush();
+	}
+
+		// Debug diagnostics: raw-dump the ReLAX chain state at a settled frame
+		// when NT_DUMP_RELAX=<prefix> is set. One-shot.
+	if (const char* _dp = std::getenv("NT_DUMP_RELAX")) {
+		static bool _dumped = false;
+		if (!_dumped && ctx.frameCount >= 25) {
+			_dumped = true;
+			Renderer::stream() << luisa::compute::synchronize();
+			auto dumpRaw = [&](const char* name, const Image<float>& img, size_t bpp) {
+				luisa::vector<uint8_t> host((size_t)_width * _height * bpp);
+				Renderer::stream() << img.copy_to(luisa::span<uint8_t>{host.data(), host.size()});
+				Renderer::stream() << luisa::compute::synchronize();
+				std::string p = std::string(_dp) + "_" + name + ".bin";
+				std::ofstream f(p, std::ios::binary);
+				f.write(reinterpret_cast<const char*>(host.data()), host.size());
+				CI_LOG_I("NT_DUMP_RELAX wrote " << p);
+			};
+			dumpRaw("diff0", _relaxDiff[0], 8);            // post-antifirefly / post-atrous slot
+			dumpRaw("diff1", _relaxDiff[1], 8);
+			dumpRaw("diffhist", _relaxDiffHistory[curIdx], 8);
+			dumpRaw("norh", _relaxNormalRoughnessPrev[curIdx], 8); // TA out NR (matID/roughness)
+			dumpRaw("dnnorm", ctx.denoiseNormal, 8);
+			dumpRaw("histlen", _relaxHistoryLengthPrev[curIdx], 4); // HALF2=4B/px
+			dumpRaw("viewz", _relaxViewZPrev[curIdx], 2);
+			dumpRaw("gbufdepth", ctx.gbufDepth, 4);
+			dumpRaw("rendertarget", renderTarget, 8);
+			{
+				uint tW = (_width + 15u) / 16u, tH = (_height + 15u) / 16u;
+				luisa::vector<uint8_t> host((size_t)tW * tH * 2);
+				Renderer::stream() << _relaxTiles.copy_to(luisa::span<uint8_t>{host.data(), host.size()});
+				Renderer::stream() << luisa::compute::synchronize();
+				std::ofstream f(std::string(_dp) + "_tiles.bin", std::ios::binary);
+				f.write(reinterpret_cast<const char*>(host.data()), host.size());
+				CI_LOG_I("NT_DUMP_RELAX wrote " << std::string(_dp) << "_tiles.bin");
+			}
+		}
 	}
 	return true;
 }
@@ -769,29 +865,6 @@ void RelaxDenoiser::drawUi() {
 			if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("Higher = more blur across depth edges. Lower = sharper depth separation (more noise).");
 			ImGui::SliderInt("Atrous Iterations", reinterpret_cast<int*>(&_relaxSettings.atrousIterationNum), 0, 8);
 			if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("Higher = wider blur reach (smoother, slower). Lower = tighter blur (more noise).");
-			ImGui::SliderFloat("Anti-lag Amount", &_relaxSettings.antilagAccelerationAmount, 0.0f, 1.0f);
-			if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("Higher = faster reaction to lighting changes (less lag, more noise). Lower = more stable.");
-			ImGui::SliderFloat("Antilag History Scale", &_relaxSettings.antilagYoungHistoryScale, 0.0f, 5.0f);
-			if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("Higher = stronger anti-lag on young histories (faster settle, possible flicker). Lower = calmer post-reset.");
-			ImGui::SliderFloat("Antilag Temporal Sigma", &_relaxSettings.antilagTemporalSigmaScale, 0.0f, 2.0f);
-			if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("Higher = fewer history resets (more lag, more stable). Lower = more resets (faster reaction, possible flicker).");
-			if (ImGui::CollapsingHeader("Disocclusion / Anti-lag Advanced")) {
-				ImGui::SliderFloat("Antilag Reset Amount", &_relaxSettings.antilagResetAmount, 0.0f, 1.0f);
-				if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("How much history to reset when divergence detected. Higher = faster kill of disocclusion bright bias (more flicker). NRD default 0.5.");
-				ImGui::SliderFloat("Antilag Spatial Sigma", &_relaxSettings.antilagSpatialSigmaScale, 0.5f, 8.0f);
-				if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("Spatial smoothness during anti-lag reset. Lower = sharper (less bleed, noisier). NRD default 4.5; lower to ~2.5 if bright bleeds across edges.");
-				ImGui::SliderInt("History Fix Frame Num", reinterpret_cast<int*>(&_relaxSettings.historyFixFrameNum), 0, 10);
-				if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("Frames after disocclusion during which neighbor-fill runs. Higher = more frames of fill (slower re-converge but stable). NRD default 3.");
-				ImGui::SliderFloat("History Fix Pixel Stride", &_relaxSettings.historyFixBasePixelStride, 4.0f, 40.0f);
-				if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("Search radius (px) for similar neighbor in disocclusion fill. Higher = finds better match in textures (risk of bleed). NRD default 14.");
-				ImGui::SliderFloat("Diff Min Material", &_relaxSettings.diffMinMaterial, 0.0f, 16.0f);
-				if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("Material confidence threshold for diffuse. Higher = more aggressive reset on low-M reservoirs (faster bright-bias kill). NRD default 4.0.");
-				ImGui::SliderFloat("Spec Min Material", &_relaxSettings.specMinMaterial, 0.0f, 16.0f);
-				if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("Material confidence threshold for specular. Higher = stricter. NRD default 4.0.");
-				ImGui::SliderFloat("Disocclusion Threshold", &_relaxSettings.disocclusionThreshold, 0.001f, 0.2f);
-				if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("Depth sensitivity for disocclusion detection. Higher = more pixels marked disoccluded (more fill, possible soft edges).");
-			}
-
 			ImGui::Checkbox("Enable Anti-Firefly", &_relaxSettings.enableAntiFirefly);
 			if (ImGui::IsItemHovered()) ImGui::SetItemTooltip("ON = suppress isolated bright pixels (recommended for metal). OFF = preserve highlights but risk blocky clusters.");
 			ImGui::SliderFloat("Diff Prepass Blur", &_relaxSettings.diffusePrepassBlurRadius, 0.0f, 100.0f);
@@ -929,4 +1002,4 @@ void RelaxDenoiser::fromJson(const ci::Json& j) {
 	s.accumulationTime                      = j.value("accumulationTime",                     s.accumulationTime);
 }
 
-} // namespace newtype::core
+}

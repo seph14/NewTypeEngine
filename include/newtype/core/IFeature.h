@@ -17,7 +17,6 @@ class IFeature {
 public:
     virtual ~IFeature() = default;
 
-    // Which injection point this feature runs at
     [[nodiscard]] virtual FeaturePoint point() const = 0;
 
     // Called once when addFeature() is called — compile shaders, create images
@@ -38,19 +37,20 @@ public:
     // Features that cannot express non-linear projections (hardware
     // rasterization through the fixed-function clip space, view_proj-based
     // overlays) are skipped while a non-perspective camera projection is
-    // active (docs/non_perspective_camera_report.md §3 raster guard).
+    // active.
     [[nodiscard]] virtual bool requiresPerspectiveProjection() const noexcept {
         return false;
     }
 
-    // perf R2 item 13: when true (and this is the ONLY enabled feature at
-    // its injection point), the pipeline routes the tonemap output into the
-    // persistent "fxaa_temp" BYTE4 image instead of the display target —
-    // the feature then reads the temp and writes the display target itself,
-    // skipping its full-screen input copy. Must reflect whether the feature
-    // will actually dispatch this frame (the pipeline consults it BEFORE
-    // tonemap; onExecute must skip exactly when this returns false, or the
-    // display target would stay unwritten on routed frames). Base: enabled().
+    // When true (and this is the first enabled feature at
+    // its injection point, in registration order), the pipeline routes the
+    // tonemap output into the persistent "fxaa_temp" BYTE4 image instead of
+    // the display target — the feature then reads the temp and writes the
+    // display target itself, skipping its full-screen input copy. Must
+    // reflect whether the feature will actually dispatch this frame (the
+    // pipeline consults it BEFORE tonemap; onExecute must skip exactly when
+    // this returns false, or the display target would stay unwritten on
+    // routed frames). Base: enabled().
     [[nodiscard]] virtual bool wantsTonemapTempRoute(const Pipeline&) const noexcept {
         return enabled();
     }
@@ -66,4 +66,4 @@ private:
     bool _enabled = true;
 };
 
-} // namespace newtype::core
+}

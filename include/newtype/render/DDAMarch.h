@@ -3,6 +3,7 @@
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/sugar.h>
 #include <newtype/scene/VoxelGrid.h>
+#include "newtype/render/EngineBindlessSlots.h"
 
 namespace newtype::render {
 
@@ -11,9 +12,11 @@ using namespace luisa::compute;
 
 /// DDA march with expanded params (for raster shaders that can't use binding groups).
 [[nodiscard]] inline Float dda_march_flat(
-    const BufferVar<luisa::half>& occupancy,
-    const BufferVar<luisa::uint>& summary,
-    const BufferVar<luisa::uint>& occupied_count,
+    // M27 P2d: engine-slot views (BindlessBuffer) — every caller reads the
+    // voxel trio through the engine array now; the writer kernels bind direct.
+    luisa::compute::detail::BindlessBuffer<luisa::half> occupancy,
+    luisa::compute::detail::BindlessBuffer<luisa::uint> summary,
+    luisa::compute::detail::BindlessBuffer<luisa::uint> occupied_count,
     const Var<scene::VoxelGridParams>& params,
     const Float3& origin,
     const Float3& direction,
@@ -167,24 +170,26 @@ using namespace luisa::compute;
 /// DDA ray march through a voxel density grid with hierarchical block-level skip.
 /// Returns attenuation: 1.0 = fully visible, 0.0 = fully occluded.
 ///
-/// Takes a VoxelGrid::Resources binding group. Grid params are scalar constants
-/// in the binding group (not buffer reads). block_size is compile-time (8).
+/// Takes the engine bindless array (M27 P2d: the former VoxelGrid::Resources
+/// group dissolved — occupancy/summary/occupied_count are engine slots, the
+/// grid scalars ride VoxelGridParams by value). Grid params are scalar
+/// constants (not buffer reads). block_size is compile-time (8).
 /// density_scale controls how quickly shadow attenuates per cell.
 /// Old linear model: 1 cell at density=1 -> full occlusion.
 /// Exponential: ~3 cells at density=1 -> 0.05 attenuation with scale=1.0.
 [[nodiscard]] inline Float dda_march(
-    const Var<scene::VoxelGrid::Resources>& voxel,
+    Expr<luisa::compute::BindlessArray> engine_bindless,
+    const Var<scene::VoxelGridParams>& voxel_params,
     const Float3& origin,
     const Float3& direction,
     const Float& tmax,
     Float density_scale = 1.0f) noexcept {
     return dda_march_flat(
-        voxel.occupancy, voxel.summary, voxel.occupied_count,
-        Var<scene::VoxelGridParams>{
-            voxel.bounds_min, voxel.bounds_max,
-            voxel.resolution, voxel.cell_size,
-            voxel.summary_resolution},
+        engine_buffer<luisa::half>(engine_bindless, kSlot_VoxelOccupancy),
+        engine_buffer<luisa::uint>(engine_bindless, kSlot_VoxelSummary),
+        engine_buffer<luisa::uint>(engine_bindless, kSlot_VoxelOccupiedCount),
+        voxel_params,
         origin, direction, tmax, density_scale);
 }
 
-} // namespace newtype::render
+}

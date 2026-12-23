@@ -2,7 +2,9 @@
 
 `newtype::timeline::Timeline` is a CPU-side keyframe system ported from the old Sj framework. It evaluates per-frame, fires callbacks that mutate transforms / materials / arbitrary state, and ships with an ImGui transport + strip editor. Stateful playback lives in `Timeline`; pure per-trigger evaluation lives in each `EventTrigger` subclass.
 
-Editor features (3D path viewport, ImGui curve widget) are gated by `NT_ENABLE_TIMELINE_EDITOR` in `Config.h` (default `1`).
+Events bind to the scene automatically through the **property-binding registry** (`PropertyBinding.h`): pick a named shape as target, pick a bindable property, and the generic binder resolves (target, property) → setter. No hand-written per-event callback code, no manual re-wire step.
+
+Editor features (3D path viewport, ImGui curve widget, target/property pickers) are gated by `NT_ENABLE_TIMELINE_EDITOR` in `Config.h` (default `1`, forced `0` by `NT_PRODUCTION`).
 
 ---
 
@@ -10,27 +12,41 @@ Editor features (3D path viewport, ImGui curve widget) are gated by `NT_ENABLE_T
 
 ```cpp
 #include "newtype/timeline/Timeline.h"
+#include "newtype/timeline/TimelineBinder.h"
 
 // In your app class:
 std::unique_ptr<timeline::Timeline> mTimeline;
-std::unordered_map<std::string, scene::ShapeId> _shapeNameToId;
+timeline::CustomActions _timelineActions;   // optional named cues (see below)
+
+// While building the scene — name every shape the timeline should reach:
+auto id = mPipeline->addShape(std::move(mesh), xform);
+mPipeline->setShapeName(id, "orbitingSphere");
 
 // In setup(), after buildScene():
 mTimeline = std::make_unique<timeline::Timeline>();
-auto tlPath = app::getAssetPath("timeline.json");
-if (fs::exists(tlPath)) {
-    mTimeline->load(tlPath);
-    wireTimelineCallbacks();
-}
+#if NT_ENABLE_TIMELINE_EDITOR
+mTimeline->setTargetNameProvider([this] {           // feeds the Target combo
+    std::vector<std::string> names;
+    for (const auto& ns : mPipeline->getShapeNames())
+        names.emplace_back(ns.name);
+    return names;
+});
+mTimeline->setTargetExists([this](const std::string& n) {
+    return mPipeline->findShape(n) != scene::kInvalidShapeId;
+});
+#endif
+mTimeline->load(app::getAssetPath("timeline.json"));
 
 // In update(), before Pipeline::beginFrame:
-if (mTimeline)
+if (mTimeline) {
+    if (mTimeline->consumeWiringDirty())            // edits/load flag it
+        timeline::wireTimeline(*mTimeline, *mPipeline, _timelineActions);
     mTimeline->evaluate(mDt);
+}
 
 // In draw(), after the main ImGui window:
 if (mTimeline) {
-    if (mTimeline->drawUi())
-        wireTimelineCallbacks();   // re-wire if user added/removed events
+    mTimeline->drawUi();
     mTimeline->drawTimeline(mTimeline->currentTime(), 500.f, 1280.f);
 }
 ```
@@ -62,79 +78,63 @@ All four are serializable — `typeName()` returns `"base"`/`"curve"`/`"color"`/
 
 ---
 
-## Wiring Callbacks
+## Automatic Binding (PropertyRegistry)
 
-The integration layer (your app) is responsible for binding each event's `onUpdate` to a pipeline mutation. `targetName` is the string → `ShapeId` bridge: populate `_shapeNameToId` while building the scene, then look up at wire time.
+Events no longer carry semantic names that the app must hand-wire. Each event stores a `(targetName, propertyName)` pair:
 
-```cpp
-void NewTypeEngine::wireTimelineCallbacks() {
-    if (!mTimeline) return;
+- **`targetName`** resolves through the pipeline's shape-name registry (`Pipeline::setShapeName` / `findShape` — shapes are anonymous `ShapeId`s until you name them).
+- **`propertyName`** resolves through `timeline::PropertyRegistry` — a table of `PropertyDesc { name, kind, drivers, min/max, setter }` descriptors.
 
-    for (auto& evt : mTimeline->events()) {
-        auto shapeIt = _shapeNameToId.find(evt->targetName);
-        auto shapeId = (shapeIt != _shapeNameToId.end())
-            ? std::optional<scene::ShapeId>(shapeIt->second)
-            : std::nullopt;
+`timeline::wireTimeline(tl, pipeline, actions)` resolves both and binds a generic `onUpdate` that captures the `ShapeId` and the raw setter pointer **by value** — playback does no lookups, and production builds (no editor) still resolve `timeline.json` strings at load through the same tables (~4 KB of static descriptors; the registries are wire-time only).
 
-        // === Path: drive shape translation ===
-        if (auto* pathEvt = dynamic_cast<timeline::PathTrigger*>(evt.get())) {
-            if (shapeId) {
-                evt->onUpdate = [this, id = *shapeId, pathEvt](float) {
-                    auto pos = pathEvt->evaluatePosition(mTimeline->currentTime());
-                    auto mat = luisa::make_float4x4(
-                        luisa::translation(luisa::make_float3(pos.x, pos.y, pos.z)));
-                    mPipeline->setShapeTransform(id, mat);
-                };
-            }
-        }
-        // === Color: drive material albedo or emission ===
-        else if (auto* colorEvt = dynamic_cast<timeline::ColorTrigger*>(evt.get())) {
-            if (shapeId) {
-                evt->onUpdate = [this, id = *shapeId, colorEvt](float) {
-                    auto color = colorEvt->evaluateColor(mTimeline->currentTime());
-                    uint matIdx = mPipeline->getShape(id)->material_layers() & 0xFFu;
-                    auto matData = mPipeline->material()->getMaterial(matIdx).data;
-                    matData.albedo = luisa::make_float4(color.r, color.g, color.b, color.a);
-                    mPipeline->material()->updateMaterialData(matIdx, matData);
-                };
-            }
-        }
-        // === Curve: drive a float param ===
-        else if (auto* curveEvt = dynamic_cast<timeline::CurveTrigger*>(evt.get())) {
-            if (shapeId) {
-                evt->onUpdate = [this, id = *shapeId, curveEvt](float) {
-                    float val = curveEvt->evaluateValue(mTimeline->currentTime());
-                    // E.g., visibility toggle at threshold
-                    mPipeline->setShapeVisibility(id, val > 0.5f);
-                };
-            }
-        }
-        // === Base: no shape target — handle by event name ===
-        else if (auto* baseEvt = dynamic_cast<timeline::EventTrigger*>(evt.get())) {
-            if (evt->name == "visible") {
-                evt->onUpdate = [this, baseEvt](float prog) {
-                    // custom global state change
-                };
-            }
-        }
-    }
-}
-```
+| Property | Kind | Driven by | Effect |
+|----------|------|-----------|--------|
+| `transform` | Transform | Path | Writes the spline transform; the trigger's **Path Channel** picks `Position` (translation only, the legacy behavior) or `PositionAndRotation` (tangent orientation) |
+| `scale` | Float | Curve | Uniform scale (preserves translation) |
+| `visibility` / `camera visibility` | Bool | Curve | Threshold at `v > 0.5` |
+| `roughness`, `metallic`, `ior`, `clearcoat`, `clearcoat_gloss`, `sheen`, `sheen_tint`, `specular_tint`, `specular_trans`, `anisotropic`, `meta` | Float | Curve | Read-modify-write of the layer-0 material field |
+| `emission intensity` | Float | Curve | HDR intensity (`util::setHDRColorIntensity`) |
+| `albedo`, `emission tint` | Color | Color | Material base color / HDR tint |
 
-### Pattern: Driving a Non-Shape Parameter
+The material floats come from one member-pointer macro list in `PropertyBinding.cpp` (`NT_TIMELINE_MATERIAL_FLOATS`) — adding a row is all it takes to expose a new material param (combo entry + JSON id + setter).
 
-For events that target app state instead of a shape (e.g., `_shapeNameToId` lookup fails), branch on `evt->name` and read the value directly. The demo uses this for things like card-blend curves and global visibility toggles — see `NewTypeEngine.cpp::wireTimelineCallbacks()` for the full set.
-
-### Pattern: Re-Wire on UI Edits
-
-`Timeline::drawUi()` returns `true` when the user clicks "Require Update". Treat that as a signal to re-wire callbacks (e.g., new events were added or targets renamed):
+### Adding a Custom Bindable
 
 ```cpp
-if (mTimeline) {
-    if (mTimeline->drawUi())
-        wireTimelineCallbacks();
-}
+using namespace newtype::timeline;
+PropertyRegistry::instance().add(PropertyDesc{
+    .name     = "vat speed",          // stable id — serialized into timeline.json
+    .kind     = PropertyKind::Float,
+    .drivers  = Driver::Curve,
+    .min_v    = 0.f,
+    .max_v    = 4.f,
+    .setFloat = [](core::Pipeline& p, scene::ShapeId id, float v) {
+        // resolve the shape / feature and write v
+    },
+});
 ```
+
+### Custom Actions (app-side cues)
+
+Behavior that cannot be expressed as (shape, property) — stage resets, particle bursts, feature toggles — registers as a named action. The binder falls back to it when an event has no property:
+
+```cpp
+_timelineActions.registerAction("StopFlock", [this](float progress) {
+    // arbitrary app-side effect
+});
+```
+
+In the editor, the Property combo's `(custom action)` entry clears `propertyName`; the event then resolves by its **name** against the registry.
+
+### Editor Pick-Flow
+
+In the Events window, each event inspector is followed by the binding section:
+
+1. **Target** — combo of named shapes (`(none)` = custom action events).
+2. **Property** — combo of registry entries this event type can drive (filtered: Path events list transform channels, Curve events list floats/bools, Color events list colors).
+3. **Path Channel** — (Path events) `Position` or `PositionAndRotation`.
+
+Unresolved targets/properties show a red status line. Any edit re-wires automatically on the next update — there is no "Require Update" button anymore.
 
 ---
 
@@ -145,47 +145,52 @@ using namespace newtype::timeline;
 
 auto tl = std::make_unique<Timeline>();
 
-// 1) Curve event: drive emissive intensity on "mainLight" from 0 → 5 over 2s
+// 1) Curve event: drive emission intensity on the "area_light" shape 0 → 5 over 2s
 auto curveEvt = std::make_shared<CurveTrigger>();
-curveEvt->name        = "lightIntensity";
-curveEvt->targetName  = "mainLight";
-curveEvt->mode        = TriggerMode::Duration;
-curveEvt->startTime   = 1.0f;
-curveEvt->duration    = 2.0f;
-curveEvt->valueStart  = 0.0f;
-curveEvt->valueEnd    = 5.0f;
+curveEvt->name         = "lightIntensity";   // display label (custom actions only care)
+curveEvt->targetName   = "area_light";       // must match a Pipeline::setShapeName name
+curveEvt->propertyName = "emission intensity";
+curveEvt->mode         = TriggerMode::Duration;
+curveEvt->startTime    = 1.0f;
+curveEvt->duration     = 2.0f;
+curveEvt->valueStart   = 0.0f;
+curveEvt->valueEnd     = 5.0f;
 // EasingCurve defaults to a smooth ease-in-out; tweak via its ImGui widget
 tl->addEvent(curveEvt);
 
 // 2) Color event: fade "floor" albedo from white to red
 auto colorEvt = std::make_shared<ColorTrigger>();
-colorEvt->name       = "albedo";
-colorEvt->targetName = "floor";
-colorEvt->startTime  = 0.f;
-colorEvt->duration   = 3.f;
-colorEvt->mode       = TriggerMode::Duration;
+colorEvt->name         = "albedo";
+colorEvt->targetName   = "floor";
+colorEvt->propertyName = "albedo";
+colorEvt->startTime    = 0.f;
+colorEvt->duration     = 3.f;
+colorEvt->mode         = TriggerMode::Duration;
 colorEvt->gradient.addMark(0.0f, ImColor(1.f, 1.f, 1.f, 1.f));
 colorEvt->gradient.addMark(1.0f, ImColor(1.f, 0.f, 0.f, 1.f));
 colorEvt->gradient.refreshCache();
 tl->addEvent(colorEvt);
 
-// 3) Path event: orbit "orbitingSphere" along a 4-point spline
+// 3) Path event: orbit "orbitingSphere" along a 4-point spline, orienting
+//    along the tangent
 std::vector<ci::vec3> waypoints = {
     { 0.f, 1.f,  3.f }, {  3.f, 1.f, 0.f },
     { 0.f, 1.f, -3.f }, { -3.f, 1.f, 0.f }
 };
 auto pathEvt = std::make_shared<PathTrigger>();
-pathEvt->name       = "orbit";
-pathEvt->targetName = "orbitingSphere";
-pathEvt->startTime  = 0.f;
-pathEvt->duration   = 6.f;
-pathEvt->mode       = TriggerMode::Duration;
+pathEvt->name         = "orbit";
+pathEvt->targetName   = "orbitingSphere";
+pathEvt->propertyName = "transform";
+pathEvt->channel      = PathChannel::PositionAndRotation;
+pathEvt->startTime    = 0.f;
+pathEvt->duration     = 6.f;
+pathEvt->mode         = TriggerMode::Duration;
 pathEvt->path.setPathData(waypoints);
 tl->addEvent(pathEvt);
 
 tl->play();
 mTimeline = std::move(tl);
-wireTimelineCallbacks();
+// Wiring happens on the next update via the dirty flag — no explicit call.
 ```
 
 ---
@@ -199,10 +204,14 @@ wireTimelineCallbacks();
   {
     "evt": "curve",
     "name": "lightIntensity",
-    "target": "mainLight",
-    "mode": 2,
-    "startTime": 1.0,
+    "target": "area_light",
+    "property": "emission intensity",
+    "type": 2,
+    "time": 1.0,
     "duration": 2.0,
+    "end": 400.0,
+    "enabled": true,
+    "triggerValue": 1.0,
     "valueStart": 0.0,
     "valueEnd": 5.0,
     "curve": { "points": [0.42, 0.0, 0.58, 1.0], "type": 0.0 }
@@ -211,8 +220,9 @@ wireTimelineCallbacks();
     "evt": "color",
     "name": "albedo",
     "target": "floor",
-    "mode": 2,
-    "startTime": 0.0,
+    "property": "albedo",
+    "type": 2,
+    "time": 0.0,
     "duration": 3.0,
     "gradient": {
       "marks": [
@@ -225,8 +235,10 @@ wireTimelineCallbacks();
     "evt": "path",
     "name": "orbit",
     "target": "orbitingSphere",
-    "mode": 2,
-    "startTime": 0.0,
+    "property": "transform",
+    "channel": "PositionAndRotation",
+    "type": 2,
+    "time": 0.0,
     "duration": 6.0,
     "path": {
       "dim": 3,
@@ -236,7 +248,10 @@ wireTimelineCallbacks();
 ]
 ```
 
-`mode` is the integer index into `TriggerMode` (0=Pulse, 1=Repeat, 2=Duration).
+- `"type"` is the integer index into `TriggerMode` (0=Pulse, 1=Repeat, 2=Duration); `"time"`/`"end"` are start/end times in seconds.
+- `"property"` is the registry id; empty/missing means a custom action (resolved by `"name"`).
+- `"channel"` is only written by path events (magic_enum name of `PathChannel`).
+- **Back-compat**: pre-binding assets without `"property"` keep working — known legacy event names map automatically (`"albedo"`→`albedo`, `"lightIntensity"`→`emission intensity`, `"cameraVisible"`→`camera visibility`, `"cardBlend"`→`meta`).
 
 ---
 
@@ -270,23 +285,28 @@ The strip uses `ImDrawList` directly — clicking an event in the strip selects 
                  setup()
                    │
      ┌─────────────▼──────────────────┐
-     │  buildScene() — populate       │
-     │  _shapeNameToId map            │
+     │  buildScene() — name shapes    │
+     │  (Pipeline::setShapeName)      │
      │  load("timeline.json")         │
-     │  wireTimelineCallbacks()       │
      └─────────────┬──────────────────┘
                    │
               update() per frame
                    │
      ┌─────────────▼──────────────────┐
+     │ wiringDirty?                   │
+     │  → timeline::wireTimeline()    │
+     │    target → ShapeId            │
+     │    property → setter fn ptr    │
+     │    (captured by value)         │
+     ├────────────────────────────────┤
      │ Timeline::evaluate(dt)         │
      │  • advance _currentTime        │
      │  • loop on _duration           │
      │  • for each evt: evt->apply()  │
      │    • calls onUpdate(progress)  │
      │      if progress > 0           │
-     │      → mutates transforms /    │
-     │        material data / etc.    │
+     │      → generic setter mutates  │
+     │        transforms / materials  │
      └─────────────┬──────────────────┘
                    │
               Pipeline::beginFrame()
@@ -340,8 +360,10 @@ Always call `evaluate()` **before** `Pipeline::beginFrame()` so the GPU upload p
 
 ## Common Pitfalls
 
-- **Forgetting to re-wire after UI edits**: `drawUi()` returns `true` when the user clicks "Require Update". If you skip the re-wire, newly added events have empty `onUpdate` callbacks and silently do nothing.
+- **Unnamed shapes can't be targeted**: `targetName` resolves through `Pipeline::findShape`, which only sees shapes registered via `setShapeName`. An unnamed shape is invisible to the Target combo and the binder — the event stays inert and the editor shows "target not found".
+- **Property must match the event type**: the combo filters by driver (Curve → floats/bools, Color → colors, Path → transform). Hand-edited JSON with a mismatched pair (e.g. a Curve event driving `transform`) is left inert; the editor shows a red status line.
 - **Calling `evaluate()` after `beginFrame()`**: callbacks mutate `material_layers` / transforms, but GPU upload already happened. Material changes won't appear until the next frame — fine for slow curves, jarring for `Pulse` events.
 - **`Pulse` events latch**: once `_triggered=true`, the event will not refire on the same playthrough. Call `stop()` (which calls `reset()`) — not `setTime(0)` — to replay from the start.
 - **`_duration` is computed, not authored**: `recalcDuration()` takes the max `startTime + duration` across events, with a 0.5s floor. Editing event times in the UI automatically extends the loop length.
-- **Editor builds**: `PathTrigger::drawEditor()` and `PathHelper::drawUi()` are compiled out when `NT_ENABLE_TIMELINE_EDITOR=0`. The trigger still works at runtime; you just lose the in-viewport path-editing UI.
+- **Editor builds**: pickers, `PathTrigger::drawEditor()` and `PathHelper::drawUi()` are compiled out when `NT_ENABLE_TIMELINE_EDITOR=0` (e.g. `NT_PRODUCTION=1`). Binding itself still works at runtime from JSON — the registries are not editor-gated.
+- **Removing a shape leaves a captured id**: the bound setter checks shape validity per call (via `geometryTlasRow`), so a removed target is a silent no-op, not a crash. Re-wiring on the next edit re-resolves.

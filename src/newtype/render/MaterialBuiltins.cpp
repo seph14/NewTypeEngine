@@ -8,20 +8,20 @@ namespace newtype::render {
 
 /// Names for built-in material types (index = MaterialType value)
 const char* kBuiltinNames[] = {
-    "Null",           // 0
-    "Diffuse",        // 1
-    "Conductor",      // 2
-    "Dielectric",     // 3
-    "Plastic",        // 4
-    "Emissive",       // 5
-    "Subsurface",     // 6
-    "Clearcoat",      // 7
-    "Sheen",          // 8
-    "Anisotropy",     // 9
-    "Iridescence",    // 10
-    "ThinDielectric", // 11
-    "Unlit",          // 12
-    "Fabric"          // 13
+    "Null",
+    "Diffuse",
+    "Conductor",
+    "Dielectric",
+    "Plastic",
+    "Emissive",
+    "Subsurface",
+    "Clearcoat",
+    "Sheen",
+    "Anisotropy",
+    "Iridescence",
+    "ThinDielectric",
+    "Unlit",
+    "Fabric"
 };
 
-} // namespace newtype::render
+}

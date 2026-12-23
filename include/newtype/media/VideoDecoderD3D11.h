@@ -27,7 +27,7 @@
 #include <string_view>
 #include <filesystem>
 
-struct ID3D11Texture2D;          // forward decl
+struct ID3D11Texture2D;
 struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct ID3D11VideoDevice;
@@ -62,8 +62,8 @@ namespace newtype::media {
 class VideoDecoderD3D11 {
 public:
     enum class Mode {
-        CpuRgb32,      // Phase 1: software decode, RGB32 CPU buffer
-        HardwareNV12,  // Phase 2+: D3D11 DXVA, NV12 texture array (decoder-owned)
+        CpuRgb32,  // software decode, RGB32 CPU buffer
+        HardwareNV12,  // D3D11 DXVA, NV12 texture array (decoder-owned)
     };
 
     VideoDecoderD3D11() = default;
@@ -175,7 +175,7 @@ private:
     bool _configure_rgb32_cpu_output();
     bool _configure_nv12_hw_output();
     bool _query_frame_metrics();
-    bool _init_video_processor();         // Phase 3: NV12 → RGBA8 via VideoProcessorBlt
+    bool _init_video_processor();  // NV12 → RGBA8 via VideoProcessorBlt
     bool _blt_nv12_to_internal();         // per-frame VP blt into the rotating internal slots
     bool _extract_hw_texture(struct IMFSample* sample);
     bool _copy_cpu_buffer(struct IMFSample* sample);
@@ -235,7 +235,6 @@ private:
     uint32_t                _stagingWidth        = 0;
     uint32_t                _stagingHeight       = 0;
 
-    // Frame state
     uint32_t _width          = 0;
     uint32_t _height         = 0;
     int32_t  _cpuStride      = 0;          // bytes per row; negative ⇒ top-down
@@ -250,6 +249,6 @@ private:
     static int s_instanceCount;            // for MFStartup/Shutdown refcount
 };
 
-} // namespace newtype::media
+}
 
-#endif // NT_ENABLE_MEDIA_PLAYER
+#endif

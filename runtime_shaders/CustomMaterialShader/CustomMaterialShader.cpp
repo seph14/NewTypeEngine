@@ -56,7 +56,6 @@ static SurfaceResolveFn animated_roughness_resolver =
        Float2 screen_uv, Float3 wo, Float time,
        const BindlessVar& tex, UInt w, UInt h) -> SurfaceData {
     Float2 uv = s.uv;
-    // Slowly oscillate roughness between 0.05 and 0.6
     Float phase = time * 0.02f;
     Float wave  = sin(uv.x * 6.2832f + phase) * 0.5f + 0.5f;
     s.roughness = lerp(0.05f, 0.6f, wave);
@@ -80,7 +79,6 @@ static SurfaceResolveFn screenspace_outline_resolver =
     // Glow near edges (within ~2 pixels)
     Float glow = saturate(1.0f - edge * 50.0f);
 
-    // Add cyan emission along edges
     s.emission = s.emission + make_float3(0.0f, 1.0f, 1.0f) * glow * 5.0f;
     return s;
 };
@@ -92,7 +90,6 @@ static SurfaceResolveFn iridescent_tint_resolver =
     [](SurfaceData s, Var<MaterialData> mat,
        Float2 screen_uv, Float3 wo, Float time,
        const BindlessVar& tex, UInt w, UInt h) -> SurfaceData {
-    // Fresnel-like view-dependent factor
     Float cos_theta = abs(dot(normalize(wo), make_float3(0.0f, 1.0f, 0.0f)));
     Float fresnel = pow(1.0f - cos_theta, 3.0f);
 
@@ -103,14 +100,12 @@ static SurfaceResolveFn iridescent_tint_resolver =
     Float b = sin(hue_shift + 4.189f) * 0.5f + 0.5f;
     Float3 iridescence = make_float3(r, g, b);
 
-    // Blend with base albedo, stronger at grazing angles
     s.albedo = lerp(s.albedo, s.albedo * iridescence * 2.0f, fresnel);
     return s;
 };
 
 //==============================================================================
 // Example 5: Glass Blend — diffuse <-> window-glass blending
-// (docs/glass_blend_plan.md, docs/custom_material_callables.md)
 //
 // Requires the material to be a CUSTOM type (>= render::Material::CustomType) with
 // bsdf_type_override = 3 (Dielectric): that classification routes the pixel
@@ -123,7 +118,7 @@ static SurfaceResolveFn iridescent_tint_resolver =
 // opaque roll, ior/attenuation drive the glass roll. The deterministic shadow
 // path mixes automatically ((1-b) + b*(1-F)*absorption).
 //
-// RUNTIME PARAMS (ABI v2, docs/resolver_params_abi_plan.md): the split is
+// RUNTIME PARAMS (ABI v2): the split is
 // driven from the engine's params buffer — UI sliders / --resolver-param
 // move it with NO shader recompile. The base comes from paramFn at
 // registration (captured by value). Scalars pack 4 per float4 in
@@ -169,11 +164,10 @@ static SurfaceResolveFn make_glass_blend_resolver(std::uint32_t base) {
 }
 
 //==============================================================================
-// Example 6: Per-Instance Variation (track B2,
-// docs/vertex-packing-instancing-plan.md §4) — hash-tinted albedo + optional
+// Example 6: Per-Instance Variation — hash-tinted albedo + optional
 // authored per-instance params.
 //
-// Every surface resolve now carries s.instance_index (the TLAS instance row;
+// Every surface resolve carries s.instance_index (the TLAS instance row;
 // the procedural index on procedural surfaces). This resolver derives a
 // stable per-instance hue from it — unbounded instances, one material — and
 // optionally reads the instance's authored 64 B params row:
@@ -229,7 +223,7 @@ CUSTOM_MATERIAL_API void registerMaterialCallables(
     printf("[CustomMaterialShader] Registered 6 custom callables\n");
 }
 
-// ABI v2 — callables + runtime tuning params (docs/resolver_params_abi_plan.md).
+// ABI v2 — callables + runtime tuning params.
 // paramFn returns the callable's float4 base in the engine's params buffer;
 // capture it by value in the resolver and read via resolver_params(tex, base, i).
 // Value edits host-side (UI sliders) never recompile shaders. paramFn may be
@@ -276,12 +270,15 @@ CUSTOM_MATERIAL_API void unregisterMaterialCallables(CallableClearFn clearFn) {
     printf("[CustomMaterialShader] Unregistered custom callables\n");
 }
 
-// Layout-ABI version (track B2): the loader compares this against the exe's
-// newtype::render::kCallableAbiVersion and force-rebuilds on mismatch —
-// bump the engine constant on every SurfaceData/MaterialData/signature
-// layout change and this export picks it up via the shared header.
+// Layout-ABI version: the loader compares this against the exe's
+// newtype::render::kCallableAbiCheck composite and force-rebuilds on
+// mismatch — bump the engine's kCallableAbiVersion on every
+// SurfaceData/MaterialData/signature layout change, and a LuisaCompute
+// update that shifts the DSL ABI (e.g. the basic_types tuple membership
+// behind LiteralExpr::Value) re-derives the fingerprint automatically.
+// Both halves flow through the shared header.
 CUSTOM_MATERIAL_API std::uint32_t ntCallableAbiVersion(void) {
-    return newtype::render::kCallableAbiVersion;
+    return newtype::render::kCallableAbiCheck;
 }
 
-} // extern "C"
+}

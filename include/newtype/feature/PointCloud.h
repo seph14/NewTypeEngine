@@ -37,7 +37,6 @@ struct CustomMeshVertex {
     luisa::float2 uv;
 };
 
-/// App data for custom mesh particles — carries Position + Normal + UV + SV_InstanceID.
 struct CustomMeshAppData {
     luisa::float4 position;     // Position (RGBA32F) — mesh vertex position
     luisa::float4 normal;       // Normal (RGBA32F) — mesh vertex normal
@@ -45,9 +44,8 @@ struct CustomMeshAppData {
     luisa::uint   instance_id;  // SV_InstanceID
 };
 
-} // namespace newtype::feature
+}
 
-// LUISA_STRUCT registration (global scope)
 LUISA_STRUCT(newtype::feature::ParticleBase, position, velocity) {};
 LUISA_STRUCT(newtype::feature::PointAppData, position, instance_id) {};
 LUISA_STRUCT(newtype::feature::CustomMeshAppData, position, normal, uv, instance_id) {};
@@ -62,18 +60,18 @@ struct PointV2P {
     luisa::float3 cam_right;     // camera right for sphere normal transform
     luisa::float3 cam_up;        // camera up for sphere normal transform
     luisa::float3 cam_forward;   // billboard forward for sphere normal transform
+    float          prev_viewz;   // NRD 2.5D: length(prev_center - prev cam pos)
 };
 
-// Vertex → Pixel varyings for custom mesh particles
 struct CustomMeshV2P {
     luisa::float4 position;      // clip-space position (MUST be first)
     luisa::float4 packed_data;   // x=linear_depth, y=particle_id, z=barycentric index, w=unused
     luisa::float3 world_normal;  // mesh normal in world space
     luisa::float2 uv;            // mesh texture coordinates
     luisa::float2 motion;        // screen-space motion NDC (xy)
+    float          prev_viewz;   // NRD 2.5D: length(prev_center - prev cam pos)
 };
 
-// Vertex → Pixel varyings for transparent billboard particles
 struct PointTransparentV2P {
     luisa::float4 position;      // clip-space position (MUST be first)
     luisa::float4 packed_data;   // x=linear_depth, y=particle_id, z=motion_ndc.x, w=motion_ndc.y
@@ -84,10 +82,10 @@ struct PointTransparentV2P {
     luisa::float3 world_pos;     // world-space position for forward lighting
 };
 
-} // namespace newtype::feature
+}
 
-LUISA_STRUCT(newtype::feature::PointV2P, position, packed_data, corner_uv, cam_right, cam_up, cam_forward) {};
-LUISA_STRUCT(newtype::feature::CustomMeshV2P, position, packed_data, world_normal, uv, motion) {};
+LUISA_STRUCT(newtype::feature::PointV2P, position, packed_data, corner_uv, cam_right, cam_up, cam_forward, prev_viewz) {};
+LUISA_STRUCT(newtype::feature::CustomMeshV2P, position, packed_data, world_normal, uv, motion, prev_viewz) {};
 LUISA_STRUCT(newtype::feature::PointTransparentV2P, position, packed_data, corner_uv, cam_right, cam_up, cam_forward, world_pos) {};
 
 namespace newtype::feature {
@@ -117,7 +115,7 @@ inline luisa::compute::Float3 default_pointcloud_shade(
     return env_radiance * mat.albedo.xyz();
 }
 
-} // namespace detail
+}
 
 /// PointCloud feature: renders dynamic particles via hardware rasterization
 /// into the G-buffer, with self-shadowing via voxel grid DDA ray march.
@@ -162,6 +160,11 @@ public:
     void onVoxelize(luisa::compute::Stream& computeStream,
                     const core::FeatureContext& ctx) override;
     [[nodiscard]] bool shouldExecute() const override;
+    // L9: an empty cloud rasterizes nothing — report idle so the denoiser's
+    // _relaxMotionCopy doesn't run for a registered-but-empty feature.
+    [[nodiscard]] bool idleThisFrame() const noexcept override {
+        return _particleCount == 0u;
+    }
 
     // --- Data upload ---
     /// Upload positions (xyz+size) and velocities (xyz+alpha).
@@ -178,8 +181,10 @@ public:
 
     // --- Custom mesh ---
     /// Load a custom mesh to use instead of the billboard quad.
-    /// Must be called BEFORE buildScene() / onInit().
-    void setMesh(const ci::geom::Source& geom);
+    /// Must be called BEFORE buildScene() / onInit(). The upload rides the
+    /// given stream (a one-off private stream would be unordered w.r.t. the
+    /// raster stream that reads the buffer).
+    void setMesh(luisa::compute::Stream& stream, const ci::geom::Source& geom);
 
     // --- Custom shader hooks ---
     /// Set a custom shade function. Call recompile() afterward to rebuild shaders.
@@ -253,14 +258,11 @@ private:
         float,                                        // dt
         luisa::uint,                                  // material_id
         luisa::uint,                                  // receive_shadow
-        luisa::compute::Buffer<luisa::half>,          // voxel occupancy
-        luisa::compute::Buffer<luisa::uint>,          // voxel summary
-        luisa::compute::Buffer<luisa::uint>,          // voxel occupied_count
         scene::VoxelGridParams,                       // voxel scalars
         luisa::compute::Buffer<render::MaterialData>, // material pool
         luisa::compute::Image<float>,                 // envmap
-        luisa::compute::Buffer<float>,                // env marginal cdf
-        luisa::compute::Buffer<float>,                // env conditional cdf
+        luisa::compute::BindlessArray,                // env marginal cdf
+
         float,                                        // env integral
         luisa::uint,                                  // env width
         luisa::uint,                                  // env height
@@ -270,7 +272,6 @@ private:
     >;
     TransparentRasterShader _transparentShader;
 
-    // Debug voxel grid visualizer
     luisa::compute::Shader<2,
         luisa::compute::Image<float>,   // output (RGBA16F)
         luisa::compute::Buffer<luisa::half>, // occupancy (half precision)
@@ -285,8 +286,7 @@ private:
     luisa::uint _shadowDilation = 2u;
     float _shadowRadiusScale = 5.0f;
 
-    // Custom shader hooks
     PointCloudShadeFn _customShadeFn;
 };
 
-} // namespace newtype::feature
+}

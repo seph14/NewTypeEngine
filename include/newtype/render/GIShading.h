@@ -100,10 +100,19 @@ using namespace luisa::compute;
     // rejection bounds, continuous weight — merges inside the taper octaves
     // are only down-weighted, never boosted.
     Bool valid = (j >= 0.1f) & (j <= 10.0f);
-    Float lj = luisa::compute::log2(max(j, 1e-10f));
-    Float taper = luisa::compute::smoothstep(-3.3219281f, -2.3219281f, lj)
-                * (1.0f - luisa::compute::smoothstep(2.3219281f, 3.3219281f, lj));
-    return ite(valid, clamp(j, 1.0f / 3.0f, 3.0f) * taper, 0.0f);
+    // The log2 + 2x smoothstep taper is computed under `valid` instead of ahead
+    // of the select — the ite form would execute the transcendental chain on
+    // out-of-band candidates too (both-arms trap), and both callers branch on
+    // jacobian > 0 immediately after. Bit-identical output (invalid j returns 0
+    // either way).
+    Float result = def(0.0f);
+    $if(valid) {
+        Float lj = luisa::compute::log2(max(j, 1e-10f));
+        Float taper = luisa::compute::smoothstep(-3.3219281f, -2.3219281f, lj)
+                    * (1.0f - luisa::compute::smoothstep(2.3219281f, 3.3219281f, lj));
+        result = clamp(j, 1.0f / 3.0f, 3.0f) * taper;
+    };
+    return result;
 }
 
-} // namespace newtype::render
+}

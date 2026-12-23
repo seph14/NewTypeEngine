@@ -143,6 +143,6 @@ private:
 
 using AmbisonicsBinauralNodeRef = std::shared_ptr<AmbisonicsBinauralNode>;
 
-} // namespace newtype::audio
+}
 
 #endif // NT_ENABLE_AUDIO && NT_ENABLE_SPATIAL_AUDIO

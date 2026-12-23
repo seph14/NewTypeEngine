@@ -79,4 +79,4 @@ PathHelper<D> loadPath(const ci::Json& j) {
 
 using PathHelperPath = PathHelper<3>;
 
-} // namespace newtype::timeline
+}

@@ -5,13 +5,11 @@
 // ============================================================================
 //
 // Ported from the NVIDIA SHARC SDK v1.8.3 headers (include/SharcCommon.h,
-// SharcTypes.h, HashGridCommon.h, HashGridTypes.h at
-// D:\Projects\RTX_study\SHARC). Every device-side function is a direct
-// transcription; the upstream name is referenced in a comment so the port
-// can be reviewed line-by-line against the source. Integration plan and
-// feasibility notes: docs/sharc_rough_glass_plan.md.
+// SharcTypes.h, HashGridCommon.h, HashGridTypes.h). Every device-side
+// function is a direct transcription; the upstream name is referenced in a
+// comment.
 //
-// Ported configuration (fixed, see plan §2):
+// Ported configuration:
 //   SHARC_ENABLE_SH_ENCODING         0   no SH2 directional encoding
 //   SHARC_ENABLE_RESPONSIVE_LIGHTING 0
 //   SHARC_MATERIAL_DEMODULATION      0   (=> demodulation factors are 1)
@@ -50,8 +48,7 @@
 //     uninitialized in that case).
 //
 // GPU/CPU parity of this port against a plain-C++ transcription of the same
-// headers is regression-tested by tools/sharc_harness.cpp (the Phase 0 gate
-// in the plan).
+// headers is regression-tested by tools/sharc_harness.cpp.
 
 #include <luisa/luisa-compute.h>
 
@@ -210,7 +207,7 @@ struct SharcPackedData {
     luisa::uint sample_data_ext;
 };
 
-}// namespace newtype::render
+}
 
 LUISA_STRUCT(newtype::render::SharcPackedData,
              radiance_rg, radiance_bn, sample_data, sample_data_ext) {};
@@ -274,7 +271,7 @@ struct SharcLockCache {
     Float radiance_scale;                  // atomic accumulation quantization (start 1e3)
 };
 
-// Read-only query-side view (Phase 2): binds only the two buffers the query
+// Read-only query-side view: binds only the two buffers the query
 // path touches. Satisfies the sharc_find / sharc_get_voxel_data /
 // sharc_get_cached_radiance template requirements, so query consumers (GI
 // initial) share the exact code paths the insert/resolve parity harness
@@ -754,15 +751,50 @@ inline Bool sharc_get_cached_radiance(const Cache &cache, const SharcGridParams 
     return valid;
 }
 
-// Query eligibility gates (plan §7 Phase 2; SHARC Integration.md "SHaRC
-// Render"): the x1->x2 segment must outlast a voxel diagonal, and the cone
-// spread of the lobe that launched it — 2*t*sqrt(0.5*a^2/(1-a^2)) with
-// a = roughness^2 (Integration.md's estimate) — must exceed the voxel size,
-// so the cache is only queried where its low-pass content covers the lobe.
-// Roughness 1 saturates the spread (diffuse passes by construction);
-// roughness ~0 yields ~0 (mirrors keep their exact reflection). The 1e-6
-// denominator clamp only fires at a^2 >= 1-1e-6, where the outcome is
-// pass-either-way, and keeps the division finite on GPU.
+// Query eligibility gates (SHARC Integration.md "SHaRC Render"): the
+// x1->x2 segment must outlast a voxel diagonal, and the cone spread of the
+// lobe that launched it — 2*t*sqrt(0.5*a^2/(1-a^2)) with a = roughness^2
+// (Integration.md's estimate) — must exceed the voxel size, so the cache is
+// only queried where its low-pass content covers the lobe. Roughness 1
+// saturates the spread (diffuse passes by construction); roughness ~0
+// yields ~0 (mirrors keep their exact reflection). The 1e-6 denominator
+// clamp only fires at a^2 >= 1-1e-6, where the outcome is pass-either-way,
+// and keeps the division finite on GPU.
+//
+// The spread term is a roughness HEURISTIC for the lobe footprint, used
+// where no live ray-cone state exists (glass gather taps). Where the path
+// tracer's cone is available (GI walk), prefer sharc_query_cone_eligible —
+// the real footprint, RTXPT-style.
+
+/// Segment term alone (RTXPT SharcQueryHit: rayTCurrent > voxelSize*sqrt(3)):
+/// the receiver must sit farther than one voxel diagonal — closer queries
+/// average over a footprint that already includes the receiver's own cell.
+[[nodiscard]] inline Bool sharc_query_segment_ok(Expr<float> segment_length,
+                                                 Expr<uint> x2_level,
+                                                 const SharcGridParams &grid) noexcept {
+    return segment_length > sharc_get_voxel_size(x2_level, grid) * 1.7320508f; // sqrt(3)
+}
+
+/// Ray-cone footprint gate (RTXPT PathTracerSHaRC.hlsli:280-281): the LIVE
+/// cone width at the query point must exceed ~3.5 voxels (TerminateThreshold,
+/// RTXPT default) — a record is a voxel-directional average, so a narrower
+/// cone wants sharper content than the cache can represent. Replaces the
+/// roughness heuristic wherever live cone state exists. voxel_size is
+/// hand-CSE'd (XIR has no CSE): the segment test and the cone test share one
+/// exp2/log2 voxel-size chain. The level re-derivation between this gate and
+/// the hash key is deliberately NOT folded: the gate derives level from the
+/// unbiased position, the hash from the kSharcPositionBias-shifted one —
+/// folding would not be bit-identical at level-boundary distances.
+[[nodiscard]] inline Bool sharc_query_cone_eligible(Expr<float> segment_length,
+                                                    Expr<float> cone_width_at_receiver,
+                                                    Expr<uint> x2_level,
+                                                    const SharcGridParams &grid) noexcept {
+    Float voxel_size = sharc_get_voxel_size(x2_level, grid);
+    return (segment_length > voxel_size * 1.7320508f) // sqrt(3)
+         & (cone_width_at_receiver > voxel_size * 3.5f);
+}
+
+/// Roughness-heuristic gate (kept for paths without live cone state).
 [[nodiscard]] inline Bool sharc_query_eligible(Expr<float> segment_length,
                                                Expr<float> launch_roughness,
                                                Expr<uint> x2_level,
@@ -941,7 +973,6 @@ inline void sharc_resolve_entry(const Cache &cache, const SharcGridParams &grid,
                         sharc_pack_voxel_data(blended, accumulated_sample_num,
                                               accumulated_frame_num, stale_frame_num,
                                               voxel.sample_data_ext));
-                    // Clear the accumulation entry for the next frame.
                     cache.accumulation.write(entry_index, make_uint4(0u));
                 };
             };
@@ -950,8 +981,7 @@ inline void sharc_resolve_entry(const Cache &cache, const SharcGridParams &grid,
 }
 
 //==============================================================================
-// Debug (HashGridCommon.h debug helpers; the occupancy / collision overlays
-// are pass-level and live with the future PassSharc)
+// Debug (HashGridCommon.h debug helpers)
 //==============================================================================
 
 // HashGrid_GetColorFromHash32
@@ -975,12 +1005,8 @@ template<typename Layout>
 // Host-side helpers (non-kernel)
 //==============================================================================
 
-// Default capacity: 2^20 entries (40 MiB at 40 B/entry). Halved from 2^21 by
-// Phase-2 perf tuning (2026-09-02): Resolve walks every entry every frame, and
-// measured hit rates (99.99%+ on MaterialTest/Cornell) showed no capacity
-// pressure — watch the occupancy/hit-rate readouts after scene swaps.
-// Owner decision framework stays: capacity is fixed per scene (plan §8-1);
-// scenes that need more override this.
+// Default capacity: 2^20 entries (40 MiB at 40 B/entry). Capacity is
+// fixed per scene; scenes that need more override this.
 inline constexpr uint kSharcDefaultEntriesNum = 1u << 20u;
 
 // Bytes backing one hash-grid entry across the three buffers (plus the lock
@@ -1003,9 +1029,9 @@ inline constexpr uint kSharcDefaultEntriesNum = 1u << 20u;
     return pow2 ? entries_num : 0u;
 }
 
-// Engine-integration alias: Config.h selects the key layout and insert route
-// (owner decision: prefer the compare-exchange route for insert throughput;
-// 64-bit keys make it an SM6.6 kernel — the pass must call set_warp_size()).
+// Engine-integration alias: Config.h selects the key layout and insert
+// route (prefer the compare-exchange route for insert throughput; 64-bit
+// keys make it an SM6.6 kernel — the pass must call set_warp_size()).
 using SharcEngineLayout = std::conditional_t<NT_SHARC_COMPACT != 0,
                                              SharcLayoutCompact, SharcLayoutFull>;
 #if NT_SHARC_64_BIT_ATOMICS != 0
@@ -1014,4 +1040,4 @@ using SharcEngineCache = SharcCache<SharcEngineLayout>;
 using SharcEngineCache = SharcLockCache<SharcEngineLayout>;
 #endif
 
-}// namespace newtype::render
+}

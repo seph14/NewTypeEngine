@@ -27,7 +27,7 @@ struct TransparentPixelOut {
     luisa::float4 logReveal;   // MRT 1: R = log(1-α), GBA = 0 (additive blend on both)
 };
 
-} // namespace newtype::feature
+}
 
 LUISA_STRUCT(newtype::feature::PointPixelOut, depth_out, vis_out, bary_out) {};
 LUISA_STRUCT(newtype::feature::TransparentPixelOut, accum, logReveal) {};
@@ -69,6 +69,14 @@ public:
     /// Whether voxelize + raster should run this frame. Default: enabled() && compiled.
     /// Subclasses can override to add particle-count checks etc.
     [[nodiscard]] virtual bool shouldExecute() const { return enabled() && _compiled; }
+
+    /// True when this feature will contribute NO
+    /// raster work this frame despite passing shouldExecute() (e.g. an empty
+    /// point cloud). RasterContext::dispatchBatch folds this into the batch's
+    /// drew-this-frame flag, which gates the denoiser's _relaxMotionCopy — a
+    /// registered-but-idle feature must not keep the full-res copy alive.
+    /// Default false (conservative: assume it draws).
+    [[nodiscard]] virtual bool idleThisFrame() const noexcept { return false; }
 
     void setBlendMode(BlendMode mode) { _blendMode = mode; }
     [[nodiscard]] BlendMode blendMode() const { return _blendMode; }
@@ -112,4 +120,4 @@ protected:
     bool _castShadow = true;
 };
 
-} // namespace newtype::feature
+}

@@ -98,6 +98,7 @@ ENGINE_SOURCES = [
     "newtype/scene/ModelLoader.cpp",
     "newtype/scene/ProceduralGeometry.cpp",
     "newtype/scene/Shape.cpp",
+    "newtype/scene/TetCageGeometry.cpp",
     "newtype/scene/Transform.cpp",
     "newtype/scene/VATLoader.cpp",
     "newtype/scene/VATMesh.cpp",
@@ -107,7 +108,9 @@ ENGINE_SOURCES = [
     "newtype/timeline/EventTrigger.cpp",
     "newtype/timeline/Gradient.cpp",
     "newtype/timeline/PathHelper.cpp",
+    "newtype/timeline/PropertyBinding.cpp",
     "newtype/timeline/Timeline.cpp",
+    "newtype/timeline/TimelineBinder.cpp",
     "newtype/ngx/NgxContext.cpp",
     "newtype/ngx/DlssRayReconstruction.cpp",
     "newtype/upscal/DlssSrBackend.cpp",
@@ -141,6 +144,7 @@ ENGINE_HEADERS = [
     "newtype/core/FeatureContext.h",
     "newtype/core/FeaturePoint.h",
     "newtype/core/FrameContext.h",
+    "newtype/core/GpuGraveyard.h",
     "newtype/core/IFeature.h",
     "newtype/core/IShaderGenerator.h",
     "newtype/core/IVoxelGridUser.h",
@@ -205,6 +209,7 @@ ENGINE_HEADERS = [
     "newtype/scene/ModelLoader.h",
     "newtype/scene/ProceduralGeometry.h",
     "newtype/scene/Shape.h",
+    "newtype/scene/TetCageGeometry.h",
     "newtype/scene/Transform.h",
     "newtype/scene/VATLoader.h",
     "newtype/scene/VATMesh.h",
@@ -214,7 +219,9 @@ ENGINE_HEADERS = [
     "newtype/timeline/EventTrigger.h",
     "newtype/timeline/Gradient.h",
     "newtype/timeline/PathHelper.h",
+    "newtype/timeline/PropertyBinding.h",
     "newtype/timeline/Timeline.h",
+    "newtype/timeline/TimelineBinder.h",
     "newtype/ngx/NgxContext.h",
     "newtype/ngx/DlssRayReconstruction.h",
     "newtype/upscal/DlssSrBackend.h",
@@ -284,8 +291,7 @@ def file_to_filter(rel_path_str: str, kind: str) -> str:
          "Resources.h"               -> "Header Files"
     """
     parts = rel_path_str.replace("/", "\\").split("\\")
-    # e.g. ["newtype", "core", "Renderer.cpp"]
-    sub = "\\".join(parts[:-1])  # "newtype\\core"
+    sub = "\\".join(parts[:-1])
     if sub:
         return f"{kind}\\{sub}"
     return kind
@@ -338,20 +344,20 @@ PREPROC_RELEASE = PREPROC_COMMON.replace("{MODE}", "NDEBUG").replace("{EXTRA}", 
 # ---------------------------------------------------------------------------
 # EngineCommon.props — the centralized compiler/link blob
 # ---------------------------------------------------------------------------
-# Single source of truth for the define/include/option duplication that used
-# to be copy-pasted across the dev vcxproj, the four runtime-shader projects,
-# the prebuilt library project and every generated project. This function's
-# text is written to vc2022/EngineCommon.props (--emit-engine-common), into
-# every source-mode generated project, and into <distro>/props/ by
-# tools/package_dist.py. Roots are Condition='' overridable so an importing
-# project (or an earlier props sheet) can repoint them at local checkouts.
+# Single source of truth for the define/include/option duplication across
+# the dev vcxproj, the four runtime-shader projects, the prebuilt library
+# project and every generated project. This function's text is written to
+# vc2022/EngineCommon.props (--emit-engine-common), into every source-mode
+# generated project, and into <distro>/props/ by tools/package_dist.py.
+# Roots are Condition='' overridable so an importing project (or an earlier
+# props sheet) can repoint them at local checkouts.
 
 
 def engine_common_props_text() -> str:
     include_dirs = (
         "$(NewTypeEngineInclude);"
         "$(CinderInclude);$(CinderIncludeAngle);"
-        "$(LuisaComputeInclude);$(LuisaComputeSpdlog);$(LuisaComputeXxHash);"
+        "$(LuisaComputeInclude);$(LuisaComputeBTree);$(LuisaComputeSpdlog);$(LuisaComputeXxHash);"
         "$(LuisaComputeMagicEnum);$(LuisaComputeEASTL);$(LuisaComputeEABase);"
         "$(LuisaComputeReproc);$(LuisaComputeReprocXX);$(LuisaComputeMarl);"
         "$(LuisaComputeHalf);$(LuisaComputeStb);$(FidelityFXInclude);$(DlssInclude);$(SteamAudioInclude);"
@@ -418,6 +424,7 @@ def engine_common_props_text() -> str:
 {root("CinderLibRelease", "$(CinderRoot)\\lib\\msw\\x64\\Release_MD\\v143\\cinder.lib")}
 {root("LuisaComputeRoot", "$(MSBuildThisFileDirectory)..\\deps\\LuisaCompute")}
 {root("LuisaComputeInclude", "$(LuisaComputeRoot)\\include")}
+{root("LuisaComputeBTree", "$(LuisaComputeRoot)\\src\\ext\\BTree\\include")}
 {root("LuisaComputeSpdlog", "$(LuisaComputeRoot)\\src\\ext\\spdlog\\include")}
 {root("LuisaComputeXxHash", "$(LuisaComputeRoot)\\src\\ext\\xxHash")}
 {root("LuisaComputeMagicEnum", "$(LuisaComputeRoot)\\src\\ext\\magic_enum\\include")}
@@ -522,8 +529,11 @@ def generate_cpp(template_path: Path, class_name: str, project_name: str) -> str
 # shader DLLs reference zero cinder symbols, and shared cinder never
 # exported the D3D12 renderer).
 PROPS_CINDER_DLL = """\
-    <!-- Cinder linked as a DLL (source-mode --link dll). CinderLib* are the
-         import libs for cinder.dll and exist in a stock cinder checkout. -->
+    <!-- Cinder linked as a DLL (source-mode link=dll). CinderLib* are the
+         import libs for cinder.dll and exist in a stock cinder checkout.
+         (Wording note: XML comments may not contain a double hyphen, which
+         the old "(source-mode with the link=dll option)" form tripped in
+         MSB4024.) -->
     <CinderLibDebug>$(CinderRoot)\\lib\\msw\\x64\\Debug_Shared\\v143\\cinder.lib</CinderLibDebug>
     <CinderLibRelease>$(CinderRoot)\\lib\\msw\\x64\\Release_Shared\\v143\\cinder.lib</CinderLibRelease>"""
 
@@ -594,6 +604,7 @@ def generate_props_prebuilt(distro_root: Path) -> str:
     <CinderLibRelease>$(CinderRoot)\\lib\\msw\\x64\\Release_MD\\v143\\cinder.lib</CinderLibRelease>
     <LuisaComputeRoot>$(NewTypeEngineRoot)\\deps\\LuisaCompute</LuisaComputeRoot>
     <LuisaComputeInclude>$(LuisaComputeRoot)\\include</LuisaComputeInclude>
+    <LuisaComputeBTree>$(LuisaComputeRoot)\\src\\ext\\BTree\\include</LuisaComputeBTree>
     <LuisaComputeSpdlog>$(LuisaComputeRoot)\\src\\ext\\spdlog\\include</LuisaComputeSpdlog>
     <LuisaComputeXxHash>$(LuisaComputeRoot)\\src\\ext\\xxHash</LuisaComputeXxHash>
     <LuisaComputeMagicEnum>$(LuisaComputeRoot)\\src\\ext\\magic_enum\\include</LuisaComputeMagicEnum>
@@ -632,14 +643,29 @@ def _postbuild(cfg: str, link: str) -> str:
         parts.append(f'xcopy /y "$(CinderBin{lc})\\d3dcompiler_46.dll" "$(OutDir)\\"')
         parts.append(f'xcopy /y "$(CinderBin{lc})\\libEGL.dll" "$(OutDir)\\"')
         parts.append(f'xcopy /y "$(CinderBin{lc})\\libGLESv2.dll" "$(OutDir)\\"')
-    parts.append(f'xcopy /y "$(LuisaComputeBin{lc})\\*.dll" "$(OutDir)\\"')
-    parts.append(f'xcopy /y "$(LuisaComputeBin{lc})\\luisa_embed_device_lib.exe" "$(OutDir)\\"')
+    # Luisa runtime DLLs — explicit keep-list: the LC bin also ships
+    # vk/glslang/SPIRV/glfw/gui/osl/coro binaries nothing here loads
+    # (the backend is plugin-loaded by name at create_device; dxcompiler/
+    # dxil and DirectStorage are loaded dynamically by the dx backend).
+    # luisa-tile / luisa-tile-bridge-xir ARE load-time static imports of
+    # luisa-backend-dx.dll — missing either fails LoadLibrary at
+    # create_device ("Failed to load backend 'dx'").
+    for dll in ("luisa-core.dll", "luisa-ast.dll", "luisa-dsl.dll",
+                "luisa-runtime.dll", "luisa-xir.dll",
+                "luisa-tile.dll", "luisa-tile-bridge-xir.dll",
+                "luisa-validation-layer.dll", "luisa-backend-dx.dll",
+                "dxcompiler.dll", "dxil.dll", "dstorage.dll",
+                "dstoragecore.dll"):
+        parts.append(f'xcopy /y "$(LuisaComputeBin{lc})\\{dll}" "$(OutDir)\\"')
     # FSR 3.1 upscaler runtime (loaded dynamically by Fsr31Backend; a
     # missing SDK just degrades to available() == false).
     parts.append(f'xcopy /y "$(FidelityFXBin)\\*.dll" "$(OutDir)\\"')
     # DLSS 4.5 runtime (feature DLLs found by the driver-side NGX core;
     # missing DLLs degrade to NGX init failure, not a crash).
     parts.append(f'xcopy /y "$(DlssBin)\\*.dll" "$(OutDir)\\"')
+    # SteamAudio runtime — SoundController pulls phonon via a static import,
+    # so a missing DLL is a load failure, not a degrade.
+    parts.append(f'xcopy /y "$(SteamAudioBin)\\phonon.dll" "$(OutDir)\\"')
     return " &amp; ".join(parts)
 
 
@@ -765,7 +791,6 @@ def generate_vcxproj(
     def _local_hdr_xml(p: str) -> str:
         return f'    <ClInclude Include="../include/{p}" />'
 
-    # Build ClCompile / ClInclude sections
     src_items = "\n".join(_src_xml(s) for s in ENGINE_SOURCES)
     rt_src_items = "\n".join(_src_xml(s) for s in RT_SOURCES)
     hdr_items = "\n".join(_hdr_xml(h) for h in ENGINE_HEADERS)
@@ -1016,13 +1041,11 @@ def generate_filters(
 
     # --- ClCompile entries ---
     src_entries = []
-    # App entry
     src_entries.append(
         f'    <ClCompile Include="../src/{class_name}.cpp">\n'
         f'      <Filter>Source Files</Filter>\n'
         f'    </ClCompile>'
     )
-    # glad
     src_entries.append(
         f'    <ClCompile Include="$(CinderRoot)\\src\\glad\\glad.c">\n'
         f'      <Filter>Source Files\\newtype\\core</Filter>\n'
@@ -1212,6 +1235,26 @@ def copy_dlss_sdk(engine_root: Path, project_root: Path) -> int:
     return sum(1 for p in dst.rglob("*") if p.is_file())
 
 
+def copy_steam_audio_sdk(engine_root: Path, project_root: Path) -> int:
+    """Copy the vendored Steam Audio SDK (phonon.h + phonon.lib + phonon.dll)
+    into <project>/external/Valve/SteamAudio/.
+
+    The curated source manifest compiles newtype/audio (AmbisonicsNodes,
+    SpatialAudio), which includes phonon.h; phonon.lib is linked via
+    $(SteamAudioLib) in EngineLinkDeps and phonon.dll deploys via the
+    post-build copy from $(SteamAudioBin). EngineTemplate.props anchors
+    SteamAudioRoot at <project>/external/Valve/SteamAudio — without this
+    copy the paths dangle.
+    """
+    src = engine_root / "external" / "Valve" / "SteamAudio"
+    dst = project_root / "external" / "Valve" / "SteamAudio"
+    if not src.is_dir():
+        print(f"Error: vendored Steam Audio SDK not found at {src}")
+        raise SystemExit(1)
+    shutil.copytree(src, dst)
+    return sum(1 for p in dst.rglob("*") if p.is_file())
+
+
 def resolve_default_distro(engine_root: Path) -> Path | None:
     """Newest packaged distro under <engine checkout>/dist/, if any."""
     dist_dir = engine_root / "dist"
@@ -1237,6 +1280,14 @@ def validate_distro(distro: Path) -> list[str]:
         "deps/Cinder/lib/msw/x64/Release_MD/v143/cinder.lib",
         "deps/LuisaCompute/build-dx/lib/luisa-core.lib",
         "deps/LuisaCompute/build-dx-debug/lib/luisa-core.lib",
+        # Load-time imports of luisa-backend-dx.dll — a distro without them
+        # cannot load its own DX backend (generate_project post-build xcopies
+        # silently no-op on missing sources; apps then only run where a local
+        # LC bin sits on PATH).
+        "deps/LuisaCompute/build-dx/bin/luisa-tile.dll",
+        "deps/LuisaCompute/build-dx/bin/luisa-tile-bridge-xir.dll",
+        "deps/LuisaCompute/build-dx-debug/bin/luisa-tile.dll",
+        "deps/LuisaCompute/build-dx-debug/bin/luisa-tile-bridge-xir.dll",
         "deps/FidelityFX/include",
         "deps/NVIDIA/DLSS/include",
     ]:
@@ -1355,7 +1406,6 @@ def main():
 
     project_guid = make_guid(project_name)
 
-    # Create directories
     for d in [
         vcx_dir,
         project_root / "src",
@@ -1365,7 +1415,6 @@ def main():
     ]:
         d.mkdir(parents=True, exist_ok=True)
 
-    # Generate files
     files = {
         project_root / "src" / f"{class_name}.cpp": generate_cpp(
             template_path, class_name, project_name
@@ -1389,7 +1438,6 @@ def main():
         vcx_dir / "Resources.rc": generate_rc(),
     }
     if distro is None:
-        # Source mode gets its own copy of the central compiler blob.
         files[vcx_dir / "EngineCommon.props"] = engine_common_props_text()
 
     for path, content in files.items():
@@ -1397,7 +1445,6 @@ def main():
         print(f"  Created: {path}")
 
     if distro is None:
-        # Copy the engine source tree into the new project
         n_src, n_hdr = copy_engine_tree(engine_root, project_root)
         print(f"  Copied:  {engine_dst} ({n_src} sources, {n_hdr} headers)")
 
@@ -1410,7 +1457,11 @@ def main():
         n_dlss = copy_dlss_sdk(engine_root, project_root)
         print(f"  Copied:  {dlss_dst} ({n_dlss} files)")
 
-    # Copy static files from engine
+        # Copy the vendored Steam Audio SDK (newtype/audio deps)
+        sa_dst = project_root / "external" / "Valve" / "SteamAudio"
+        n_sa = copy_steam_audio_sdk(engine_root, project_root)
+        print(f"  Copied:  {sa_dst} ({n_sa} files)")
+
     copies = [
         (engine_root / "include" / "Resources.h", project_root / "include" / "Resources.h"),
         (engine_root / "resources" / "icon.ico", project_root / "resources" / "icon.ico"),

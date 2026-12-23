@@ -76,6 +76,21 @@
     <SteamAudioLib>$(SteamAudioRoot)\lib\x64\phonon.lib</SteamAudioLib>
     <SteamAudioBin>$(SteamAudioRoot)\bin</SteamAudioBin>
 
+    <!-- NVIDIA DLSS SDK — git submodule of the upstream NVIDIA/DLSS repo
+         (pinned to tag v310.9.1). nvsdk_ngx headers compile into NgxContext /
+         DlssRayReconstruction / DlssSrBackend and the stub lib is linked via
+         $(DlssLib*) in EngineLinkDeps (EngineCommon blob); the feature DLLs
+         are deployed by the post-build. Anchored like FidelityFX/SteamAudio
+         above: same relative layout in the engine checkout and generated
+         projects (the generator copies the SDK next to the engine copy).
+         Stub import libs live in lib/Windows_x86_64/x64 at the upstream
+         layout, feature DLLs in lib/Windows_x86_64/dev. -->
+    <DlssRoot>$(MSBuildThisFileDirectory)..\external\NVIDIA\DLSS</DlssRoot>
+    <DlssInclude>$(DlssRoot)\include</DlssInclude>
+    <DlssLibDebug>$(DlssRoot)\lib\Windows_x86_64\x64\nvsdk_ngx_d_dbg.lib</DlssLibDebug>
+    <DlssLibRelease>$(DlssRoot)\lib\Windows_x86_64\x64\nvsdk_ngx_d.lib</DlssLibRelease>
+    <DlssBin>$(DlssRoot)\lib\Windows_x86_64\dev</DlssBin>
+
     <!-- Cling Paths (for runtime shader compilation) -->
     <!--
     <ClingRoot>$(ProjectDir)dependencies\Cling</ClingRoot>

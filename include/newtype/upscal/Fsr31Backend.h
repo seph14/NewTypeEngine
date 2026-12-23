@@ -46,5 +46,5 @@ private:
     bool createContext(luisa::compute::Device& device);
 };
 
-} // namespace upscal
-} // namespace newtype
+}
+}

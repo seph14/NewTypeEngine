@@ -1,12 +1,11 @@
-//
-// Created by Claude on 2026/03/25.
-//
 
 #include "newtype/render/LightSampler.h"
 #include "newtype/scene/MeshShape.h"
 #include "newtype/scene/LightShape.h"
 #include "newtype/render/MaterialPool.h"
 #include "newtype/scene/Geometry.h"
+#include "newtype/core/GpuGraveyard.h"
+#include "newtype/util/ParallelFor.h"
 #include "cinder/Log.h"
 #include "cinder/Surface.h"
 
@@ -19,8 +18,8 @@
 namespace newtype::render {
 
 namespace {
-// World-space geometric normal for a triangle light, matching the shader-side
-// normalize(cross(v1 - v0, v2 - v0)) the buffer normal replaces.
+// Matches the shader-side normalize(cross(v1 - v0, v2 - v0)) the buffer
+// normal replaces.
 luisa::float3 triangle_world_normal(
     luisa::float3 v0, luisa::float3 v1, luisa::float3 v2) noexcept {
     luisa::float3 e1 = v1 - v0;
@@ -42,11 +41,19 @@ EnvironmentLight::EnvironmentLight(Device &device) noexcept
     : _device(device) {}
 
 void EnvironmentLight::build(Image<float> &&envmap, Stream &stream) noexcept {
+    // User HDR envmap: no analytic sun stream — build_cdfs mirrors the
+    // original pair into the excluded pair so DI reads are a no-op.
+    _sunStreamValid = false;
+    _sunCosRadius   = -2.0f;
+    _sunInvOmega    = 0.0f;
+
+    // The old envmap is read by queued sampling/presample dispatches — defer
+    // its free through the graveyard (drained at the next beginFrame).
+    core::GpuGraveyard::instance().retire(std::move(_envmap));
     _envmap = std::move(envmap);
     _width = _envmap.size().x;
     _height = _envmap.size().y;
 
-    // Download envmap pixels to CPU for CDF construction
     auto pixel_count = _width * _height * 4;
     luisa::vector<float> pixels(pixel_count);
     stream << _envmap.copy_to(pixels.data()) << luisa::compute::synchronize();
@@ -54,39 +61,108 @@ void EnvironmentLight::build(Image<float> &&envmap, Stream &stream) noexcept {
     build_cdfs(pixels.data(), stream);
 }
 
-void EnvironmentLight::build_cdfs(const float* rgba_data, Stream &stream) noexcept {
-    // Build CDFs from pixel data on CPU
-    // Marginal CDF: (height + 1) floats
-    // Conditional CDF: height * (width + 1) floats
+void EnvironmentLight::build_cdfs(const float* rgba_data, Stream &stream,
+                                  luisa::float3 local_sun_dir, float excl_cos_radius) noexcept {
+    // Marginal CDF: (height + 1) floats.
+    // Conditional CDF: height * (width + 1) floats.
+    // Recreated unconditionally on every sky/envmap rebuild (turbidity slider
+    // drags rebuild several times a second) — the old pair is still bound by
+    // queued NEE dispatches, so retire instead of eager-free; the excluded
+    // pair follows the same churn pattern.
+    core::GpuGraveyard::instance().retire(std::move(_cdfs_buffer_marginal));
+    core::GpuGraveyard::instance().retire(std::move(_cdfs_buffer_conditional));
     _cdfs_buffer_marginal = _device.create_buffer<float>(_height + 1u);
     _cdfs_buffer_conditional = _device.create_buffer<float>(_height * (_width + 1u));
+    core::GpuGraveyard::instance().retire(std::move(_cdfs_buffer_marginal_excl));
+    core::GpuGraveyard::instance().retire(std::move(_cdfs_buffer_conditional_excl));
+    _cdfs_buffer_marginal_excl = _device.create_buffer<float>(_height + 1u);
+    _cdfs_buffer_conditional_excl = _device.create_buffer<float>(_height * (_width + 1u));
 
     luisa::vector<float> marginal_cdf(_height + 1, 0.0f);
     luisa::vector<float> conditional_cdf(_height * (_width + 1), 0.0f);
+    luisa::vector<float> row_totals(_height, 0.0f);
+
+    // Merged sun-excluded tabulation: with a live sun stream the excluded
+    // pair zeroes texels whose envmap-local direction lies within
+    // excl_cos_radius of the (envmap-local) sun; without one the excl arrays
+    // stay zero and the mirror upload below substitutes the original pair.
+    // Separate running sums — identical expressions and accumulation order
+    // across pairs, so the merged output is bit-identical (ascending-i rows,
+    // ascending-j marginals).
+    const bool excl = _sunStreamValid;
+    luisa::vector<float> marginal_cdf_excl(_height + 1, 0.0f);
+    luisa::vector<float> conditional_cdf_excl(_height * (_width + 1), 0.0f);
+    luisa::vector<float> row_totals_excl(_height, 0.0f);
+
+    // Rows are independent — band-parallel (2048x1024 skies make the
+    // sequential walk the regen bottleneck next to the fill loop). Each row
+    // keeps the same ascending-i accumulation order as the sequential loop,
+    // and the marginal pass below re-accumulates row totals in the same j
+    // order, so the produced CDFs are bit-identical to a sequential build.
+    // As in the sky fill, only sin(phi)*sx + cos(phi)*sz varies per column —
+    // hoisted per row (excl arm only).
+    const float sx = local_sun_dir.x, sy = local_sun_dir.y, sz = local_sun_dir.z;
+    util::parallel_for(_height, 16u, [&](uint64_t y0, uint64_t y1) {
+        for (uint64_t j = y0; j < y1; ++j) {
+            float theta = std::numbers::pi_v<float> * (static_cast<float>(j) + 0.5f) / static_cast<float>(_height);
+            float sin_theta = std::sin(theta);
+            float cos_theta = std::cos(theta);
+
+            const float* row = rgba_data + static_cast<size_t>(j) * _width * 4u;
+            float* cdf = conditional_cdf.data() + static_cast<size_t>(j) * (_width + 1u);
+            float* cdf_excl = conditional_cdf_excl.data() + static_cast<size_t>(j) * (_width + 1u);
+
+            float row_total = 0.0f;
+            float row_total_excl = 0.0f;
+            cdf[0] = 0.0f;
+            cdf_excl[0] = 0.0f;
+            for (uint i = 0; i < _width; ++i) {
+                const float* pixel = row + i * 4u;
+                float lum = 0.2126f * pixel[0] + 0.7152f * pixel[1] + 0.0722f * pixel[2];
+                row_total += lum * sin_theta;
+                cdf[i + 1u] = row_total;
+                if (excl) {
+                    float phi = (static_cast<float>(i) + 0.5f) * 2.0f * std::numbers::pi_v<float> / static_cast<float>(_width);
+                    float cos_sun = sin_theta * (std::cos(phi) * sx + std::sin(phi) * sz) + cos_theta * sy;
+                    float mask = cos_sun > excl_cos_radius ? 0.0f : 1.0f;
+                    row_total_excl += lum * sin_theta * mask;
+                    cdf_excl[i + 1u] = row_total_excl;
+                }
+            }
+            row_totals[j] = row_total;
+            row_totals_excl[j] = row_total_excl;
+        }
+    });
 
     float integral = 0.0f;
     for (uint j = 0; j < _height; ++j) {
-        float theta = std::numbers::pi_v<float> * (static_cast<float>(j) + 0.5f) / static_cast<float>(_height);
-        float sin_theta = std::sin(theta);
-
-        float row_total = 0.0f;
-        conditional_cdf[j * (_width + 1)] = 0.0f;
-
-        for (uint i = 0; i < _width; ++i) {
-            const float* pixel = &rgba_data[(j * _width + i) * 4];
-            float lum = 0.2126f * pixel[0] + 0.7152f * pixel[1] + 0.0722f * pixel[2];
-            float weight = lum * sin_theta;
-            row_total += weight;
-            conditional_cdf[j * (_width + 1) + i + 1] = row_total;
-        }
-
-        integral += row_total;
+        integral += row_totals[j];
         marginal_cdf[j + 1] = integral;
     }
     _cdfs.integral = integral;
 
+    float integral_excl = 0.0f;
+    for (uint j = 0; j < _height; ++j) {
+        integral_excl += row_totals_excl[j];
+        marginal_cdf_excl[j + 1] = integral_excl;
+    }
+
     stream << _cdfs_buffer_marginal.copy_from(marginal_cdf.data());
     stream << _cdfs_buffer_conditional.copy_from(conditional_cdf.data());
+
+    // Excluded pair: the merged tabulation's output when the sun stream is
+    // live; a mirror of the original pair otherwise (user HDR envmap, or
+    // procedural with the sun below horizon) so DI's unconditional
+    // excl-table reads are a no-op.
+    if (excl) {
+        _integral_excl = integral_excl;
+        stream << _cdfs_buffer_marginal_excl.copy_from(marginal_cdf_excl.data());
+        stream << _cdfs_buffer_conditional_excl.copy_from(conditional_cdf_excl.data());
+    } else {
+        _integral_excl = integral;
+        stream << _cdfs_buffer_marginal_excl.copy_from(marginal_cdf.data());
+        stream << _cdfs_buffer_conditional_excl.copy_from(conditional_cdf.data());
+    }
 
     _built = true;
     CI_LOG_D("EnvironmentLight built: " << _width << "x" << _height
@@ -98,31 +174,23 @@ void EnvironmentLight::build_cdfs(const float* rgba_data, Stream &stream) noexce
 //==============================================================================
 
 void EnvironmentLight::_update_rotation() noexcept {
-    // Combined rotation: Ry(yaw) * Rx(elevation)
-    // Yaw rotates horizontally, elevation tilts up/down
     float cy = std::cos(_yaw), sy = std::sin(_yaw);
     float ce = std::cos(_elevation), se = std::sin(_elevation);
 
-    // Ry(yaw)
     auto ry = luisa::make_float3x3(
         cy,  0.0f, sy,
         0.0f, 1.0f, 0.0f,
         -sy, 0.0f, cy);
-    // Rx(elevation)
     auto rx = luisa::make_float3x3(
         1.0f, 0.0f, 0.0f,
         0.0f, ce,   -se,
         0.0f, se,    ce);
 
     _rotationMatrix = luisa::make_float3x3(
-        // Row 0: ry * rx[0..2]
         cy * 1.0f + sy * 0.0f,  cy * 0.0f + sy * se,   cy * 0.0f + sy * ce,
-        // Row 1: rx[4..6]
         0.0f, ce, -se,
-        // Row 2: ry * rx[8..10]
         -sy * 1.0f + cy * 0.0f, -sy * 0.0f + cy * se,  -sy * 0.0f + cy * ce);
 
-    // Sun direction (world space) from elevation + yaw
     _sunDirection = luisa::make_float3(ce * sy, se, ce * cy);
 
     _rotationDirty = true;
@@ -163,7 +231,9 @@ void EnvironmentLight::generate_procedural_sky(Stream &stream, uint width, uint 
     _update_rotation();
 
     constexpr float pi = std::numbers::pi_v<float>;
-    luisa::vector<float> pixels(width * height * 4);
+    // float4 element type so the buffer can be borrowed by the compressor
+    // (compressTextureCPU float4 overload) without an intermediate copy.
+    luisa::vector<luisa::float4> pixels(static_cast<size_t>(width) * height);
 
     // Sun direction in envmap-local space (before rotation)
     // Envmap Y-up: theta from +Y, phi from +X toward +Z
@@ -174,13 +244,11 @@ void EnvironmentLight::generate_procedural_sky(Stream &stream, uint width, uint 
     // Use elevation for sun height, yaw=0 for the default sun position in envmap.
     float sun_elev = _elevation;
     float ce = std::cos(sun_elev), se = std::sin(sun_elev);
-    luisa::float3 sun_dir = luisa::make_float3(0.0f, se, ce); // sun at phi=0
 
     // Rayleigh scattering coefficients (sea level, approximate)
     luisa::float3 rayleigh_coeff = luisa::make_float3(5.5e-6f, 13.0e-6f, 22.4e-6f);
     float rayleigh_scale_height = 8500.0f;
 
-    // Mie scattering
     float mie_coeff_val = 21.0e-6f;
     float mie_scale_height = 1200.0f;
     float mie_g = 0.76f; // Henyey-Greenstein asymmetry
@@ -188,116 +256,166 @@ void EnvironmentLight::generate_procedural_sky(Stream &stream, uint width, uint 
     float turbidity = _turbidity;
     float rayleigh_factor = 1.0f + (turbidity - 1.0f) * 0.5f;
 
-    // Mie phase function constant factor
     float mie_phase_factor = (3.0f * (1.0f - mie_g * mie_g)) /
         (8.0f * pi * (2.0f + mie_g * mie_g));
 
     // Sun color (6500K daylight)
     luisa::float3 sun_color = luisa::make_float3(1.0f, 0.95f, 0.85f);
 
-    for (uint j = 0; j < height; ++j) {
-        float v = (static_cast<float>(j) + 0.5f) / static_cast<float>(height);
-        float theta = v * pi;
-        float cos_theta = std::cos(theta);
-        float sin_theta = std::sin(theta);
+    // Per-column azimuth factor toward the sun: with the sun at phi=0,
+    // cos(dir, sun) = sin_theta * (sin_phi * ce) + cos_theta * se, so only
+    // sin_phi varies per column — hoisted out of the per-texel loop.
+    luisa::vector<float> col_sun_az(width);
+    for (uint i = 0; i < width; ++i) {
+        float phi = (static_cast<float>(i) + 0.5f) / static_cast<float>(width) * 2.0f * pi;
+        col_sun_az[i] = std::sin(phi) * ce;
+    }
 
-        for (uint i = 0; i < width; ++i) {
-            float u = (static_cast<float>(i) + 0.5f) / static_cast<float>(width);
-            float phi = u * 2.0f * pi;
+    // Anti-aliased sun disc: the edge ramps across the texel's angular
+    // footprint (half-diagonal on the sphere), coverage-weighted so the
+    // disc's total energy — and with it the CDF importance weight — is
+    // preserved.
+    constexpr float sun_disc_intensity = 1000.0f;
+    const float sun_disc_radius = std::acos(0.99995f); // ~0.01 rad
+    const float d_theta = pi / static_cast<float>(height);
+    const float d_phi = 2.0f * pi / static_cast<float>(width);
 
-            // Direction in envmap-local space (Y-up)
-            luisa::float3 dir = luisa::make_float3(
-                sin_theta * std::cos(phi), cos_theta, sin_theta * std::sin(phi));
+    luisa::float3 ground = luisa::make_float3(0.05f, 0.04f, 0.03f);
 
-            float cos_sun = std::max(luisa::dot(dir, sun_dir), 0.0f);
+        // Rows are independent — band-parallel like the texture loaders;
+        // everything that depends only on the zenith angle is computed once
+        // per row.
+    util::parallel_for(height, 16u, [&](uint64_t y0, uint64_t y1) {
+        for (uint64_t j = y0; j < y1; ++j) {
+            float v = (static_cast<float>(j) + 0.5f) / static_cast<float>(height);
+            float theta = v * pi;
+            float cos_theta = std::cos(theta);
+            float sin_theta = std::sin(theta);
 
-            // Rayleigh phase function: 3/(16*pi) * (1 + cos^2)
-            float rayleigh_phase = 3.0f / (16.0f * pi) * (1.0f + cos_sun * cos_sun);
-
-            // Mie phase function (Henyey-Greenstein)
-            float mie_denom = 1.0f + mie_g * mie_g - 2.0f * mie_g * cos_sun;
-            float mie_phase = mie_phase_factor * (1.0f + cos_sun * cos_sun) /
-                std::pow(std::max(mie_denom, 1e-10f), 1.5f);
-
-            // Air mass (Kasten-Young approximation)
-            float zenith_angle = std::acos(std::max(dir.y, 0.0f));
-            float zenith_deg = zenith_angle * 180.0f / pi;
-            float air_mass = 1.0f / (std::cos(zenith_angle) +
+            // Air mass (Kasten-Young approximation) — function of dir.y only
+            float cos_zenith = std::max(cos_theta, 0.0f);
+            float zenith_deg = std::acos(cos_zenith) * 180.0f / pi;
+            float air_mass = 1.0f / (cos_zenith +
                 0.15f * std::pow(3.885f + 96.0f - zenith_deg, -1.253f));
 
-            // Optical depth
             float rayleigh_od = air_mass * rayleigh_scale_height * rayleigh_factor;
             float mie_od = air_mass * mie_scale_height;
 
-            luisa::float3 extinction_rayleigh = luisa::make_float3(
-                std::exp(-rayleigh_coeff.x * rayleigh_od),
-                std::exp(-rayleigh_coeff.y * rayleigh_od),
-                std::exp(-rayleigh_coeff.z * rayleigh_od));
-            float extinction_mie = std::exp(-mie_coeff_val * mie_od);
             luisa::float3 extinction = luisa::make_float3(
-                extinction_rayleigh.x * extinction_mie,
-                extinction_rayleigh.y * extinction_mie,
-                extinction_rayleigh.z * extinction_mie);
+                std::exp(-rayleigh_coeff.x * rayleigh_od) * std::exp(-mie_coeff_val * mie_od),
+                std::exp(-rayleigh_coeff.y * rayleigh_od) * std::exp(-mie_coeff_val * mie_od),
+                std::exp(-rayleigh_coeff.z * rayleigh_od) * std::exp(-mie_coeff_val * mie_od));
 
-            // Inscattering
-            luisa::float3 rayleigh_inscatter = luisa::make_float3(
-                rayleigh_coeff.x * rayleigh_phase * rayleigh_od,
-                rayleigh_coeff.y * rayleigh_phase * rayleigh_od,
-                rayleigh_coeff.z * rayleigh_phase * rayleigh_od);
-            float mie_inscatter = mie_coeff_val * mie_phase * mie_od * 10.0f;
+            luisa::float3 rayleigh_inscatter_base = rayleigh_coeff * rayleigh_od;
+            float mie_inscatter_base = mie_coeff_val * mie_od * 10.0f;
 
-            // Sun disc + glow
-            float sun_cos = luisa::dot(dir, sun_dir);
-            // Sharp sun disc (angular radius ~0.27 deg ≈ cos > 0.99995)
-            float sun_disc = (sun_cos > 0.99995f) ? 1000.0f : 0.0f;
-            // Exponential glow for sun aureole
-            float sun_glow = std::exp(-(1.0f - sun_cos) * 500.0f) * 5.0f;
+            float ground_factor = std::max(-cos_theta, 0.0f) * 0.1f;
+            float ground_blend = std::clamp(-cos_theta * 10.0f, 0.0f, 1.0f);
 
-            // Combine sky
-            luisa::float3 sky = (rayleigh_inscatter + luisa::make_float3(mie_inscatter)) * sun_color * extinction;
-            sky = sky + sun_color * (sun_disc + sun_glow) * extinction;
+            float half_footprint = 0.5f * std::sqrt(
+                d_theta * d_theta + (sin_theta * d_phi) * (sin_theta * d_phi));
+            float disc_cos_lo = std::cos(sun_disc_radius - half_footprint);
+            float disc_cos_hi = std::cos(sun_disc_radius + half_footprint); // <= hi: fully outside
 
-            // Ground albedo bounce (subtle)
-            float ground_factor = std::max(-dir.y, 0.0f) * 0.1f;
-            sky = sky + _groundAlbedo * ground_factor;
+            auto* pixel_row = pixels.data() + static_cast<size_t>(j) * width;
+            for (uint i = 0; i < width; ++i) {
+                float cos_sun = std::max(sin_theta * col_sun_az[i] + cos_theta * se, 0.0f);
 
-            // Below-horizon blend to dark ground
-            float ground_blend = std::clamp(-dir.y * 10.0f, 0.0f, 1.0f);
-            luisa::float3 ground = luisa::make_float3(0.05f, 0.04f, 0.03f);
-            sky = luisa::make_float3(
-                sky.x * (1.0f - ground_blend) + ground.x * ground_blend,
-                sky.y * (1.0f - ground_blend) + ground.y * ground_blend,
-                sky.z * (1.0f - ground_blend) + ground.z * ground_blend);
+                // Rayleigh phase function.
+                float rayleigh_phase = 3.0f / (16.0f * pi) * (1.0f + cos_sun * cos_sun);
 
-            // Intensity scaling
-            sky = sky * _sunIntensity;
+                // Mie phase function (Henyey-Greenstein); denom >= 1 + g^2 - 2g > 0
+                float mie_denom = 1.0f + mie_g * mie_g - 2.0f * mie_g * cos_sun;
+                float mie_phase = mie_phase_factor * (1.0f + cos_sun * cos_sun) /
+                    (mie_denom * std::sqrt(mie_denom));
 
-            float* pixel = &pixels[(j * width + i) * 4];
-            pixel[0] = std::max(sky.x, 0.0f);
-            pixel[1] = std::max(sky.y, 0.0f);
-            pixel[2] = std::max(sky.z, 0.0f);
-            pixel[3] = 1.0f;
+                float sun_disc = 0.0f;
+                if (cos_sun > disc_cos_hi) {
+                    if (cos_sun >= disc_cos_lo) {
+                        sun_disc = sun_disc_intensity;
+                    } else {
+                        float gamma = std::acos(std::min(cos_sun, 1.0f));
+                        float coverage = std::clamp(
+                            (sun_disc_radius + half_footprint - gamma) /
+                            (2.0f * half_footprint), 0.0f, 1.0f);
+                        sun_disc = sun_disc_intensity * coverage;
+                    }
+                }
+                float sun_glow = std::exp(-(1.0f - cos_sun) * 500.0f) * 5.0f;
+
+                luisa::float3 sky = (rayleigh_inscatter_base * rayleigh_phase
+                    + luisa::make_float3(mie_inscatter_base * mie_phase)) * sun_color * extinction;
+                sky = sky + sun_color * (sun_disc + sun_glow) * extinction;
+
+                sky = sky + _groundAlbedo * ground_factor;
+                sky = luisa::make_float3(
+                    sky.x * (1.0f - ground_blend) + ground.x * ground_blend,
+                    sky.y * (1.0f - ground_blend) + ground.y * ground_blend,
+                    sky.z * (1.0f - ground_blend) + ground.z * ground_blend);
+
+                sky = sky * _sunIntensity;
+
+                pixel_row[i] = luisa::make_float4(std::max(sky.x, 0.0f),
+                                                  std::max(sky.y, 0.0f),
+                                                  std::max(sky.z, 0.0f),
+                                                  1.0f);
+            }
         }
-    }
+    });
 
-    auto envmap_image = _device.create_image<float>(luisa::compute::PixelStorage::FLOAT4, width, height);
-    stream << envmap_image.copy_from(pixels.data());
-    auto compressed = TextureConverter::compressTexture(envmap_image, _device, stream, PixelStorage::BC6);
-    // Keep the uncompressed source when compression is skipped (size gates,
-    // missing extension) — an invalid image would bind a null SRV.
+    // Compress straight from the CPU pixels (float4 overload borrows the
+    // buffer — no copy, no uncompressed GPU image; a GPU source would be
+    // uploaded only to be downloaded again inside the compressor, 8 MiB each
+    // way per turbidity regen).
+    auto compressed = TextureConverter::compressTextureCPU(width, height, pixels.data(), _device, stream, PixelStorage::BC6);
+    // Keep an uncompressed FLOAT4 upload when compression is skipped (size
+    // gates, missing extension) — an invalid image would bind a null SRV.
+    // Either way the replaced envmap is retired: sky regenerations fire from
+    // UI while the previous sky is still referenced by this frame's queued
+    // work.
+    core::GpuGraveyard::instance().retire(std::move(_envmap));
     if (compressed.valid()) {
-        envmap_image.release();
         _envmap = std::move(compressed);
     } else {
+        auto envmap_image = _device.create_image<float>(luisa::compute::PixelStorage::FLOAT4, width, height, 1u, true);
+        // simultaneous_access — the envmap is read by compute (shade/composite)
+        // and by the raster prims (graphics queue, litFunc) in the same frame;
+        // the D3D12 backend rejects cross-queue image reads on
+        // non-simultaneous-access resources.
+        stream << envmap_image.copy_from(reinterpret_cast<const float*>(pixels.data()));
         _envmap = std::move(envmap_image);
     }
     _width = width;
     _height = height;
     _isProcedural = true;
-    build_cdfs(pixels.data(), stream);
+
+    // Analytic sun stream: moves the sun disc's CDF mass out of the env
+    // stream. The disc (with its AA ramp) spans sun_disc_radius + one texel
+    // half-diagonal around the envmap-local sun; the excluded CDF zeroes
+    // exactly the texel centers within excl_radius, and the SAMPLING cone
+    // adds one more half-diagonal so every zeroed texel lies entirely
+    // inside it (no p_hat>0 direction without a stream). Stream off (sun
+    // below horizon) keeps the excluded pair == original.
+    constexpr float two_pi = 2.0f * std::numbers::pi_v<float>;
+    const float half_diag = 0.5f * std::sqrt(d_theta * d_theta + d_phi * d_phi);
+    const float excl_radius = sun_disc_radius + half_diag;
+    const float cone_radius = excl_radius + half_diag + 1e-3f;
+    _sunStreamValid = _elevation > 0.005f;
+    _sunCosRadius   = std::cos(cone_radius);
+    _sunInvOmega    = 1.0f / (two_pi * (1.0f - std::cos(cone_radius)));
+
+    // Merged CDF build: original + excluded pair in one row walk (shares the
+    // per-texel luminance read and sin_theta). The envmap-local sun
+    // (generation bakes elevation at phi = pi/2; the world direction is
+    // env_rotation * this vector, evaluated in the shaders with the same
+    // matrix/operator uv_to_direction uses) and the exclusion radius are
+    // only read while the stream is live — a below-horizon build mirrors the
+    // excluded pair from the original inside build_cdfs.
+    build_cdfs(reinterpret_cast<const float*>(pixels.data()), stream,
+        luisa::make_float3(0.0f, se, ce), std::cos(excl_radius));
 
     CI_LOG_D("EnvironmentLight: Procedural sky generated (" << width << "x" << height
-        << ", elev=" << (_elevation * 180.0f / pi) << "deg"
+        << ", elev=" << (_elevation * 180.0f / pi)
         << ", turb=" << _turbidity << ")");
 }
 
@@ -322,7 +440,7 @@ void LightSampler::build(Stream &stream, const scene::Geometry &geometry,
                          const MaterialPool &material_pool) noexcept {
     _collect_emissive_tris(geometry, material_pool);
     _build_alias_table(stream);
-    _upload_to_gpu(stream);
+    _upload_to_gpu(stream, static_cast<uint>(geometry.instances().size()));
 }
 
 void LightSampler::build(Stream &stream, const scene::Geometry &geometry,
@@ -333,20 +451,68 @@ void LightSampler::build(Stream &stream, const scene::Geometry &geometry,
 }
 
 void LightSampler::build_envmap(uint width, uint height, const float* rgba_data, Stream &stream) noexcept {
-    auto envmap_image = _device.create_image<float>(luisa::compute::PixelStorage::FLOAT4, width, height);
-    stream << envmap_image.copy_from(rgba_data);
-    auto compressed = TextureConverter::compressTexture(envmap_image, _device, stream, PixelStorage::BC6);
-    // Keep the uncompressed source when compression is skipped (size gates,
-    // missing extension) — an invalid image would bind a null SRV.
+    // Compress straight from the CPU pixels — skips creating/uploading the
+    // RGBA32F GPU image (128 MiB at 4K) that the compressor would only
+    // download again. NOT LC's release() to drop a GPU source — release()
+    // hands ownership away without destroying, so the discarded
+    // ResourceCreationInfo leaked that image on every load.
+    auto compressed = TextureConverter::compressTextureCPU(width, height, rgba_data, _device, stream, PixelStorage::BC6);
+    // Keep an uncompressed FLOAT4 upload when compression is skipped (size
+    // gates, missing extension) — an invalid image would bind a null SRV.
+    // Retire the replaced envmap: user LUT/envmap loads fire from UI with the
+    // previous envmap still referenced by queued dispatches.
+    core::GpuGraveyard::instance().retire(std::move(_env_light._envmap));
     if (compressed.valid()) {
         _env_light._envmap = std::move(compressed);
-        envmap_image.release();
     } else {
+        auto envmap_image = _device.create_image<float>(luisa::compute::PixelStorage::FLOAT4, width, height, 1u, true);
+        // simultaneous_access — the envmap is read by compute (shade/composite)
+        // and by the raster prims (graphics queue, litFunc) in the same frame;
+        // the D3D12 backend rejects cross-queue image reads on
+        // non-simultaneous-access resources.
+        stream << envmap_image.copy_from(rgba_data);
         _env_light._envmap = std::move(envmap_image);
     }
     _env_light._width = width;
     _env_light._height = height;
+    // User envmap replaces any procedural sky — analytic sun stream off.
+    _env_light._sunStreamValid = false;
+    _env_light._sunCosRadius   = -2.0f;
+    _env_light._sunInvOmega    = 0.0f;
     _env_light.build_cdfs(rgba_data, stream);
+}
+
+void LightSampler::build_envmap(uint width, uint height, const float4* rgba_data, Stream &stream) noexcept {
+    // Compress straight from the CPU pixels — the float4 overload borrows the
+    // buffer with no intermediate copy, and no uncompressed GPU image is ever
+    // created (a GPU source would be uploaded only to be downloaded again
+    // inside the compressor, 128 MiB each way at 4K). NOT LC's release() to
+    // drop a GPU source — release() hands ownership away without destroying,
+    // so the discarded ResourceCreationInfo leaked that image on every load.
+    auto compressed = TextureConverter::compressTextureCPU(width, height, rgba_data, _device, stream, PixelStorage::BC6);
+    // Keep an uncompressed FLOAT4 upload when compression is skipped (size
+    // gates, missing extension) — an invalid image would bind a null SRV.
+    // Retire the replaced envmap: user LUT/envmap loads fire from UI with the
+    // previous envmap still referenced by queued dispatches.
+    core::GpuGraveyard::instance().retire(std::move(_env_light._envmap));
+    if (compressed.valid()) {
+        _env_light._envmap = std::move(compressed);
+    } else {
+        auto envmap_image = _device.create_image<float>(luisa::compute::PixelStorage::FLOAT4, width, height, 1u, true);
+        // simultaneous_access — the envmap is read by compute (shade/composite)
+        // and by the raster prims (graphics queue, litFunc) in the same frame;
+        // the D3D12 backend rejects cross-queue image reads on
+        // non-simultaneous-access resources.
+        stream << envmap_image.copy_from(reinterpret_cast<const float*>(rgba_data));
+        _env_light._envmap = std::move(envmap_image);
+    }
+    _env_light._width = width;
+    _env_light._height = height;
+    // User envmap replaces any procedural sky — analytic sun stream off.
+    _env_light._sunStreamValid = false;
+    _env_light._sunCosRadius   = -2.0f;
+    _env_light._sunInvOmega    = 0.0f;
+    _env_light.build_cdfs(reinterpret_cast<const float*>(rgba_data), stream);
 }
 
 void LightSampler::build_envmap(const ci::Surface32f &surface, Stream &stream) noexcept {
@@ -356,17 +522,15 @@ void LightSampler::build_envmap(const ci::Surface32f &surface, Stream &stream) n
     if (surface.hasAlpha()) {
         build_envmap(width, height, surface.getData(), stream);
     } else {
-        // Pack into RGBA float array
-        luisa::vector<float> pixels(width * height * 4);
-        float* ptr = pixels.data();
+        // Pack into an aligned float4 vector — borrowed by the compressor
+        // without another copy.
+        luisa::vector<float4> pixels(static_cast<size_t>(width) * height);
+        auto* ptr = pixels.data();
 
         auto iter = surface.getIter();
         while (iter.line()) {
             while (iter.pixel()) {
-                *ptr++ = iter.r();
-                *ptr++ = iter.g();
-                *ptr++ = iter.b();
-                *ptr++ = 1.f;
+                *ptr++ = luisa::make_float4(iter.r(), iter.g(), iter.b(), 1.f);
             }
         }
 
@@ -406,7 +570,51 @@ void LightSampler::update_weights(Stream &stream, const MaterialPool &material_p
     _total_power_inv = (_total_power > 0.0f) ? (1.0f / _total_power) : 0.0f;
 
     _build_alias_table(stream);
-    _upload_to_gpu(stream);
+    // Lights-only refresh: an emission/visibility re-gate changes powers and
+    // pdfs but never vertices, normals, or the instance→light topology, so
+    // the vertex buffer and _instanceToLightBase stay as-is.
+    _upload_lights(stream);
+}
+
+void LightSampler::update_emissions(Stream &stream, const MaterialPool &material_pool,
+                                    const scene::Geometry &geometry,
+                                    luisa::span<const uint> material_ids) noexcept {
+    if (_emissive_tris_cpu.empty()) return;
+
+    // Expand material ids → record indices via the reverse map and
+    // recompute emission/power for those records only. The visibility gate
+    // is re-applied per record — rec.power == 0 conflates "hidden instance"
+    // with "dark material" and must not be blindly overwritten with
+    // luminance * area. Materials with no emissive records are a no-op
+    // (they were never collected — becoming-emissive needs rebuild()).
+    for (uint mat_id : material_ids) {
+        auto it = _materialToRecords.find(mat_id);
+        if (it == _materialToRecords.end()) continue;
+        const auto &material = material_pool.getMaterial(mat_id);
+        luisa::float3 emission = material.data.emission;
+        float luminance_val = dot(emission, make_float3(0.2126f, 0.7152f, 0.0722f));
+        for (uint rec_idx : it->second) {
+            auto &rec = _emissive_tris_cpu[rec_idx];
+            rec.emission = emission;
+            float base_power = luminance_val * rec.area;
+            rec.power = geometry.is_instance_visible(rec.instance_id) ? base_power : 0.0f;
+        }
+    }
+
+    // Full-vector double re-sum, not an incremental delta: the alias table
+    // normalizes by the same double sum the claimed pdf anchors to (see
+    // update_weights) — exactness over the O(N)-arithmetic-only re-add.
+    double total_power = 0.0;
+    for (const auto &rec : _emissive_tris_cpu)
+        total_power += rec.power;
+    _total_power = static_cast<float>(total_power);
+    _total_power_inv = (_total_power > 0.0f) ? (1.0f / _total_power) : 0.0f;
+
+    _build_alias_table(stream);
+    // Full-buffer lights upload (pdfs are globally normalized — every row's
+    // pdf shifts with the new total), no vertex refetch, no instance-map
+    // rebuild.
+    _upload_lights(stream);
 }
 
 void LightSampler::update_transforms(Stream &stream, const scene::Geometry &geometry,
@@ -415,20 +623,14 @@ void LightSampler::update_transforms(Stream &stream, const scene::Geometry &geom
     uint n = _total_emissive_count;
     if (n == 0) return;
 
-    _vertex_staging.resize(n);
-
     if (scale_changed) {
-        // Full recompute: areas, powers, alias table, vertices
-        _light_staging.resize(n);
         double total_power = 0.0; // double-accumulate, round once (see update_weights)
 
         for (uint i = 0; i < n; ++i) {
             auto &rec = _emissive_tris_cpu[i];
 
-            // Recompute area from current transform
             rec.area = _triangle_area(*rec.shape, rec.primitive_id);
 
-            // Recompute power
             const auto &material = material_pool.getMaterial(rec.material_index);
             luisa::float3 emission = material.data.emission;
             float luminance_val = dot(emission, make_float3(0.2126f, 0.7152f, 0.0722f));
@@ -439,61 +641,20 @@ void LightSampler::update_transforms(Stream &stream, const scene::Geometry &geom
             float base_power = luminance_val * rec.area;
             rec.power = geometry.is_instance_visible(rec.instance_id) ? base_power : 0.0f;
             total_power += rec.power;
-
-            _light_staging[i].instance_id    = rec.instance_id;
-            _light_staging[i].primitive_id   = rec.primitive_id;
-            _light_staging[i].area           = rec.area;
-            _light_staging[i].ex             = emission.x;
-            _light_staging[i].ey             = emission.y;
-            _light_staging[i].ez             = emission.z;
-
-            // Recompute world-space vertices + light normal
-            _get_triangle_vertices(*rec.shape, rec.primitive_id,
-                _vertex_staging[i].v0, _vertex_staging[i].v1, _vertex_staging[i].v2);
-            luisa::float3 ln = triangle_world_normal(
-                _vertex_staging[i].v0, _vertex_staging[i].v1, _vertex_staging[i].v2);
-            _light_staging[i].nx = ln.x;
-            _light_staging[i].ny = ln.y;
-            _light_staging[i].nz = ln.z;
         }
 
         _total_power = static_cast<float>(total_power);
         _total_power_inv = (_total_power > 0.0f) ? (1.0f / _total_power) : 0.0f;
 
-        // Fill pdfs after total_power is known
-        for (uint i = 0; i < n; ++i)
-            _light_staging[i].pdf = (_total_power > 0.0f) ? (_emissive_tris_cpu[i].power * _total_power_inv) : 0.0f;
-
         _build_alias_table(stream);
-        stream << _triangle_lights.copy_from(_light_staging.data());
-        stream << _triangle_vertices.copy_from(_vertex_staging.data());
-    } else {
-        // Affine-only: re-upload vertex positions AND light normals (a stored
-        // normal would go stale under rotation). Staging is refilled fully from
-        // CPU records — it may be empty when this runs before any scale_changed
-        // pass (_upload_to_gpu fills a local vector, not _light_staging).
-        _light_staging.resize(n);
-        for (uint i = 0; i < n; ++i) {
-            const auto &rec = _emissive_tris_cpu[i];
-            _light_staging[i].instance_id    = rec.instance_id;
-            _light_staging[i].primitive_id   = rec.primitive_id;
-            _light_staging[i].area           = rec.area;
-            _light_staging[i].ex             = rec.emission.x;
-            _light_staging[i].ey             = rec.emission.y;
-            _light_staging[i].ez             = rec.emission.z;
-            _light_staging[i].pdf            = (_total_power > 0.0f) ? (rec.power * _total_power_inv) : 0.0f;
-
-            _get_triangle_vertices(*rec.shape, rec.primitive_id,
-                _vertex_staging[i].v0, _vertex_staging[i].v1, _vertex_staging[i].v2);
-            luisa::float3 ln = triangle_world_normal(
-                _vertex_staging[i].v0, _vertex_staging[i].v1, _vertex_staging[i].v2);
-            _light_staging[i].nx = ln.x;
-            _light_staging[i].ny = ln.y;
-            _light_staging[i].nz = ln.z;
-        }
-        stream << _triangle_lights.copy_from(_light_staging.data());
-        stream << _triangle_vertices.copy_from(_vertex_staging.data());
     }
+
+    // Both branches refresh vertices AND light normals (a stored normal
+    // would go stale under rotation); _upload_lights re-serializes the
+    // scalar rows (pdfs from the cached powers/total — unchanged on the
+    // affine-only path).
+    _upload_vertices(stream);
+    _upload_lights(stream);
 }
 
 //==============================================================================
@@ -517,18 +678,16 @@ void LightSampler::_collect_emissive_tris(
     for (uint idx : geometry.light_indices()) {
         const auto *shape = instances[idx].get_shape();
 
-        // Per-INSTANCE layer-0 material (B1): the instance's own layer pack,
+        // Per-INSTANCE layer-0 material: the instance's own layer pack,
         // not the shape's — prototype instances may override the prototype.
         const uint mat_idx = instances[idx]._material_layers & 0xFFu;
 
-        // skip dark geom
         if (mat_idx == 0xFFu) continue;  // layer unused
         const auto &material = material_pool.getMaterial(mat_idx);
         float3 emission = material.data.emission;
         float luminance_val = dot(emission, make_float3(0.2126f, 0.7152f, 0.0722f));
         if (luminance_val <= 0.001f) continue;
 
-        // skip zero size geom
         const auto& matrix = shape->transform()->matrix();
         if(shape->transform()->is_dirty() &&
           (luisa::dot(matrix.cols[0].xyz(), matrix.cols[0].xyz()) +
@@ -547,8 +706,11 @@ void LightSampler::_collect_emissive_tris(
             float area = _triangle_area(*shape, prim_id);
             float power = visible ? (luminance_val * area) : 0.0f;
 
-            if (visible && power <= 0.0f) continue;
-
+            // Zero-power records (hidden lights AND visible zero-area
+            // triangles) are KEPT: the BRDF-hit arm addresses lights as
+            // light_base + primitive_id, so skipping a primitive would
+            // mis-address every record after it. pdf == 0 makes sampling
+            // and the BRDF-hit arm skip them.
             EmissiveTriangleRecord tri;
             tri.shape = shape;
             tri.instance_id = tlas_index;
@@ -569,18 +731,16 @@ void LightSampler::_collect_emissive_tris(
         const auto *shape = instance.get_shape();
         if (!shape || shape->properties() & scene::PROPERTY_HAS_LIGHT) { tlas_idx++; continue; }
 
-        // Per-INSTANCE layer-0 material (B1) — same rule as the light-flagged
+        // Per-INSTANCE layer-0 material — same rule as the light-flagged
         // scan above: prototype instances carry their own layer pack.
         const uint mat_idx = instance._material_layers & 0xFFu;
         if (mat_idx == 0xFFu) { tlas_idx++; continue; }  // layer unused
 
-        // skip dark geom
         const auto &material = material_pool.getMaterial(mat_idx);
         float3 emission = material.data.emission;
         float luminance_val = dot(emission, make_float3(0.2126f, 0.7152f, 0.0722f));
         if (luminance_val <= 0.001f) { tlas_idx++; continue; }
 
-        // skip zero size geom
         const auto& matrix = shape->transform()->matrix();
         if (shape->transform()->is_dirty() &&
            (luisa::dot(matrix.cols[0].xyz(), matrix.cols[0].xyz()) +
@@ -594,8 +754,8 @@ void LightSampler::_collect_emissive_tris(
             float area = _triangle_area(*shape, prim_id);
             float power = visible ? (luminance_val * area) : 0.0f;
 
-            if (visible && power <= 0.0f) continue;
-
+            // Zero-power records kept for BRDF-hit contiguity (see the
+            // light-flagged scan above).
             EmissiveTriangleRecord tri;
             tri.shape = shape;
             tri.instance_id = tlas_idx;
@@ -618,7 +778,6 @@ void LightSampler::_collect_emissive_tris(
     _total_power_inv = (_total_power > 0.0f) ? (1.0f / _total_power) : 0.0f;
     _emissive_count_inv = (_total_emissive_count > 0u) ? (1.0f / _total_emissive_count_float) : 0.0f;
 
-    // Build reverse mapping: material_index -> [record indices]
     _materialToRecords.clear();
     for (uint i = 0; i < _emissive_tris_cpu.size(); ++i) {
         _materialToRecords[_emissive_tris_cpu[i].material_index].push_back(i);
@@ -745,37 +904,37 @@ luisa::vector<AliasEntry> LightSampler::build_alias_table_cpu(
     // bucket pdfs > 1, so the realized selection distribution drifts away
     // from power/total, which every consumer assumes when it divides by
     // TriangleLight::pdf.
-    luisa::vector<std::pair<uint, float>> small, large;
-    small.reserve(count);
-    large.reserve(count);
+    // (Naming note: "smallWork/largeWork", not small/large — rpcndr.h (pulled
+    // in via the GpuGraveyard include chain) #defines small as char.)
+    luisa::vector<std::pair<uint, float>> smallWork, largeWork;
+    smallWork.reserve(count);
+    largeWork.reserve(count);
 
     for (size_t i = 0; i < count; ++i) {
         float residual = clamped[i] * avg_inv;
-        if (residual < 1.0f) small.emplace_back(static_cast<uint>(i), residual);
-        else                 large.emplace_back(static_cast<uint>(i), residual);
+        if (residual < 1.0f) smallWork.emplace_back(static_cast<uint>(i), residual);
+        else                 largeWork.emplace_back(static_cast<uint>(i), residual);
     }
 
-    while (!small.empty() && !large.empty()) {
-        auto [l, l_resid] = small.back();
-        auto [g, g_resid] = large.back();
-        small.pop_back();
-        large.pop_back();
+    while (!smallWork.empty() && !largeWork.empty()) {
+        auto [l, l_resid] = smallWork.back();
+        auto [g, g_resid] = largeWork.back();
+        smallWork.pop_back();
+        largeWork.pop_back();
 
         set_entry(l, g, std::min(l_resid, 1.0f));
 
-        // g donates (1 - l_resid) of a bucket from its residual.
         const float g_resid_new = (g_resid + l_resid) - 1.0f;
-        if (g_resid_new < 1.0f) small.emplace_back(g, g_resid_new);
-        else                    large.emplace_back(g, g_resid_new);
+        if (g_resid_new < 1.0f) smallWork.emplace_back(g, g_resid_new);
+        else                    largeWork.emplace_back(g, g_resid_new);
     }
 
     // Each pop fills one bucket exactly and mass is conserved, so exact
     // arithmetic leaves every leftover with residual == 1.0 — a full
     // self-alias bucket is the correct close-out and only float drift
-    // remains. (Reaching this with genuinely below-average residuals is
-    // impossible once residuals are carried; that was the old close-out bug.)
-    for (auto [g, resid] : large) { (void)resid; set_entry(g, g, 1.0f); }
-    for (auto [l, resid] : small) { (void)resid; set_entry(l, l, 1.0f); }
+    // remains.
+    for (auto [g, resid] : largeWork) { (void)resid; set_entry(g, g, 1.0f); }
+    for (auto [l, resid] : smallWork) { (void)resid; set_entry(l, l, 1.0f); }
 
     return alias_table;
 }
@@ -790,8 +949,10 @@ void LightSampler::_build_alias_table(Stream &stream) noexcept {
 
     auto alias_table = build_alias_table_cpu(weights.data(), n, _uniform_sampling);
 
-    if (!_alias_table || _alias_table.size() != n)
+    if (!_alias_table || _alias_table.size() != n) {
+        core::GpuGraveyard::instance().retire(std::move(_alias_table));
         _alias_table = _device.create_buffer<AliasEntry>(n);
+    }
     stream << _alias_table.copy_from(alias_table.data());
 }
 
@@ -799,13 +960,15 @@ void LightSampler::_build_alias_table(Stream &stream) noexcept {
 // Upload to GPU
 //==============================================================================
 
-void LightSampler::_upload_to_gpu(Stream &stream) noexcept {
-    uint n = _total_emissive_count;
-
+void LightSampler::_upload_instance_map(Stream &stream, uint total_instances) noexcept {
     uint max_inst = 0u;
     for (const auto &tri : _emissive_tris_cpu)
         max_inst = std::max(max_inst, tri.instance_id);
-    _instanceCount = max_inst + 1u;
+    // Cover EVERY instance id, not just emissive ones: a BRDF hit on a
+    // non-emissive instance would otherwise read past the buffer (returns 0
+    // on D3D12, which passes the ~0u sentinel test and mis-addresses the
+    // light records).
+    _instanceCount = std::max(max_inst + 1u, total_instances);
 
     luisa::vector<uint> inst_to_light(_instanceCount, ~0u);
     for (const auto &tri : _emissive_tris_cpu) {
@@ -814,11 +977,70 @@ void LightSampler::_upload_to_gpu(Stream &stream) noexcept {
             base = tri.triangle_index;
     }
 
-    if (!_instanceToLightBase || _instanceToLightBase.size() != _instanceCount)
+    if (!_instanceToLightBase || _instanceToLightBase.size() != _instanceCount) {
+        core::GpuGraveyard::instance().retire(std::move(_instanceToLightBase));
         _instanceToLightBase = _device.create_buffer<uint>(_instanceCount);
+    }
     stream << _instanceToLightBase.copy_from(inst_to_light.data());
+}
 
-    if (n == 0) {
+void LightSampler::_upload_vertices(Stream &stream) noexcept {
+    uint n = _total_emissive_count;
+    _vertex_staging.resize(n);
+    _light_staging.resize(n);   // normals are staged into the lights rows
+    for (uint i = 0; i < n; ++i) {
+        const auto &src = _emissive_tris_cpu[i];
+        if (src.shape) {
+            _get_triangle_vertices(*src.shape, src.primitive_id,
+                _vertex_staging[i].v0, _vertex_staging[i].v1, _vertex_staging[i].v2);
+            luisa::float3 ln = triangle_world_normal(
+                _vertex_staging[i].v0, _vertex_staging[i].v1, _vertex_staging[i].v2);
+            _light_staging[i].nx = ln.x;
+            _light_staging[i].ny = ln.y;
+            _light_staging[i].nz = ln.z;
+        } else {
+            _vertex_staging[i].v0 = make_float3(0.0f);
+            _vertex_staging[i].v1 = make_float3(0.0f);
+            _vertex_staging[i].v2 = make_float3(0.0f);
+            _light_staging[i].nx = 0.0f;
+            _light_staging[i].ny = 0.0f;
+            _light_staging[i].nz = 0.0f;
+        }
+    }
+    if (!_triangle_vertices || _triangle_vertices.size() != n) {
+        core::GpuGraveyard::instance().retire(std::move(_triangle_vertices));
+        _triangle_vertices = _device.create_buffer<TriangleVertexData>(n);
+    }
+    stream << _triangle_vertices.copy_from(_vertex_staging.data());
+}
+
+void LightSampler::_upload_lights(Stream &stream) noexcept {
+    uint n = _total_emissive_count;
+    _light_staging.resize(n);
+    for (uint i = 0; i < n; ++i) {
+        const auto &src = _emissive_tris_cpu[i];
+        _light_staging[i].instance_id    = src.instance_id;
+        _light_staging[i].primitive_id   = src.primitive_id;
+        _light_staging[i].area           = src.area;
+        _light_staging[i].pdf            = (_total_power > 0.0f) ? (src.power * _total_power_inv) : 0.0f;
+        _light_staging[i].ex             = src.emission.x;
+        _light_staging[i].ey             = src.emission.y;
+        _light_staging[i].ez             = src.emission.z;
+        // nx/ny/nz untouched here — they hold the world normals staged by the
+        // last _upload_vertices (build / update_transforms), which emission
+        // and power edits cannot invalidate.
+    }
+    if (!_triangle_lights || _triangle_lights.size() != n) {
+        core::GpuGraveyard::instance().retire(std::move(_triangle_lights));
+        _triangle_lights = _device.create_buffer<TriangleLight>(n);
+    }
+    stream << _triangle_lights.copy_from(_light_staging.data());
+}
+
+void LightSampler::_upload_to_gpu(Stream &stream, uint total_instances) noexcept {
+    _upload_instance_map(stream, total_instances);
+
+    if (_total_emissive_count == 0) {
         // Env-only scene (no emissive geometry): allocate 1-element stub
         // buffers so shader binding stays valid. Every kernel guards local-
         // light reads with `emissive_count > 0`, so these stubs are never
@@ -831,46 +1053,8 @@ void LightSampler::_upload_to_gpu(Stream &stream) noexcept {
         return;
     }
 
-    luisa::vector<TriangleLight> triangle_lights(n);
-    luisa::vector<TriangleVertexData> triangle_vertices(n);
-
-    for (uint i = 0; i < n; ++i) {
-        const auto &src = _emissive_tris_cpu[i];
-
-        triangle_lights[i].instance_id    = src.instance_id;
-        triangle_lights[i].primitive_id   = src.primitive_id;
-        triangle_lights[i].area           = src.area;
-        triangle_lights[i].pdf            = (_total_power > 0.0f) ? (src.power * _total_power_inv) : 0.0f;
-        triangle_lights[i].ex             = src.emission.x;
-        triangle_lights[i].ey             = src.emission.y;
-        triangle_lights[i].ez             = src.emission.z;
-        triangle_lights[i].nx = 0.0f;
-        triangle_lights[i].ny = 0.0f;
-        triangle_lights[i].nz = 0.0f;
-
-        if (src.shape) {
-            luisa::float3 v0, v1, v2;
-            _get_triangle_vertices(*src.shape, src.primitive_id, v0, v1, v2);
-            triangle_vertices[i].v0 = v0;
-            triangle_vertices[i].v1 = v1;
-            triangle_vertices[i].v2 = v2;
-            luisa::float3 ln = triangle_world_normal(v0, v1, v2);
-            triangle_lights[i].nx = ln.x;
-            triangle_lights[i].ny = ln.y;
-            triangle_lights[i].nz = ln.z;
-        } else {
-            triangle_vertices[i].v0 = make_float3(0.0f);
-            triangle_vertices[i].v1 = make_float3(0.0f);
-            triangle_vertices[i].v2 = make_float3(0.0f);
-        }
-    }
-
-    if (!_triangle_lights || _triangle_lights.size() != n)
-        _triangle_lights = _device.create_buffer<TriangleLight>(n);
-    if (!_triangle_vertices || _triangle_vertices.size() != n)
-        _triangle_vertices = _device.create_buffer<TriangleVertexData>(n);
-    stream << _triangle_lights.copy_from(triangle_lights.data());
-    stream << _triangle_vertices.copy_from(triangle_vertices.data());
+    _upload_vertices(stream);
+    _upload_lights(stream);
 }
 
 //==============================================================================
@@ -888,8 +1072,7 @@ auto LightSampler::sample_light(const Float &u) const noexcept {
         entry.triangle_index, entry.alias_index);
     // Claim pdf = the selected triangle's power/total — the same value every
     // consumer divides the contribution by. entry.pdf is the bucket
-    // acceptance probability (n/sum-normalized), NOT a sampling pdf; the old
-    // entry.pdf * _total_power_inv here was dimensionally wrong.
+    // acceptance probability (n/sum-normalized), NOT a sampling pdf.
     auto tri = _triangle_lights->read(selected_index);
     Float pdf = tri.pdf;
     return std::make_pair(selected_index, pdf);
@@ -905,8 +1088,7 @@ auto LightSampler::sample_light_with_uv(const Float3 &u) const noexcept {
     UInt selected_index = ite(u_scaled - cast<float>(idx) < entry.pdf,
         entry.triangle_index, entry.alias_index);
     // u.x drives table selection; u.y/u.z sample the triangle surface with
-    // the sqrt trick (same convention as the DI presample kernel). The old
-    // Float2 signature reused u.x for both, correlating selection and point.
+    // the sqrt trick (same convention as the DI presample kernel).
     Float su = sqrt(u.y);
     Float2 uv = make_float2(1.0f - su, u.z * su);
     auto tri = _triangle_lights->read(selected_index);
@@ -915,8 +1097,7 @@ auto LightSampler::sample_light_with_uv(const Float3 &u) const noexcept {
 
 Float LightSampler::light_pdf(const UInt &triangle_index) const noexcept {
     if (_total_emissive_count == 0u) return 0.0f;
-    // Claim pdf of the requested triangle (power/total) — the old code
-    // returned _total_power_inv, a different quantity entirely.
+    // Claim pdf of the requested triangle (power/total).
     auto tri = _triangle_lights->read(min(triangle_index, _total_emissive_count - 1u));
     return tri.pdf;
 }
@@ -973,4 +1154,4 @@ Buffer<EmissiveTriangle> create_emissive_buffer(
         std::max(emissives.size(), size_t{1}));
 }
 
-} // namespace newtype::render
+}

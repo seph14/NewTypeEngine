@@ -1,6 +1,5 @@
 //==============================================================================
 // TetCageScene — tetrahedral-cage wind spike (Stage 2 validation scene)
-// (src/tests/TetCageScene.cpp, docs/tetrahedral-cage-prototype.md)
 //
 // Renders N animated copies of a caged VAT mesh (default: ginkgo) through
 // scene::TetCageGeometry — static shared per-tet piece BLASes, one TLAS
@@ -17,17 +16,20 @@
 //     against "Procedural reference" diffs the piecewise-linear cage
 //     approximation against the exact deformation.
 //
-// Copy count: NT_TETCAGE_COPIES environment variable (default 6) — set before
-// launch; instances are created at build time. NT_TETCAGE_ASSET (default
-// "ginkgo/ginkgo0") picks the content under assets/models/ — any .tetcage +
-// matching .vat pair (e.g. "northwall/NorthWall_t5" with NT_TETCAGE_VAT_TOPO=5
-// for the packed V1 file). NT_TETCAGE_PROC_COPIES (default 1) adds that many
-// type-3 procedural instances for the update-cost comparison (they render at
-// the identity transform — the procedural path has no per-instance
-// translation). NT_TETCAGE_CPU_PATH=1 forces the readback path (wind readback
+// Copy count: NT_TETCAGE_COPIES environment variable (range 1..1024, default
+// 1024) — set before launch; instances are created at build time.
+// NT_TETCAGE_ASSET (default "ginkgo/ginkgo0") picks the content under
+// assets/models/ — any .tetcage + matching .vat pair (e.g.
+// "northwall/NorthWall_t5" with NT_TETCAGE_VAT_TOPO=5 for the packed V1
+// file). Assets with baked v2 keyframes play through the built-in lerp mode
+// instead of the wind shader (NT_TETCAGE_FORCE_WIND=1 overrides); the UI
+// switches to playback controls. NT_TETCAGE_PROC_COPIES (default 1) adds
+// that many procedural instances for the A/B comparison — type-3 wind for
+// wind assets, a VAT instance at copy 0's playback time for keyframe assets.
+// NT_TETCAGE_CPU_PATH=1 forces the readback path (deform dispatch + readback
 // + CPU solve + per-instance setShapeTransform) — the A/B validation baseline
-// against the default GPU solve path (wind + TetSolve kernels, matrices reach
-// the TLAS from the device; see docs/TLAS-instance-transform-updates.md).
+// against the default GPU solve path. NT_TETCAGE_CAM_INSIDE=1 puts the camera
+// at the centre of copy 0's rest bounds (seam-escape measurement).
 //
 // Contents: ground plane, the copy row, one local area light. The "Engine"
 // window carries the wind controls + cage stats (update time, instance/VRAM
@@ -48,6 +50,7 @@
 #include "newtype/scene/LightShape.h"
 #include "newtype/scene/TetCageGeometry.h"
 #include "newtype/render/Material.h"
+#include "newtype/render/TextureConverter.h"
 #include "newtype/util/Camera.h"
 #include "newtype/util/TypeConv.h"
 
@@ -71,13 +74,12 @@ namespace fs = std::filesystem;
 
 inline constexpr const char* kCageWindShader = "tetcage_cage_wind";
 inline constexpr const char* kProcWindShader = "tetcage_proc_wind";
-inline constexpr uint kCageWindBlock = 256u;  // cage-wind y-dim (vert stride)
+inline constexpr uint kCageWindBlock = 256u;
 
 //==============================================================================
-// Wind shader registrations — the analytic bend moved out of the engine.
-// They live in their own namespace with ONLY the LuisaCompute
-// using-directives: the scene TU's cinder/glm usings would otherwise hijack
-// the DSL math names (dot/cross/length/min/...).
+// Wind shader registrations — they live in their own namespace with ONLY the
+// LuisaCompute using-directives: the scene TU's cinder/glm usings would
+// otherwise hijack the DSL math names (dot/cross/length/min/...).
 //==============================================================================
 namespace wind_shaders {
 // ONLY luisa::compute here — the host luisa namespace carries conflicting
@@ -112,10 +114,9 @@ void register_cage(core::ShaderManager& sm, uint cageVerts) {
 }
 
 #if NT_ENABLE_PROCEDURAL
-/// Procedural type-3 wind — the engine's former built-in deform shader,
-/// verbatim. One thread per instance (blockSize 1 keeps the AABB/normals
-/// accumulation race-free); deform-only geometry ⇒ deform start and vat
-/// count are 0. Signature contract: ProceduralGeometry.h
+/// Procedural type-3 wind — one thread per instance (blockSize 1 keeps the
+/// AABB/normals accumulation race-free); deform-only geometry ⇒ deform start
+/// and vat count are 0. Signature contract: ProceduralGeometry.h
 /// (set_deform_shader_id).
 void register_proc(core::ShaderManager& sm) {
     if (sm.hasShader(kProcWindShader)) return;
@@ -161,7 +162,6 @@ void register_proc(core::ShaderManager& sm) {
             Float3 aabb_min = make_float3(1e10f);
             Float3 aabb_max = make_float3(-1e10f);
 
-            // --- Pass 1: Deform vertices, pack uv_u into position.w ---
             $for(v, inst.vertex_count) {
                 Float3 base_pos = base_positions.read(base_offset + v);
                 Float bend = base_pos.y * strength *
@@ -176,12 +176,10 @@ void register_proc(core::ShaderManager& sm) {
                 aabb_max = max(aabb_max, deformed);
             };
 
-            // --- Pass 2: Zero normals for accumulation ---
             $for(v, inst.vertex_count) {
                 normals.write(pos_base + v, make_float4(0.0f));
             };
 
-            // --- Pass 3: Accumulate angle-weighted face normals ---
             $for(t, inst.tri_count) {
                 auto tri = indices.read(idx_base + t);
                 Float3 p0 = positions.read(pos_base + tri.i0).xyz();
@@ -193,19 +191,16 @@ void register_proc(core::ShaderManager& sm) {
                 Float area = length(fn);
                 $if(area > 1e-8f) {
                     Float3 n = fn / area;
-                    // Angle at p0
                     Float cos_a = dot(normalize(e1), normalize(e2));
                     Float3 prev0 = normals.read(pos_base + tri.i0).xyz();
                     normals.write(pos_base + tri.i0,
                         make_float4(prev0 + n * acos(clamp(cos_a, -1.0f, 1.0f)), 0.0f));
-                    // Angle at p1
                     Float3 e1b = p0 - p1;
                     Float3 e2b = p2 - p1;
                     Float cos_b = dot(normalize(e1b), normalize(e2b));
                     Float3 prev1 = normals.read(pos_base + tri.i1).xyz();
                     normals.write(pos_base + tri.i1,
                         make_float4(prev1 + n * acos(clamp(cos_b, -1.0f, 1.0f)), 0.0f));
-                    // Angle at p2
                     Float3 e1c = p0 - p2;
                     Float3 e2c = p1 - p2;
                     Float cos_c = dot(normalize(e1c), normalize(e2c));
@@ -215,7 +210,6 @@ void register_proc(core::ShaderManager& sm) {
                 };
             };
 
-            // --- Pass 4: Normalize + pack uv_v into normal.w ---
             $for(v, inst.vertex_count) {
                 Float3 n = normals.read(pos_base + v).xyz();
                 Float2 uv = static_uvs.read(meta.uv_base + v);
@@ -238,7 +232,7 @@ void register_proc(core::ShaderManager& sm) {
         });
 }
 #endif
-} // namespace wind_shaders
+}
 
 class TetCageScene : public nt::test::TestScene {
 public:
@@ -264,15 +258,29 @@ public:
         if (!fs::exists(cagePath)) {
             CI_LOG_E("--scene tetcage: " << (asset + ".tetcage") << " not found under "
                 << cagePath.parent_path().string()
-                << " - build it with tools/tet_cage/run.bat <source.(vat|obj)>");
+                << " - build it with NTEngine_Toolings/TetCage/run.bat <source.(vat|obj)>");
             return;
         }
 
         //======================================================================
         // Materials
         //======================================================================
-        auto leafMatIdx = pipeline.addMaterial("tetcage_leaf",
+        // NT_TETCAGE_NORMAL_MAP=1: normal-mapped leaf material (tangent /
+        // normal-map gate) — the tangent frame comes from the v2 payload's
+        // float4 tangents (or the fallback (1,0,0) on v1 assets).
+        uint leafMatIdx = pipeline.addMaterial("tetcage_leaf",
             render::make_diffuse(luisa::make_float3(0.22f, 0.42f, 0.15f)));
+        if (std::getenv("NT_TETCAGE_NORMAL_MAP") != nullptr) {
+            auto* matPool = pipeline.material();
+            render::MaterialTextures tex;
+            tex.normal = render::TextureConverter::loadAsset(
+                "textures/papernormal.jpg", device, &core::Renderer::stream());
+            render::TextureCompressionSettings compression;
+            compression.enableCompression = true;
+            leafMatIdx = matPool->createMaterial("tetcage_leaf_normal",
+                render::make_diffuse(luisa::make_float3(0.22f, 0.42f, 0.15f)),
+                std::move(tex), compression, &core::Renderer::stream());
+        }
         auto groundMatIdx = pipeline.addMaterial("tetcage_ground",
             render::make_diffuse(luisa::make_float3(0.32f)));
         _litMatIdx = pipeline.addMaterial("tetcage_light",
@@ -287,16 +295,21 @@ public:
             return;
         }
 
-        // Cage wind shader — the analytic bend, registered with the
-        // ShaderManager and handed to the cage via set_deform_shader_id()
-        // (signature contract: TetCageGeometry.h).
-        {
+        // A v2 asset with baked keyframes plays through the built-in lerp
+        // mode; the wind shader stays the deform source only for wind assets
+        // (or when NT_TETCAGE_FORCE_WIND=1 overrides the playback).
+        _keyframeMode = _cage->has_keyframes();
+        if (!_keyframeMode || std::getenv("NT_TETCAGE_FORCE_WIND") != nullptr) {
             auto& sm = core::ShaderManager::instance();
             wind_shaders::register_cage(sm, _cage->cage_vertex_count());
             _cage->set_deform_shader_id(kCageWindShader, kCageWindBlock);
         }
 
-        uint copyCount = 1024;// static_cast<uint>(envLong("NT_TETCAGE_COPIES", 1, 1024, 6));
+        // NT_TETCAGE_COPIES: range 1..1024, default 1024. The dispatch is
+        // (copyCount, block): x = copy index, y grid-strides the cage verts,
+        // so any count in range is safe (no x-lane overrun is possible).
+        uint copyCount = static_cast<uint>(
+            envLong("NT_TETCAGE_COPIES", 1, 1024, 1024));
         // NT_TETCAGE_CAGE_OFF=1: start hidden + settled (proc-only timing runs;
         // the TLAS still carries the instances — RT cores skip masked ones).
         // NT_TETCAGE_PROC_SHOW=1 / NT_TETCAGE_PAUSE=1: A/B diff captures —
@@ -312,6 +325,11 @@ public:
         _playing = std::getenv("NT_TETCAGE_PAUSE") == nullptr;
         _freezeAfter = static_cast<float>(
             envLong("NT_TETCAGE_FREEZE_AFTER", 0, 600, 0));
+        _camInside = std::getenv("NT_TETCAGE_CAM_INSIDE") != nullptr;
+        // NT_TETCAGE_LOOP=<0|1|2>: initial keyframe loop mode (0 wrap, 1
+        // clamp, 2 pingpong) — the UI combo edits the same value. Non-loop
+        // clips (fold0/ginkgo bakes) must be played clamped or pingpong.
+        _loopMode = static_cast<int>(envLong("NT_TETCAGE_LOOP", 0, 2, 0));
         // NT_TETCAGE_BAKE_WIND=<sec>: seed the deformed pose through the
         // INITIAL instance upload (bake_initial_pose) and never write instance
         // transforms again — separates affine/serialization errors from
@@ -379,9 +397,6 @@ public:
         //======================================================================
         // Procedural reference (type-3) — same mesh, same wind, full
         // per-vertex deformation at the identity transform (= cage copy 0).
-        // Hand-rolled here (the engine class no longer wires this): VAT load
-        // with base-name fallback, static mesh, N deformable instances, the
-        // "tetcage_proc_wind" deform shader, build, pipeline attach.
         // The engine flag is off by default; the controls hide in that build.
         //======================================================================
 #if NT_ENABLE_PROCEDURAL
@@ -394,8 +409,9 @@ public:
             vatPath.replace_extension(".vat");
             // Per-topology assets exist as <base>_tN.<ext>, but packed
             // multi-topology VATs live at the base name (NorthWall_t5.vat →
-            // packed NorthWall.vat). Resolve to the base name when the
-            // literal path is absent.
+            // packed NorthWall.vat; the <base>_v2.tetcage cage resolves to
+            // the base <base>.vat the same way). Resolve to the base name
+            // when the literal path is absent.
             if (!fs::exists(vatPath)) {
                 std::string stem = vatPath.stem().string();
                 const auto cut = stem.rfind('_');
@@ -411,9 +427,38 @@ public:
             } else if (!fs::exists(vatPath)) {
                 CI_LOG_E("--scene tetcage: cannot load reference VAT "
                     << vatPath.string());
+            } else if (_keyframeMode && _procVisible) {
+                // Keyframe assets: the reference is a plain VAT instance
+                // driven to copy 0's playback time (no type-3 wind). VAT
+                // instances have no per-instance hide, so the reference is
+                // attached only when NT_TETCAGE_PROC_SHOW requested it —
+                // perf runs carry no extra geometry.
+                auto proc = scene::ProceduralGeometry::create(device);
+                auto vats = proc->add_vat_from_file(vatPath);
+                if (vats.empty()) {
+                    CI_LOG_E("--scene tetcage: cannot load reference VAT "
+                        << vatPath.string());
+                } else {
+                    const uint topo = std::min(topoIdx,
+                        static_cast<uint>(vats.size()) - 1u);
+                    const auto& vr = vats[topo];
+                    _procVatFps = _cage->fps();
+                    _procVatInstance = proc->add_instance(vr.mesh_id,
+                        leafMatIdx | (0xFFu << 8u) | (0xFFu << 16u) | (0xFFu << 24u),
+                        _procVatFps, 0.0f, 1.0f, _doubleSided);
+                    _procCopies = procCopies;
+                    _procVertexCount = vr.vertex_count;
+                    _procTriCount = vr.tri_count;
+                    proc->build(stream);
+                    pipeline.setProceduralGeometry(std::move(proc));
+                    _refProc = pipeline.proceduralGeom();
+                    CI_LOG_I("--scene tetcage: procedural VAT reference attached from "
+                        << vatPath.string() << " (topo " << topo << ": "
+                        << vr.vertex_count << " verts, " << vr.tri_count
+                        << " tris, " << vr.frame_count << " frames at "
+                        << _procVatFps << " fps) - copy 0's playback time");
+                }
             } else {
-                // Procedural wind shader (signature contract:
-                // ProceduralGeometry.h), then the reference geometry itself.
                 auto& sm = core::ShaderManager::instance();
                 wind_shaders::register_proc(sm);
 
@@ -469,8 +514,10 @@ public:
 
     // Runs before Pipeline::update() — cage matrices must be queued first so
     // the geometry update flushes + refits the TLAS in the same frame.
-    void update(float, float dt, core::Pipeline& pipeline) override {
-        if (_playing) _windTime += dt * _windSpeed;
+    void update(float time, float dt, core::Pipeline& pipeline) override {
+        // Keyframe playback: time advances unscaled, the speed multiplier
+        // rides in the state (params[0].w); the wind clock keeps its slider.
+        if (_playing) _windTime += dt * (_keyframeMode ? 1.0f : _windSpeed);
 
         // NT_TETCAGE_FREEZE_AFTER: snap to the exact freeze time, write that
         // pose once (both paths), then stop updating entirely — no further
@@ -494,17 +541,20 @@ public:
         }
 
         if (_cage) {
-            if (_cageVisible && _strength != 0.f) {
+            const bool animate = _cageVisible &&
+                (_keyframeMode ? _playing : _strength != 0.f);
+            if (animate) {
                 _cageSettled = false;
                 _cageSettlePending = true;
                 push_cage_states(_windTime, _strength);
                 _cage->update(pipeline);
             } else if (!_cageSettled) {
-                // Wind off / hidden: one solve at strength 0 settles every
-                // copy to its rest matrices, then the cage idles.
+                // Wind off / hidden / paused: one solve settles every copy —
+                // to the rest matrices (wind) or the paused playback frame
+                // (keyframes) — then the cage idles.
                 _cageSettled = true;
                 _cageSettlePending = true;
-                push_cage_states(0.f, 0.f);
+                push_cage_states(_keyframeMode ? _windTime : 0.f, 0.f);
                 _cage->update(pipeline);
             } else {
                 // First idle frame after the last animated write: converge
@@ -513,9 +563,10 @@ public:
                 settle_cage_once(pipeline);
             }
         }
-        // Same analytic wind for the reference: params[0] = (time, strength,
-        // freq, visibility) — a negative w collapses the instance AABBs.
-        push_proc_states(_windTime, _procVisible);
+        // Same analytic wind for the type-3 reference (params[0] = (time,
+        // strength, freq, visibility)); the VAT reference rides copy 0's
+        // playback time through set_anim_state.
+        push_proc_states(time, _procVisible);
     }
 
     void settle_cage_once(core::Pipeline& pipeline) noexcept {
@@ -527,11 +578,22 @@ public:
     void drawUi() override {
         if (ImGui::CollapsingHeader("Tet Cage Wind", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::Checkbox("Playing", &_playing);
-            ImGui::SameLine();
-            ImGui::SliderFloat("Speed", &_windSpeed, 0.f, 4.f, "%.2f");
-            ImGui::SliderFloat("Wind time", &_windTime, 0.f, 120.f, "%.1f s");
-            ImGui::SliderFloat("Strength", &_strength, 0.f, 2.f, "%.2f");
-            ImGui::SliderFloat("Frequency", &_freq, 0.f, 6.f, "%.2f");
+            if (_keyframeMode) {
+                // Playback controls for a v2 asset with baked keyframes.
+                ImGui::SliderFloat("Speed", &_kfSpeed, -4.f, 4.f, "%.2f");
+                const float dur = _cage ? static_cast<float>(_cage->frame_count()) / _cage->fps() : 0.f;
+                ImGui::SliderFloat("Time", &_windTime, 0.f, dur, "%.2f s");
+                static const char* kLoopModes[] = {"Wrap", "Clamp", "PingPong"};
+                int mode = _loopMode;
+                if (ImGui::Combo("Loop mode", &mode, kLoopModes, 3)) _loopMode = mode;
+                ImGui::SliderFloat("Phase stride", &_phaseStride, 0.f, 2.f, "%.3f s");
+            } else {
+                ImGui::SameLine();
+                ImGui::SliderFloat("Speed", &_windSpeed, 0.f, 4.f, "%.2f");
+                ImGui::SliderFloat("Wind time", &_windTime, 0.f, 120.f, "%.1f s");
+                ImGui::SliderFloat("Strength", &_strength, 0.f, 2.f, "%.2f");
+                ImGui::SliderFloat("Frequency", &_freq, 0.f, 6.f, "%.2f");
+            }
 
             bool cageVis = _cageVisible;
             if (ImGui::Checkbox("Cage copies", &cageVis)) {
@@ -578,11 +640,21 @@ public:
     void applyCamera(newtype::util::Camera& camera) override {
         if (!_cage) return;
         // Frame copy 0 (the procedural-diff target) large in frame; the rest
-        // of the row recedes to the right.
+        // of the row recedes to the right. NT_TETCAGE_CAM_INSIDE=1 instead
+        // parks the camera at copy 0's rest-bounds centre (seam-escape
+        // measurement: primary rays from inside the closed cage).
         const luisa::float3 bmin = _cage->rest_min(), bmax = _cage->rest_max();
         const luisa::float3 ctr = (bmin + bmax) * 0.5f;
         const luisa::float3 ext = bmax - bmin;
         const float span = std::max(std::max(ext.x, ext.y), ext.z);
+        if (_camInside) {
+            // Level forward view: escaped rays land on the sky background
+            // (uniform color), not on the scene's ground plane below.
+            camera.ciCam().lookAt(
+                vec3(ctr.x, ctr.y, ctr.z),
+                vec3(ctr.x, ctr.y, ctr.z - span));
+            return;
+        }
         camera.ciCam().lookAt(
             vec3(ctr.x + span * .25f, ctr.y + span * .55f, ctr.z + span * 2.1f),
             vec3(ctr.x, ctr.y, ctr.z));
@@ -600,21 +672,34 @@ private:
     uint                      _litMatIdx = 0u;
     float                     _rowExtent = 0.f;
 
-    // Wind state — single source shared by the cage and procedural paths.
     float _windTime  = 0.f;
     float _windSpeed = 1.f;
     float _strength  = 0.35f;
     float _freq      = 1.5f;
-    float _freezeAfter = 0.f;   // NT_TETCAGE_FREEZE_AFTER: snap wind time and
-    bool  _frozen      = false; // stop updating (upload-churn diagnosis; 0=off)
-    float _bakeAt      = -1.f;  // NT_TETCAGE_BAKE_WIND: <0 = off
-    bool  _bakeProcSet = false; // one-shot deform-state write when baked
+    float _freezeAfter = 0.f;
+    bool  _frozen      = false;
+    float _bakeAt      = -1.f;
+    bool  _bakeProcSet = false;
     bool  _playing   = true;
     bool  _cageVisible  = true;
-    bool  _cageSettled  = true;   // rest-flush done — update() idles until wind returns
-    bool  _cageSettlePending = false; // one prev←curr convergence after the last animated write
+    bool  _cageSettled  = true;
+    bool  _cageSettlePending = false;
     bool  _procVisible  = false;
-    bool  _doubleSided  = true;   // NT_TETCAGE_DOUBLE_SIDED=0 → smooth normals
+    bool  _doubleSided  = true;
+
+    // v2 keyframe playback (baked cage keys, no wind shader): params[0] =
+    // (time s, loop mode 0 wrap / 1 clamp / 2 pingpong, per-copy phase stride
+    // s, speed multiplier with 0 meaning 1.0).
+    bool  _keyframeMode = false;
+    int   _loopMode     = 0;     // wrap (VAT default)
+    float _phaseStride  = 0.f;
+    float _kfSpeed      = 1.f;
+    bool  _camInside    = false;
+
+    // Procedural reference: type-3 wind instances (wind assets) or one VAT
+    // instance driven to copy 0's playback time (keyframe assets).
+    uint  _procVatInstance = ~0u;
+    float _procVatFps      = 24.f;
 
     // Procedural reference stats (UI) + per-frame state push (the pipeline
     // owns the ProceduralGeometry object; we keep the raw handle).
@@ -628,15 +713,28 @@ private:
 
     void push_cage_states(float time, float strength) noexcept {
         scene::TetCageDeformState st{};
-        st.params[0] = luisa::make_float4(time, strength, _freq, 0.f);
+        if (_keyframeMode)
+            st.params[0] = luisa::make_float4(time, static_cast<float>(_loopMode),
+                                              _phaseStride, _kfSpeed);
+        else
+            st.params[0] = luisa::make_float4(time, strength, _freq, 0.f);
         _cage->set_deform_state_all(st);
     }
 
 #if NT_ENABLE_PROCEDURAL
-    void push_proc_states(float time, bool visible) noexcept {
+    void push_proc_states(float appTime, bool visible) noexcept {
         if (!_refProc || _procCopies == 0u) return;
+        if (_procVatInstance != ~0u) {
+            // Copy 0 plays at _windTime; cancel the app clock so the VAT
+            // frame equals _windTime * fps * speed. Wrap maps to the proc's
+            // looping fmod; clamp maps to its min() clamp (pingpong has no
+            // VAT counterpart — integer keys are identical under all modes).
+            _refProc->set_anim_state(_procVatInstance, _procVatFps,
+                                     _windTime - appTime, _kfSpeed, _loopMode == 0);
+            return;
+        }
         scene::ProcDeformState st{};
-        st.params[0] = luisa::make_float4(time, _strength, _freq, visible ? 0.f : -1.f);
+        st.params[0] = luisa::make_float4(_windTime, _strength, _freq, visible ? 0.f : -1.f);
         for (uint i = 0u; i < _procCopies; ++i)
             _refProc->set_deform_state(_refFirstInstance + i, st);
     }
@@ -645,8 +743,8 @@ private:
 #endif
 };
 
-} // anonymous namespace
+}
 
 namespace newtype::test {
 ScenePtr createTetCageScene() { return std::make_unique<TetCageScene>(); }
-} // namespace newtype::test
+}

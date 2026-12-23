@@ -23,11 +23,11 @@ namespace newtype::render {
 
 enum class MetalPreset : uint {
     Custom   = 0,  // no preset — keep current (eta, k) values
-    Gold     = 1,  // Au
-    Silver   = 2,  // Ag
-    Copper   = 3,  // Cu
-    Aluminum = 4,  // Al
-    Brass    = 5,  // CuZn
+    Gold     = 1,
+    Silver   = 2,
+    Copper   = 3,
+    Aluminum = 4,
+    Brass    = 5,
 };
 
 struct MetalSample {
@@ -88,4 +88,4 @@ inline constexpr MetalSample kMetalPresets[] = {
     return p.to_data();
 }
 
-} // namespace newtype::render
+}
